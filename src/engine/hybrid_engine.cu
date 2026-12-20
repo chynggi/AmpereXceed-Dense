@@ -2293,7 +2293,7 @@ struct GgufEngineImpl {
       return false;
     }
     const uint64_t nvml_free = plan::query_physical_free_vram_bytes(cfg.device);
-    if (nvml_free > 0 && nvml_free < free_b) free_b = static_cast<size_t>(nvml_free);
+    if (nvml_free > 0) free_b = static_cast<size_t>(nvml_free);
     const size_t base_guard = plan.hw.is_wddm ? (320ull << 20) : (160ull << 20);
     const size_t safety_reserve = std::max<size_t>(base_guard, cfg.reserved_vram_after_engine + (192ull << 20));
     if (free_b <= safety_reserve) return false;

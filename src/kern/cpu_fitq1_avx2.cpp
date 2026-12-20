@@ -2423,7 +2423,7 @@ struct Fitq1DenseFfnCpuPool::Impl {
       b.v.fetch_add(1, std::memory_order_acq_rel);
       int sp = 0;
       while (b.v.load(std::memory_order_acquire) < eff_threads) {
-        if (++sp > 8192) {
+        if (++sp > 500000) {
           std::this_thread::yield();
           sp = 0;
         } else {

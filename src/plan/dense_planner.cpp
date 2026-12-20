@@ -366,8 +366,8 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   const double core_compute_boost =
       std::clamp(static_cast<double>(std::max(hw.cpu_total_phys_cores, hw.cpu_workers)) / std::max(1, hw.cpu_workers), 1.0, 2.0);
   // Calibrated on Threadripper 2970WX (22P convoy-free MR=2 u8 AVX2) + RTX 3060 (PCIe 3.0 x16 13.16 GB/s):
-  // hits exact `DMA == Attention + CPU` overlap (~60% DMA on AR, ~83-84% DMA on FITQ 1.0 DFlash-2, ~62% on GGUF DFlash-2)!
-  const double mr2_u8_boost = m.is_fitq1_container ? 0.45 : 1.25;
+  // hits exact `DMA == Attention + CPU` overlap (~60% DMA on AR, ~83-84% DMA on FITQ 1.0 DFlash-2, ~65% on GGUF DFlash-2)!
+  const double mr2_u8_boost = m.is_fitq1_container ? 0.45 : 1.00;
   const double batch_cpu_factor = sustained_large_m
                                       ? std::min(1.0, (core_compute_boost * mr2_u8_boost) /
                                                           (1.0 + 0.14 * static_cast<double>(std::min(opts.spec_window_m, 24) - 1)))

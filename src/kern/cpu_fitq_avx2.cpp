@@ -2154,7 +2154,7 @@ void CpuFfnPool::worker_loop(int tid) {
       } else {
         int sp = 0;
         while (p2_epoch_.load(std::memory_order_acquire) < target_p2) {
-          if (++sp > 8192) { std::this_thread::yield(); sp = 0; } else cpu_spin_pause();
+          if (++sp > 500000) { std::this_thread::yield(); sp = 0; } else cpu_spin_pause();
         }
       }
 
@@ -2183,7 +2183,7 @@ void CpuFfnPool::worker_loop(int tid) {
         } else {
           int sp = 0;
           while (q_epoch_.load(std::memory_order_acquire) < target_p2) {
-            if (++sp > 8192) { std::this_thread::yield(); sp = 0; } else cpu_spin_pause();
+            if (++sp > 500000) { std::this_thread::yield(); sp = 0; } else cpu_spin_pause();
           }
         }
 #if defined(__AVX2__) || defined(_MSC_VER)
@@ -2200,7 +2200,7 @@ void CpuFfnPool::worker_loop(int tid) {
         } else {
           int sp = 0;
           while (p2_epoch_.load(std::memory_order_acquire) < target_p2) {
-            if (++sp > 8192) { std::this_thread::yield(); sp = 0; } else cpu_spin_pause();
+            if (++sp > 500000) { std::this_thread::yield(); sp = 0; } else cpu_spin_pause();
           }
         }
       } else {
@@ -2220,7 +2220,7 @@ void CpuFfnPool::worker_loop(int tid) {
         } else {
           int sp = 0;
           while (p2_epoch_.load(std::memory_order_acquire) < target_p2) {
-            if (++sp > 8192) { std::this_thread::yield(); sp = 0; } else cpu_spin_pause();
+            if (++sp > 500000) { std::this_thread::yield(); sp = 0; } else cpu_spin_pause();
           }
         }
       }

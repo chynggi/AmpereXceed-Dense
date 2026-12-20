@@ -714,7 +714,7 @@ class Fitq1EngineBackend final : public EngineBackend {
         const uint64_t nvml_free = plan::query_physical_free_vram_bytes(cfg_.device);
         if (nvml_free > 0 && nvml_free < free_vram_now) free_vram_now = static_cast<size_t>(nvml_free);
         const size_t min_headroom =
-            (plan_.hw.is_wddm ? (512ull << 20) : (240ull << 20)) + cfg_.reserved_vram_after_engine;
+            (plan_.hw.is_wddm ? (320ull << 20) : (240ull << 20)) + cfg_.reserved_vram_after_engine;
         const size_t per_tok_bytes =
             (static_cast<size_t>(spec_.n_embd) * 5 +
              static_cast<size_t>(max_q_dim_) * 3 +
@@ -1812,7 +1812,7 @@ class Fitq1EngineBackend final : public EngineBackend {
     }
     const uint64_t nvml_free = plan::query_physical_free_vram_bytes(cfg_.device);
     if (nvml_free > 0 && nvml_free < free_b) free_b = static_cast<size_t>(nvml_free);
-    const size_t base_guard = plan_.hw.is_wddm ? (512ull << 20) : (160ull << 20);
+    const size_t base_guard = plan_.hw.is_wddm ? (320ull << 20) : (160ull << 20);
     const size_t safety_reserve = std::max<size_t>(base_guard, cfg_.reserved_vram_after_engine + (192ull << 20));
     if (free_b <= safety_reserve) return false;
     const size_t avail_b = free_b - safety_reserve;

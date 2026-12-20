@@ -1248,9 +1248,9 @@ class Fitq1EngineBackend final : public EngineBackend {
                                 h_embd_dyn_.data() + static_cast<size_t>(m) * spec_.n_embd,
                                 spec_.embd_scale);
       }
-      AXD_F1_CK(cudaMemcpy(d_dst, h_embd_dyn_.data(),
-                           static_cast<size_t>(M) * spec_.n_embd * sizeof(float),
-                           cudaMemcpyHostToDevice));
+      AXD_F1_CK(cudaMemcpyAsync(d_dst, h_embd_dyn_.data(),
+                                static_cast<size_t>(M) * spec_.n_embd * sizeof(float),
+                                cudaMemcpyHostToDevice, compute_stream_));
     }
     if (spec_.has_embed_norm) {
       kern::gpu::k_rmsnorm_rows<<<M, 256, 0, compute_stream_>>>(

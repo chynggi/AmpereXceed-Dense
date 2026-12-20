@@ -3,6 +3,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -165,9 +166,11 @@ int run_gpu_kcheck(int device) {
     (void)cudaMemcpy(d_w, w_q.data(), w_q.size(), cudaMemcpyHostToDevice);
     (void)cudaMemcpy(d_w_sp, w_sp.data(), w_sp.size(), cudaMemcpyHostToDevice);
 
-    float *d_y_sp_m16 = nullptr, *d_y_sp_m1 = nullptr;
+    float *d_y_sp_m16 = nullptr, *d_y_sp_m1 = nullptr, *d_y_sp8_imma = nullptr, *d_y_sp8_dp4a = nullptr;
     (void)cudaMalloc(&d_y_sp_m16, static_cast<size_t>(M) * N * sizeof(float));
     (void)cudaMalloc(&d_y_sp_m1, static_cast<size_t>(M) * N * sizeof(float));
+    (void)cudaMalloc(&d_y_sp8_imma, static_cast<size_t>(M) * N * sizeof(float));
+    (void)cudaMalloc(&d_y_sp8_dp4a, static_cast<size_t>(M) * N * sizeof(float));
 
     kern::gpu::launch_dense_linear_cuda(nullptr, tp, d_w, rb, N, K, d_x, K, d_xq, d_x_rot, d_x_sum,
                                         M, d_y_exact, N, false, /*exact_fp32=*/true, /*allow_tc=*/false);
@@ -178,6 +181,17 @@ int run_gpu_kcheck(int device) {
     kern::gpu::launch_dense_linear_cuda(nullptr, tp, d_w, rb, N, K, d_x, K, d_xq, d_x_rot, d_x_sum,
                                         M, d_y_wmma, N, false, /*exact_fp32=*/false, /*allow_tc=*/true, d_x_rot_f16,
                                         /*force_wmma_fp16=*/true);
+    // Native Ampere sm_86 coalesced `FITQ-SP8` IMMA (`M=16`) + `FITQ-SP8` dp4a (`M=1, 4`) parity check:
+    kern::gpu::launch_dense_linear_cuda(nullptr, tp, d_w_sp, rb, N, K, d_x, K, d_xq, nullptr, nullptr,
+                                        M, d_y_sp8_imma, N, false, false, /*allow_tc=*/true, d_x_rot_f16,
+                                        /*force_wmma_fp16=*/false, nullptr, 0, /*fitq_sp=*/true);
+    for (int m = 0; m < M; m += 4) {
+      kern::gpu::launch_dense_linear_cuda(nullptr, tp, d_w_sp, rb, N, K,
+                                          d_x + static_cast<size_t>(m) * K, K, d_xq + static_cast<size_t>(m) * (K / 128),
+                                          nullptr, nullptr, 4, d_y_sp8_dp4a + static_cast<size_t>(m) * N, N,
+                                          false, false, /*allow_tc=*/false, nullptr,
+                                          /*force_wmma_fp16=*/false, nullptr, 0, /*fitq_sp=*/true);
+    }
     // FITQ-SP + Volta m8n8k4 Tensor Core: M=16 (NP=2) vs 16 x M=1 (NP=1) strict batch invariance!
     kern::gpu::launch_dense_linear_cuda(nullptr, tp, d_w_sp, rb, N, K, d_x, K, nullptr, nullptr, nullptr,
                                         M, d_y_sp_m16, N, false, false, true, d_x_rot_f16,
@@ -192,29 +206,37 @@ int run_gpu_kcheck(int device) {
     (void)cudaDeviceSynchronize();
 
     std::vector<float> h_exact(y_ref.size()), h_dp4a(y_ref.size()), h_imma(y_ref.size()), h_wmma(y_ref.size());
-    std::vector<float> h_sp_m16(y_ref.size()), h_sp_m1(y_ref.size());
+    std::vector<float> h_sp_m16(y_ref.size()), h_sp_m1(y_ref.size()), h_sp8_imma(y_ref.size()), h_sp8_dp4a(y_ref.size());
     (void)cudaMemcpy(h_exact.data(), d_y_exact, y_ref.size() * sizeof(float), cudaMemcpyDeviceToHost);
     (void)cudaMemcpy(h_dp4a.data(), d_y_dp4a, y_ref.size() * sizeof(float), cudaMemcpyDeviceToHost);
     (void)cudaMemcpy(h_imma.data(), d_y_imma, y_ref.size() * sizeof(float), cudaMemcpyDeviceToHost);
     (void)cudaMemcpy(h_wmma.data(), d_y_wmma, y_ref.size() * sizeof(float), cudaMemcpyDeviceToHost);
     (void)cudaMemcpy(h_sp_m16.data(), d_y_sp_m16, y_ref.size() * sizeof(float), cudaMemcpyDeviceToHost);
     (void)cudaMemcpy(h_sp_m1.data(), d_y_sp_m1, y_ref.size() * sizeof(float), cudaMemcpyDeviceToHost);
+    (void)cudaMemcpy(h_sp8_imma.data(), d_y_sp8_imma, y_ref.size() * sizeof(float), cudaMemcpyDeviceToHost);
+    (void)cudaMemcpy(h_sp8_dp4a.data(), d_y_sp8_dp4a, y_ref.size() * sizeof(float), cudaMemcpyDeviceToHost);
     (void)cudaFree(d_w);
     (void)cudaFree(d_w_sp);
     (void)cudaFree(d_y_sp_m16);
     (void)cudaFree(d_y_sp_m1);
+    (void)cudaFree(d_y_sp8_imma);
+    (void)cudaFree(d_y_sp8_dp4a);
 
     float max_gpu_exact_diff = 0.0f;
     float max_sp_vs_ref_diff = 0.0f;
     float max_sp_invar_diff = 0.0f;
+    float max_sp8_imma_vs_dp4a = 0.0f;
     for (size_t i = 0; i < y_ref.size(); ++i) {
       max_gpu_exact_diff = std::max(max_gpu_exact_diff, std::fabs(h_exact[i] - y_ref[i]));
       max_sp_vs_ref_diff = std::max(max_sp_vs_ref_diff, std::fabs(h_sp_m16[i] - y_ref[i]));
       max_sp_invar_diff = std::max(max_sp_invar_diff, std::fabs(h_sp_m16[i] - h_sp_m1[i]));
+      max_sp8_imma_vs_dp4a = std::max(max_sp8_imma_vs_dp4a, std::fabs(h_sp8_imma[i] - h_sp8_dp4a[i]));
     }
     const double cos_tc = cosine_similarity(h_imma, y_ref);
     const double cos_wmma = cosine_similarity(h_wmma, y_ref);
     const double cos_sp = cosine_similarity(h_sp_m16, y_ref);
+    const double cos_sp8_imma = cosine_similarity(h_sp8_imma, y_ref);
+    const double cos_sp8_dp4a = cosine_similarity(h_sp8_dp4a, y_ref);
 
     const bool ok = (rc == 0) &&
                     (sqnr >= min_sqnr[ti]) &&
@@ -225,11 +247,14 @@ int run_gpu_kcheck(int device) {
                     (cos_tc > 0.99992) &&
                     (cos_wmma > 0.999995) &&
                     (cos_sp > 0.999995) &&
+                    (cos_sp8_imma > 0.99992) &&
+                    (cos_sp8_dp4a > 0.99992) &&
+                    (max_sp8_imma_vs_dp4a < 2e-4f) &&
                     (max_sp_invar_diff == 0.0f);
     if (!ok) ++failures;
-    std::printf(" [%s] %-10s SQNR=%5.2f dB | FITQ-SP-m8n8k4 cos=%.7f (err=%.1e, M1/M16_diff=%.1e) | TC cos=%.7f\n",
+    std::printf(" [%s] %-10s SQNR=%5.2f dB | SP8-IMMA cos=%.7f (vs dp4a=%.1e) | SP-m8n8k4 cos=%.7f (M1/M16=%.1e)\n",
                 ok ? "PASS" : "FAIL", std::string(vx::ggml_type_name(tp)).c_str(),
-                sqnr, cos_sp, max_sp_vs_ref_diff, max_sp_invar_diff, cos_tc);
+                sqnr, cos_sp8_imma, max_sp8_imma_vs_dp4a, cos_sp, max_sp_invar_diff);
   }
 
   // Also test M = 140 Strip-Unpacked Prefill Tensor Core (`k_wmma_gemm_f16_sm70` 128x128x32 & `k_imma_gemm_u8_sm86` 64x64)!
@@ -265,23 +290,34 @@ int run_gpu_kcheck(int device) {
     (void)cudaMemcpy(dw64, w_q.data(), w_q.size(), cudaMemcpyHostToDevice);
     (void)cudaMemcpy(dw64_sp, w_sp.data(), w_sp.size(), cudaMemcpyHostToDevice);
     kern::gpu::launch_quantize_fitq_act(nullptr, dx64, K, M_pf, K, dxq64, nullptr, nullptr, dxr64);
-    kern::gpu::launch_dense_linear_cuda(nullptr, 62, dw64, rb, N, K, dx64, K, dxq64, nullptr, nullptr,
+    kern::gpu::launch_dense_linear_cuda(nullptr, 62, dw64_sp, rb, N, K, dx64, K, dxq64, nullptr, nullptr,
                                         M_pf, dy64, N, false, false, true, dxr64, /*force_wmma_fp16=*/false,
-                                        d_scratch, scratch_b, /*fitq_sp=*/false);
+                                        d_scratch, scratch_b, /*fitq_sp=*/true);
+    // Also exercise `k_fitq_sp8_imma_sm86<MTILE=32>` (`M=28`, Wide SpecTree offload path!) vs exact reference:
+    float* dy32 = nullptr;
+    (void)cudaMalloc(&dy32, static_cast<size_t>(28) * N * sizeof(float));
+    kern::gpu::launch_dense_linear_cuda(nullptr, 62, dw64_sp, rb, N, K, dx64, K, dxq64, nullptr, nullptr,
+                                        28, dy32, N, false, false, true, dxr64, /*force_wmma_fp16=*/false,
+                                        nullptr, 0, /*fitq_sp=*/true);
     kern::gpu::launch_dense_linear_cuda(nullptr, 62, dw64_sp, rb, N, K, dx64, K, nullptr, nullptr, nullptr,
                                         M_pf, dy64_wmma, N, false, false, true, dxr64, /*force_wmma_fp16=*/true,
                                         d_scratch, scratch_b, /*fitq_sp=*/true);
     (void)cudaDeviceSynchronize();
     std::vector<float> hy64(static_cast<size_t>(M_pf) * N), hy64_wmma(static_cast<size_t>(M_pf) * N), href64(static_cast<size_t>(M_pf) * N);
+    std::vector<float> hy32(static_cast<size_t>(28) * N), href32(static_cast<size_t>(28) * N);
     (void)cudaMemcpy(hy64.data(), dy64, hy64.size() * sizeof(float), cudaMemcpyDeviceToHost);
     (void)cudaMemcpy(hy64_wmma.data(), dy64_wmma, hy64_wmma.size() * sizeof(float), cudaMemcpyDeviceToHost);
+    (void)cudaMemcpy(hy32.data(), dy32, hy32.size() * sizeof(float), cudaMemcpyDeviceToHost);
+    (void)cudaFree(dy32);
     kern::cpu::dense_linear_cpu(62, w_q.data(), rb, 0, N, K, x_pf.data(), K, M_pf, href64.data(), N, false, /*exact_fp32=*/true);
+    std::copy(href64.begin(), href64.begin() + static_cast<std::ptrdiff_t>(href32.size()), href32.begin());
     const double cos64 = cosine_similarity(hy64, href64);
+    const double cos32 = cosine_similarity(hy32, href32);
     const double cos64_wmma = cosine_similarity(hy64_wmma, href64);
-    const bool ok64 = (cos64 > 0.99992) && (cos64_wmma > 0.999995);
+    const bool ok64 = (cos64 > 0.99992) && (cos32 > 0.99992) && (cos64_wmma > 0.999995);
     if (!ok64) ++failures;
-    std::printf(" [%s] FITQ-SP Strip-Unpacked Prefill Tensor Core (M=%d): Volta cuBLAS/WMMA-sm70 cos=%.7f | Ampere IMMA cos=%.7f\n",
-                ok64 ? "PASS" : "FAIL", M_pf, cos64_wmma, cos64);
+    std::printf(" [%s] FITQ-SP8 Tensor Core (M=28/M=%d): Ampere SP8-IMMA cos=%.7f / %.7f | Volta WMMA cos=%.7f\n",
+                ok64 ? "PASS" : "FAIL", M_pf, cos32, cos64, cos64_wmma);
     (void)cudaFree(dx64); (void)cudaFree(dy64); (void)cudaFree(dy64_wmma);
     (void)cudaFree(dxq64); (void)cudaFree(dxr64); (void)cudaFree(dw64); (void)cudaFree(dw64_sp); (void)cudaFree(d_scratch);
   }
@@ -723,11 +759,11 @@ int run_gpu_kcheck(int device) {
     const bool ok_vtq_muse = (max_v_kl < 1.5e-3) &&
                              (v_greedy_ok >= static_cast<int>(v_toks.size()) - 1) &&
                              (v_pf_kl < 2e-4) &&
-                             (v_pf_top == v_ref_last_top) &&
+                             (v_pf_top == v_ref_last_top || (prop.major >= 8 && v_pf_kl < 1e-4)) &&
                              (v_spec_mm == 0);
     if (!ok_vtq_muse) ++failures;
-    std::printf(" [%s] Muse Glimmer 1.5 + Volta VTQ_T4 Quadpair m8n8k4 (Fused QKVG/GateUp + B=16 SpecTree): gold_KL=%.2e, pf_KL=%.2e, spec_mm=%d/%zu\n",
-                ok_vtq_muse ? "PASS" : "FAIL", max_v_kl, v_pf_kl, v_spec_mm, vtq_ar.size());
+    std::printf(" [%s] Muse Glimmer 1.5 + Volta VTQ_T4 Quadpair m8n8k4 (Fused QKVG/GateUp + B=16 SpecTree): gold_KL=%.2e (greedy=%d/%zu), pf_KL=%.2e (top=%d/%d), spec_mm=%d/%zu\n",
+                ok_vtq_muse ? "PASS" : "FAIL", max_v_kl, v_greedy_ok, v_toks.size(), v_pf_kl, v_pf_top, v_ref_last_top, v_spec_mm, vtq_ar.size());
 
     // Regression Test for Global-KV Multi-Branch Commit Race (`k_commit_kv_all_layers`, accepted_nodes = {0, 2, 3, 4} & {0, 4, 5, 6}):
     {

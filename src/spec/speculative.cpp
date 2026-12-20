@@ -163,19 +163,21 @@ int32_t sample_categorical(const std::vector<float>& probs, std::mt19937_64& rng
 }
 
 // Live EWMA hardware bucket latency estimator for `HybridDenseEngine::evaluate_tree`:
-//   Buckets: `R <= 2`, `R <= 4`, `R <= 8` (`NP = 1` single-pass m8n8k4 — near-flat cost!), `R <= 16` (`NP = 2` dual-pass).
+//   Buckets: `R <= 2`, `R <= 4`, `R <= 8`, `R <= 16` (`MTILE=16`), `R <= 24` & `R <= 32` (`MTILE=32` Offload Wide SpecTree!).
 struct TargetBucketEwma {
-  static constexpr int kNB = 4;
-  static constexpr std::array<int, kNB> kBucketRows = {2, 4, 8, 16};
-  std::array<double, kNB> prior_ms = {30.0, 30.0, 30.0, 41.0};
-  std::array<double, kNB> cur_ms = {30.0, 30.0, 30.0, 41.0};
-  std::array<uint32_t, kNB> count = {0, 0, 0, 0};
+  static constexpr int kNB = 6;
+  static constexpr std::array<int, kNB> kBucketRows = {2, 4, 8, 16, 24, 32};
+  std::array<double, kNB> prior_ms = {30.0, 30.0, 30.0, 41.0, 46.0, 52.0};
+  std::array<double, kNB> cur_ms = {30.0, 30.0, 30.0, 41.0, 46.0, 52.0};
+  std::array<uint32_t, kNB> count = {0, 0, 0, 0, 0, 0};
 
   static int bucket_idx(int rows) {
     if (rows <= 2) return 0;
     if (rows <= 4) return 1;
     if (rows <= 8) return 2;
-    return 3;
+    if (rows <= 16) return 3;
+    if (rows <= 24) return 4;
+    return 5;
   }
 
   double estimate_ms(int rows) const {
@@ -837,6 +839,11 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
   const int max_df_block = dflash_drafter ? dflash_drafter->block_size() : 0;
   const bool dflash2_sparse = (dflash_drafter != nullptr && dflash_drafter->has_candidate_selector());
   const int sel_top_k = dflash2_sparse ? dflash_drafter->selector_top_k() : 0;
+  const bool is_target_offloading =
+      (target.split_plan().host_pinned_dma_bytes + target.split_plan().host_avx2_ram_bytes) > 0;
+
+  // Kick off Round-1 Layer-0 PCIe DMA immediately so it overlaps with Round-1 DFlash-2 drafting!
+  target.prefetch_layer0_dma();
 
   TargetBucketEwma bucket_ewma = get_target_bucket_ewma(&target);
 
@@ -915,6 +922,7 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
           const bool prose_fast_head =
               prose_now && !has_grammar && !force_full_chain && (prose_rounds_seen >= 2) && (recent_tau_ema < 5.5);
           const int df_head_cap = prose_fast_head ? std::min(8, df_run_sz - 1) : 0;
+          target.prefetch_layer0_dma();
           dflash_drafter->propose_block(cur_tok, df_run_sz, df_toks.data(),
                                         /*logits_out=*/nullptr,
                                         cfg.temperature,
@@ -1222,12 +1230,13 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
             }
 
             const double dms = std::max(0.5, dflash_drafter->last_propose_ms());
-            // Volta `sm_70` `m8n8k4` executes `M = 2..8` in 1 HMMA pass and `M = 9..16` in 2 HMMA passes:
-            // never truncate to `B = 2/4` and waste free `m8` Tensor Core verification slots!
-            int cand_buckets[2];
+            // Full-VRAM uses `{8, 16}` (`m8` 1-pass / `m16` 2-pass); Offload enables PCIe-invariant wide SpecTree `{8, 16, 24, 32}`!
+            int cand_buckets[4];
             int n_cb = 0;
-            for (int raw_b : {8, 16}) {
-              const int b = std::min(raw_b, win_budget);
+            const int raw_b_list[4] = {8, 16, 24, 32};
+            const int n_raw_b = is_target_offloading ? 4 : 2;
+            for (int ri = 0; ri < n_raw_b; ++ri) {
+              const int b = std::min(raw_b_list[ri], win_budget);
               if (b >= 2 && (n_cb == 0 || cand_buckets[n_cb - 1] != b)) {
                 cand_buckets[n_cb++] = b;
               }
@@ -1331,7 +1340,7 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
             // First fill any unused slots from Token Recycling, then from unselected DFlash-2 candidates / primary chain tail.
             if (recycling && greedy && !has_grammar && tree.tokens.size() >= 2) {
               const int cur_m = static_cast<int>(tree.tokens.size());
-              const int hw_tile_cap = std::min(win_budget, (cur_m <= 8) ? 8 : 16);
+              const int hw_tile_cap = std::min(win_budget, (cur_m <= 8) ? 8 : ((cur_m <= 16) ? 16 : 32));
               auto has_child = [&](int p_nid, int32_t tk) -> bool {
                 for (size_t i = static_cast<size_t>(p_nid + 1); i < tree.tokens.size(); ++i) {
                   if (tree.parent[i] == p_nid && tree.tokens[i] == tk) return true;
@@ -1364,7 +1373,7 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
 
             if (tree.tokens.size() >= 2) {
               const int cur_m = static_cast<int>(tree.tokens.size());
-              const int hw_tile_cap = std::min(win_budget, (cur_m <= 8) ? 8 : 16);
+              const int hw_tile_cap = std::min(win_budget, (cur_m <= 8) ? 8 : ((cur_m <= 16) ? 16 : 32));
               auto has_child = [&](int p_nid, int32_t tk) -> bool {
                 for (size_t i = static_cast<size_t>(p_nid + 1); i < tree.tokens.size(); ++i) {
                   if (tree.parent[i] == p_nid && tree.tokens[i] == tk) return true;
@@ -1426,6 +1435,7 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
         // DFlash v1 (`!dflash2_sparse`) path:
         const int verify_sz = std::min(win_budget, dflash_drafter->block_size());
         const int K = verify_sz - 1;
+        target.prefetch_layer0_dma();
         dflash_drafter->propose_block(cur_tok, verify_sz, df_toks.data(),
                                       need_host_logits ? df_logits.data() : nullptr,
                                       0.0f, 0ULL, nullptr, nullptr, nullptr);
@@ -1831,6 +1841,10 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
     }
     const bool keep_going = (!res.hit_stop_token && !res.stopped_by_callback &&
                              static_cast<int>(res.tokens.size()) < max_new_tokens);
+    if (keep_going) {
+      // Overlap next round's Layer-0 PCIe DMA behind DFlash tap ingest + DFlash block drafting!
+      target.prefetch_layer0_dma();
+    }
     if (dflash_drafter && (keep_going || cfg.preserve_kv_on_exit)) {
       dflash_drafter->ingest_indexed_taps(target.tap_buffer_bf16(), accepted_nodes, target_base_seq,
                                           /*sync_after=*/!keep_going);

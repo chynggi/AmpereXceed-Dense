@@ -88,6 +88,16 @@ struct CpuNumaStripe {
   const float* down_T_d = nullptr;
 };
 
+// Binary-identical mirror of `kern::gpu::FitqAct128` written directly by GPU `k_rmsnorm_and_rot128` into mapped host RAM
+// (3.6x less PCIe D2H traffic and 0.00 ms CPU Phase-0 FWHT + INT8 quantization!).
+struct alignas(16) CpuPreQuantAct128 {
+  float scale;
+  float sum_a;
+  uint32_t pad[2];
+  int8_t qs[128];
+};
+static_assert(sizeof(CpuPreQuantAct128) == 144, "CpuPreQuantAct128 must match FitqAct128 (144 bytes)");
+
 // Repacked contiguous (optionally multi-NUMA striped & GeGLU-routed) FFN slice owned by CPU RAM for one layer:
 struct CpuFfnSlice {
   uint32_t type = 0;
@@ -106,6 +116,8 @@ struct CpuFfnSlice {
   //   `skip_ratio` : fraction `[0.0, 0.85]` of smallest-magnitude GeGLU neurons to skip (`0.0` = lossless dense).
   const float* gate_act_in = nullptr;
   float skip_ratio = 0.0f;
+  // Optional GPU-produced rotated INT8 activations `[M, n_embd / 128]` (eliminates CPU Phase-0 FWHT + quant!).
+  const CpuPreQuantAct128* prequant_x = nullptr;
 };
 
 // General single-threaded or worker-range matrix-vector / small-batch GEMM (`y[M, N] = x[M, K] * W[N, K]^T`).
@@ -127,6 +139,7 @@ class CpuFfnPool {
   CpuFfnPool& operator=(const CpuFfnPool&) = delete;
 
   int num_threads() const { return num_threads_; }
+  int local_threads() const { return local_threads_; }
   int num_stripes() const { return static_cast<int>(stripe_nodes_.size()); }
   int stripe_numa_node(int s) const { return stripe_nodes_[static_cast<size_t>(s)]; }
 
@@ -153,12 +166,17 @@ class CpuFfnPool {
   void run_sparse_geglu_worker(int tid);
 
   int num_threads_ = 1;
+  int local_threads_ = 1;                  // DRAM-local physical cores used for M <= 2 (bandwidth-bound)
+  int active_threads_ = 1;                 // Active workers for current job (`local_threads_` at M<=2, `num_threads_` at M>=3)
+  bool job_parallel_p1_quant_ = false;     // True when Phase-1 workers quantize `h_mid_` in-place while L1-hot
+  bool job_has_x_sum_ = true;              // False when `x` came from GPU `CpuPreQuantAct128` (`x_qsum` holds exact GPU sum_a)
   bool use_avx2_ = false;
   bool exact_fp32_ = false;
-  std::vector<int> stripe_nodes_;          // Distinct active NUMA nodes (size S >= 1)
+  std::vector<int> stripe_nodes_;          // Distinct active DRAM NUMA nodes (size S >= 1)
   std::vector<int> thread_stripe_;         // Stripe index `s in [0..S-1]` per worker thread
-  std::vector<int> thread_rank_in_stripe_; // Rank of worker within its NUMA stripe
-  std::vector<int> stripe_thread_count_;   // Number of workers in each NUMA stripe
+  std::vector<int> thread_rank_in_stripe_; // Rank of worker within its NUMA stripe (all-core mode)
+  std::vector<int> stripe_thread_count_;   // Total workers in each NUMA stripe (all-core mode)
+  std::vector<int> stripe_local_count_;    // Local-DRAM workers in each NUMA stripe (M <= 2 mode)
   std::vector<std::thread> workers_;
 
   // Job parameters (immutable while job is active).
@@ -197,6 +215,8 @@ class CpuFfnPool {
   std::atomic<uint64_t> epoch_{0};
   std::atomic<int> parked_workers_{0};
   std::atomic<int> p1_done_{0};
+  std::atomic<uint64_t> q_epoch_{0};
+  std::atomic<int> q_done_{0};
   std::atomic<uint64_t> p2_epoch_{0};
   std::atomic<int> p2_done_{0};
   std::atomic<bool> busy_flag_{false};

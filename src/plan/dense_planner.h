@@ -30,7 +30,8 @@ struct HardwareEnvelope {
   double gddr_bw_gbs = 328.0;
   double pcie_h2d_bw_gbs = 13.0;
   double cpu_avx2_bw_gbs = 50.0;   // Effective Dual-Memory-Die NUMA + vpmaddubsw INT8 AVX2 BW
-  int cpu_workers = 12;
+  int cpu_workers = 12;            // DRAM-local physical cores (e.g. 12 on 2970WX Nodes {0, 2})
+  int cpu_total_phys_cores = 12;   // ALL physical cores (e.g. 24 on 2970WX for M >= 3 compute-bound AVX2!)
   std::vector<int> active_numa_nodes;  // Memory-controller NUMA nodes selected for striping (e.g. {0, 2} on 2970WX)
 };
 
@@ -40,9 +41,11 @@ struct PlanOptions {
   bool kv_fp8_or_q8 = true;              // v0.2 default ON: INT8 KV (+fp16 head scale) rescues ~650+ MiB VRAM!
   bool unified_global_kv = true;
   uint64_t drafter_vram_bytes = 160ull * 1024 * 1024;  // Compact 1-2L DFlash2/MTP head or 0 for Suffix/Self-Spec
-  uint64_t wddm_margin_bytes = 832ull * 1024 * 1024;   // Physical GDDR6 guard above WDDM eviction watermark!
+  uint64_t wddm_margin_bytes = 832ull * 1024 * 1024;   // Single physical GDDR6 guard above NVML free VRAM (no double-count!)
   bool enable_pcie_dma_overlap = true;
   bool enable_cpu_avx2_overlap = true;
+  // Optional manual override for overflow split fraction sent to PCIe DMA (`[0.0, 1.0]`, `< 0` = auto roofline):
+  double dma_share_override = -1.0;
   // Runtime GeGLU Gate-Driven Sparsity on CPU-spilled FFN neurons (`0.0` = 100% dense lossless; e.g. `0.60` = skip 60% near-zero GeGLU channels -> keep top 40% active!):
   double cpu_geglu_skip_ratio = 0.0;
 };

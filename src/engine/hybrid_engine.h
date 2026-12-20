@@ -118,6 +118,9 @@ class HybridDenseEngine {
   // Commits the accepted chain `accepted_nodes[0 .. K-1]` from the most recent `evaluate_tree()` call into canonical KV slots.
   void commit_tree_path(std::span<const int32_t> accepted_nodes);
 
+  // Overlaps Layer-0 Async PCIe H2D DMA slab prefetch behind DFlash-2 drafting (`0 ms` exposed Layer-0 PCIe latency!).
+  void prefetch_layer0_dma();
+
   // Configures 0-indexed target layer exit taps (e.g. `{1, 12, 23, 35, 46, 57}` for Gemma 4 31B DFlash).
   void configure_target_taps(std::span<const int32_t> layer_ids, PrefillTapCallback on_prefill_chunk = {});
 

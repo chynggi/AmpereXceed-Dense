@@ -111,6 +111,7 @@ HardwareEnvelope envelope_from_probe(const vx::probe::Result& pr, int gpu_idx) {
     env.active_numa_nodes.clear();
     env.cpu_workers = std::max(1, pr.cpu.physical_cores > 0 ? pr.cpu.physical_cores : 8);
   }
+  env.cpu_total_phys_cores = std::max(env.cpu_workers, pr.cpu.physical_cores > 0 ? pr.cpu.physical_cores : env.cpu_workers);
   // Under concurrent PCIe H2D DMA (~13 GB/s sharing DDR4 channels with CPU cores!), net concurrent Dual-NUMA
   // `vpmaddubsw` INT8 AVX2 read rate is ~66% of unloaded raw DRAM stream BW (~35 GB/s on 2970WX {0,2}).
   env.cpu_avx2_bw_gbs = std::max(18.0, (raw_ram_bw > 5.0 ? raw_ram_bw : 50.0) * 0.66);
@@ -137,10 +138,8 @@ HardwareEnvelope envelope_from_probe(const vx::probe::Result& pr, int gpu_idx) {
     if (nvml_free > 0 && nvml_free < env.vram_free_bytes) {
       env.vram_free_bytes = nvml_free;
     }
-    if (env.is_wddm && env.vram_free_bytes > (1152ull * 1024 * 1024)) {
-      // Reserve 1024 MiB for CUDA Context + WDDM DWM compositor headroom so SplitPlan NEVER triggers PCIe VRAM paging!
-      env.vram_free_bytes -= 1024ull * 1024 * 1024;
-    }
+    // Note: Do NOT subtract a second WDDM margin here — `build_split_plan` applies the single physical
+    // `opts.wddm_margin_bytes` guard above `env.vram_free_bytes` (fixes prior double-counted -1856 MiB loss!).
   }
   for (const auto& lk : pr.links) {
     if (lk.gpu == gpu_idx) {
@@ -275,7 +274,7 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   // 3. Exact Activation + Prefill/DMA Staging Workspace (accounts for 256-token prefill buffers + 2-slot prefill/DMA ping-pong!).
   uint64_t max_l_ffn = 0;
   for (uint64_t fb : m.layer_ffn_bytes) max_l_ffn = std::max(max_l_ffn, fb);
-  const uint64_t base_ws = 264ull * 1024 * 1024;
+  const uint64_t base_ws = 224ull * 1024 * 1024;
   p.drafter_vram_bytes = (opts.spec_window_m > 1) ? opts.drafter_vram_bytes : 0;
   const uint64_t all_vram_needed = p.kv_cache_vram_bytes + base_ws + p.drafter_vram_bytes +
                                    m.bytes_head + m.bytes_norms + m.bytes_attn_total + m.bytes_ffn_total;
@@ -354,13 +353,19 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   const bool can_unpack_i8 = (hw.host_ram_avail_bytes > (12ull * 1024 * 1024 * 1024));
   const double unpack_ratio = can_unpack_i8 ? (132.0 / std::max(34.0, avg_fitq_blk_b)) : 1.0;
 
-  // When a dedicated VRAM block drafter (e.g. DFlash `B = 16`, `drafter_vram_bytes > 512 MiB`) executes sustained `M = 16`
+  // When a dedicated VRAM block drafter (e.g. DFlash `B = 16`, `drafter_vram_bytes > 512 MiB`) executes sustained `M = 16..32`
   // verification windows every round, `sm_86` IMMA Tensor Core compute over PCIe DMA remains M-invariant while AVX2 CPU
-  // MAC count scales linearly with `M`. Shift overflow toward PCIe DMA -> GPU Tensor Cores to equalize round latency!
+  // scales across ALL physical cores (`cpu_total_phys_cores`, e.g. 24 cores on 2970WX) with `MR=2` bias-free `u8` GEMM!
   const bool sustained_large_m = (p.drafter_vram_bytes >= (512ull * 1024 * 1024)) && (opts.spec_window_m >= 8);
+  const double core_compute_boost =
+      std::clamp(static_cast<double>(std::max(hw.cpu_total_phys_cores, hw.cpu_workers)) / std::max(1, hw.cpu_workers), 1.0, 2.0);
+  // Calibrated on Threadripper 2970WX (24P zero-spill MR=2 u8 AVX2) + RTX 3060 (PCIe 3.0 x16 13.16 GB/s):
+  // hits exact `PCIe DMA == CPU AVX2` equilibrium (~60-64% DMA / ~36-40% CPU at M=16..32)!
+  const double mr2_u8_boost = 1.25;
   const double batch_cpu_factor = sustained_large_m
-                                      ? (1.0 / (1.0 + 0.17 * static_cast<double>(opts.spec_window_m - 1)))
-                                      : ((opts.spec_window_m > 4) ? 0.90 : 1.0);
+                                      ? std::min(1.0, (core_compute_boost * mr2_u8_boost) /
+                                                          (1.0 + 0.14 * static_cast<double>(std::min(opts.spec_window_m, 24) - 1)))
+                                      : ((opts.spec_window_m > 4) ? 0.92 : 1.0);
   const double m_cpu_eff = batch_cpu_factor * (use_vram_gate_router ? 0.68 : 1.0);
   const double active_frac = use_vram_gate_router ? (1.0 - skip_r) : 1.0;
   const double bw_dma = opts.enable_pcie_dma_overlap ? hw.pcie_h2d_bw_gbs : 0.0;
@@ -368,7 +373,10 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   const double eff_bw_cpu_logical = opts.enable_cpu_avx2_overlap
                                         ? ((hw.cpu_avx2_bw_gbs * m_cpu_eff) / std::max(0.1, cpu_bytes_factor))
                                         : 0.0;
-  const double dma_share = (bw_dma + eff_bw_cpu_logical > 1e-6) ? (bw_dma / (bw_dma + eff_bw_cpu_logical)) : 0.0;
+  const double auto_dma_share = (bw_dma + eff_bw_cpu_logical > 1e-6) ? (bw_dma / (bw_dma + eff_bw_cpu_logical)) : 0.0;
+  const double dma_share = (opts.dma_share_override >= 0.0)
+                               ? std::clamp(opts.dma_share_override, 0.0, 1.0)
+                               : auto_dma_share;
 
   // Compute how much VRAM we can devote to full VRAM blocks while reserving `1/3` gate bytes for any CPU-routed blocks!
   uint64_t total_ffn_bytes = m.bytes_ffn_total;

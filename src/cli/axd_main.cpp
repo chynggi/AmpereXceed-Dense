@@ -218,7 +218,9 @@ int cmd_plan(int argc, char** argv) {
     else if (a == "--kv-f16") popts.kv_fp8_or_q8 = false;
     else if (a == "--no-dma") popts.enable_pcie_dma_overlap = false;
     else if (a == "--no-cpu") popts.enable_cpu_avx2_overlap = false;
-    else vx::fail("vxd plan: unknown argument '{}'", a);
+    else if (a == "--dma-ratio") popts.dma_share_override = std::stod(std::string(next()));
+    else if (a == "--wddm-margin-mib") popts.wddm_margin_bytes = static_cast<uint64_t>(std::stoull(std::string(next()))) * 1024ull * 1024ull;
+    else vx::fail("axd plan: unknown argument '{}'", a);
   }
 
   axd::model::DenseModelSpec mspec;
@@ -916,11 +918,13 @@ int cmd_run(int argc, char** argv) {
   int max_ctx = 4096;
   int device = 0;
   int threads = 0;
-  int spec_m = 16;
+  int spec_m = 0;  // 0 = auto (32 on 3-Way Offload for Wide SpecTree, 16 on Full-VRAM!)
   int reps = 1;
   int cooldown_temp = 0;
   int cooldown_sec = 0;
   double geglu_skip = 0.0;
+  double dma_ratio = -1.0;
+  int wddm_margin_mib = -1;
   float relax_r = 0.30f;
   float relax_r_prose = 0.10f;
   bool no_relax = false;
@@ -962,6 +966,8 @@ int cmd_run(int argc, char** argv) {
     else if (a == "--relax-prose") { relax_r_prose = std::stof(std::string(next())); explicit_relax_prose = true; }
     else if (a == "--no-relax") { no_relax = true; relax_r = 0.0f; relax_r_prose = 0.0f; }
     else if (a == "--geglu-skip") geglu_skip = std::stod(std::string(next()));
+    else if (a == "--dma-ratio") dma_ratio = std::stod(std::string(next()));
+    else if (a == "--wddm-margin-mib") wddm_margin_mib = std::stoi(std::string(next()));
     else if (a == "--kv-q8") kv_q8 = true;
     else if (a == "--kv-f16") kv_q8 = false;
     else if (a == "--chat") chat_mode = 1;
@@ -1039,11 +1045,22 @@ int cmd_run(int argc, char** argv) {
 
   axd::plan::PlanOptions popts;
   popts.max_context = max_ctx;
-  popts.spec_window_m = (drafter_arg == "none") ? 1 : spec_m;
+  popts.spec_window_m = (drafter_arg == "none") ? 1 : ((spec_m > 0) ? spec_m : 16);
   popts.kv_fp8_or_q8 = kv_q8;
   popts.drafter_vram_bytes = drafter_vram_reserve;
   popts.cpu_geglu_skip_ratio = geglu_skip;
-  const auto splan = axd::plan::build_split_plan(bound.spec, hw, popts);
+  popts.dma_share_override = dma_ratio;
+  if (wddm_margin_mib >= 0) {
+    popts.wddm_margin_bytes = static_cast<uint64_t>(wddm_margin_mib) * 1024ull * 1024ull;
+  }
+  auto splan = axd::plan::build_split_plan(bound.spec, hw, popts);
+  const bool auto_wide_spec = (drafter_arg != "none") && (spec_m <= 0) &&
+                              ((splan.host_pinned_dma_bytes + splan.host_avx2_ram_bytes) > 0);
+  const int eff_spec_m = (drafter_arg == "none") ? 1 : (auto_wide_spec ? 32 : ((spec_m > 0) ? spec_m : 16));
+  if (auto_wide_spec) {
+    popts.spec_window_m = eff_spec_m;
+    splan = axd::plan::build_split_plan(bound.spec, hw, popts);
+  }
   const std::string plan_txt = axd::plan::format_split_plan(bound.spec, splan);
   std::fwrite(plan_txt.data(), 1, plan_txt.size(), stdout);
 
@@ -1217,7 +1234,7 @@ int cmd_run(int argc, char** argv) {
       }
 
       axd::spec::SpecConfig scfg;
-      scfg.window_size = (drafter_arg == "none") ? 1 : spec_m;
+      scfg.window_size = eff_spec_m;
       scfg.temperature = temp;
       const bool active_relax = (!no_relax) && (temp <= 0.0f) && (!grammar) && (drafter_arg != "none") && (relax_r > 0.0f || relax_r_prose > 0.0f);
       scfg.relax_r = active_relax ? relax_r : 0.0f;
@@ -1304,6 +1321,8 @@ int cmd_serve(int argc, char** argv) {
   int threads = 0;
   int spec_m = 16;
   double geglu_skip = 0.0;
+  double dma_ratio = -1.0;
+  int wddm_margin_mib = -1;
   bool kv_q8 = true;
 
   for (int i = 2; i < argc; ++i) {
@@ -1329,6 +1348,8 @@ int cmd_serve(int argc, char** argv) {
     else if (a == "--relax-prose") srv_cfg.default_relax_r_prose = std::stof(std::string(next()));
     else if (a == "--no-relax") { srv_cfg.default_relax_r = 0.0f; srv_cfg.default_relax_r_prose = 0.0f; }
     else if (a == "--geglu-skip") geglu_skip = std::stod(std::string(next()));
+    else if (a == "--dma-ratio") dma_ratio = std::stod(std::string(next()));
+    else if (a == "--wddm-margin-mib") wddm_margin_mib = std::stoi(std::string(next()));
     else if (a == "--kv-q8") kv_q8 = true;
     else if (a == "--kv-f16") kv_q8 = false;
     else vx::fail("axd serve: unknown argument '{}'", a);
@@ -1380,6 +1401,10 @@ int cmd_serve(int argc, char** argv) {
   popts.kv_fp8_or_q8 = kv_q8;
   popts.drafter_vram_bytes = drafter_vram_reserve;
   popts.cpu_geglu_skip_ratio = geglu_skip;
+  popts.dma_share_override = dma_ratio;
+  if (wddm_margin_mib >= 0) {
+    popts.wddm_margin_bytes = static_cast<uint64_t>(wddm_margin_mib) * 1024ull * 1024ull;
+  }
   const auto splan = axd::plan::build_split_plan(bound.spec, hw, popts);
   const std::string plan_txt = axd::plan::format_split_plan(bound.spec, splan);
   std::fwrite(plan_txt.data(), 1, plan_txt.size(), stdout);

@@ -1652,34 +1652,6 @@ CpuFfnPool::CpuFfnPool(int num_threads, const std::vector<int>& active_numa_node
     }
   }
 
-  // Reserve 2 unpinned physical cores on >=16-core hosts (for main thread + CUDA WDDM driver + OS background tasks)
-  // so Windows scheduler never preempts a spin-barrier worker into a 15.6 ms convoy! Keep DRAM stripes symmetric.
-  if (num_threads <= 0) {
-    int total_all = static_cast<int>(extra_cpus.size());
-    for (const auto& v : stripe_cpus) total_all += static_cast<int>(v.size());
-    if (total_all >= 16 && extra_cpus.size() >= 4) {
-      // Remove 1 core from the back of extra_cpus and 1 from the other compute die (first differing numa_node)
-      const int last_node = extra_cpus.back().numa_node;
-      extra_cpus.pop_back();
-      bool popped_other = false;
-      for (int i = static_cast<int>(extra_cpus.size()) - 1; i >= 0; --i) {
-        if (extra_cpus[static_cast<size_t>(i)].numa_node != last_node) {
-          extra_cpus.erase(extra_cpus.begin() + i);
-          popped_other = true;
-          break;
-        }
-      }
-      if (!popped_other && extra_cpus.size() >= 2) extra_cpus.pop_back();
-    } else if (total_all >= 8) {
-      for (auto& v : stripe_cpus) {
-        if (v.size() >= 4) {
-          v.pop_back();
-          break;
-        }
-      }
-    }
-  }
-
   int total_local_cores = 0;
   for (const auto& v : stripe_cpus) total_local_cores += static_cast<int>(v.size());
   const int total_all_cores = total_local_cores + static_cast<int>(extra_cpus.size());
@@ -2152,9 +2124,8 @@ void CpuFfnPool::worker_loop(int tid) {
       if (p1_done_.fetch_add(1, std::memory_order_acq_rel) + 1 == n_act) {
         p2_epoch_.store(target_p2, std::memory_order_release);
       } else {
-        int sp = 0;
         while (p2_epoch_.load(std::memory_order_acquire) < target_p2) {
-          if (++sp > 500000) { std::this_thread::yield(); sp = 0; } else cpu_spin_pause();
+          cpu_spin_pause();
         }
       }
 
@@ -2181,9 +2152,8 @@ void CpuFfnPool::worker_loop(int tid) {
         if (p1_done_.fetch_add(1, std::memory_order_acq_rel) + 1 == n_act) {
           q_epoch_.store(target_p2, std::memory_order_release);
         } else {
-          int sp = 0;
           while (q_epoch_.load(std::memory_order_acquire) < target_p2) {
-            if (++sp > 500000) { std::this_thread::yield(); sp = 0; } else cpu_spin_pause();
+            cpu_spin_pause();
           }
         }
 #if defined(__AVX2__) || defined(_MSC_VER)
@@ -2198,9 +2168,8 @@ void CpuFfnPool::worker_loop(int tid) {
         if (q_done_.fetch_add(1, std::memory_order_acq_rel) + 1 == n_act) {
           p2_epoch_.store(target_p2, std::memory_order_release);
         } else {
-          int sp = 0;
           while (p2_epoch_.load(std::memory_order_acquire) < target_p2) {
-            if (++sp > 500000) { std::this_thread::yield(); sp = 0; } else cpu_spin_pause();
+            cpu_spin_pause();
           }
         }
       } else {
@@ -2218,9 +2187,8 @@ void CpuFfnPool::worker_loop(int tid) {
 #endif
           p2_epoch_.store(target_p2, std::memory_order_release);
         } else {
-          int sp = 0;
           while (p2_epoch_.load(std::memory_order_acquire) < target_p2) {
-            if (++sp > 500000) { std::this_thread::yield(); sp = 0; } else cpu_spin_pause();
+            cpu_spin_pause();
           }
         }
       }

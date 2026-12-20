@@ -1,3 +1,4 @@
+#include "engine/engine_backend.h"
 #include "engine/hybrid_engine.h"
 
 #include <cuda_fp16.h>
@@ -259,7 +260,7 @@ static __global__ void __launch_bounds__(256) k_pack_single_tap_bf16(
 
 }  // namespace
 
-struct HybridDenseEngine::Impl {
+struct GgufEngineImpl {
   struct NumaSlabAllocation {
     uint8_t* ptr = nullptr;
     size_t bytes = 0;
@@ -481,7 +482,7 @@ struct HybridDenseEngine::Impl {
   cudaEvent_t pf_ev0 = nullptr;
   cudaEvent_t pf_ev1 = nullptr;
 
-  Impl(const ref::RawDenseWeights& rw, const plan::SplitPlan& sp, const EngineConfig& c)
+  GgufEngineImpl(const ref::RawDenseWeights& rw, const plan::SplitPlan& sp, const EngineConfig& c)
       : spec(rw.spec), plan(sp), cfg(c) {
     AXD_CU_CK(cudaSetDevice(cfg.device));
     unsigned int dev_flags = 0;
@@ -1176,7 +1177,7 @@ struct HybridDenseEngine::Impl {
     decode_graphs.clear();
   }
 
-  ~Impl() {
+  ~GgufEngineImpl() {
     if (compute_stream) (void)cudaStreamSynchronize(compute_stream);
     if (dec_prof_enabled && dec_prof_steps > 0) {
       const char* names[15] = {
@@ -2291,7 +2292,10 @@ struct HybridDenseEngine::Impl {
       (void)cudaGetLastError();
       return false;
     }
-    const size_t safety_reserve = std::max<size_t>(160ull << 20, cfg.reserved_vram_after_engine + (128ull << 20));
+    const uint64_t nvml_free = plan::query_physical_free_vram_bytes(cfg.device);
+    if (nvml_free > 0 && nvml_free < free_b) free_b = static_cast<size_t>(nvml_free);
+    const size_t base_guard = plan.hw.is_wddm ? (512ull << 20) : (160ull << 20);
+    const size_t safety_reserve = std::max<size_t>(base_guard, cfg.reserved_vram_after_engine + (192ull << 20));
     if (free_b <= safety_reserve) return false;
     const size_t avail_b = free_b - safety_reserve;
 
@@ -2922,356 +2926,412 @@ struct HybridDenseEngine::Impl {
   }
 };
 
+class GgufEngineBackend final : public EngineBackend {
+ public:
+  GgufEngineBackend(const ref::RawDenseWeights& weights,
+                    const plan::SplitPlan& split_plan,
+                    const EngineConfig& cfg)
+      : impl_(std::make_unique<GgufEngineImpl>(weights, split_plan, cfg)) {}
+
+  void reset_kv() override {
+    impl_->seq_len = 0;
+    impl_->max_seq_since_reset = 0;
+    impl_->last_tree_m = 0;
+  }
+
+  void truncate_kv(int new_seq_len) override {
+    impl_->seq_len = std::clamp(new_seq_len, 0, impl_->seq_len);
+    impl_->last_tree_m = 0;
+  }
+
+  bool can_reuse_kv_prefix(int prefix_len) const override {
+    if (prefix_len <= 0 || prefix_len > impl_->seq_len || prefix_len >= impl_->cfg.max_context) {
+      return false;
+    }
+    for (int l = 0; l < impl_->spec.n_layer; ++l) {
+      const auto& ls = impl_->spec.layers[l];
+      if (!ls.is_sliding) continue;
+      const auto& rt = impl_->layers[l];
+      const int overwritten_end = std::max(0, impl_->max_seq_since_reset - rt.swa_ring_cap);
+      const int oldest_needed = std::max(0, prefix_len - ls.sliding_window + 1);
+      if (overwritten_end > oldest_needed) return false;
+    }
+    return true;
+  }
+
+  int seq_len() const override { return impl_->seq_len; }
+  bool uses_int8_kv() const override { return impl_->kv_int8; }
+  const model::DenseModelSpec& spec() const override { return impl_->spec; }
+  const plan::SplitPlan& split_plan() const override { return impl_->plan; }
+  const EngineStats& stats() const override { return impl_->stats; }
+
+  int32_t prefill(std::span<const int32_t> prompt_tokens,
+                  float* last_logits_out,
+                  std::span<const MultimodalEmbedSpan> mm_spans) override {
+    if (prompt_tokens.empty()) vx::fail("HybridDenseEngine::prefill: empty prompt");
+    const auto t0 = std::chrono::steady_clock::now();
+    if (impl_->pf_prof_enabled) {
+      for (int i = 0; i < 15; ++i) impl_->pf_prof_ms[i] = 0.0;
+      impl_->pf_prof_chunks = 0;
+      impl_->pf_prof_tokens = 0;
+    }
+
+    int32_t next_tok = 0;
+    const size_t total = prompt_tokens.size();
+    const int micro_tile = (impl_->cfg.prefill_superchunk_micro > 0)
+                               ? std::min(impl_->max_batch, impl_->cfg.prefill_superchunk_micro)
+                               : impl_->max_batch;
+    const bool sc_disabled = []() {
+      const char* e = std::getenv("AXD_DISABLE_SUPERCHUNK");
+      return e && e[0] == '1';
+    }();
+    bool used_superchunk = false;
+    if (!sc_disabled && impl_->any_non_sp_gpu_slice && total > static_cast<size_t>(micro_tile)) {
+      used_superchunk = impl_->try_prefill_layer_first_superchunk(
+          prompt_tokens, last_logits_out, mm_spans, micro_tile, next_tok);
+    }
+    const size_t pf_chunk_cap = static_cast<size_t>(impl_->max_batch);
+    std::vector<MultimodalEmbedSpan> chunk_spans;
+    for (size_t off = 0; !used_superchunk && off < total; off += pf_chunk_cap) {
+      const int chunk = static_cast<int>(std::min<size_t>(pf_chunk_cap, total - off));
+      const bool is_last = (off + chunk == total);
+      std::vector<int32_t> pos(static_cast<size_t>(chunk));
+      for (int i = 0; i < chunk; ++i) pos[static_cast<size_t>(i)] = impl_->seq_len + i;
+
+      chunk_spans.clear();
+      const int c_lo = static_cast<int>(off);
+      const int c_hi = c_lo + chunk;
+      for (const auto& sp : mm_spans) {
+        if (sp.num_tokens <= 0 || !sp.embeds_f32) continue;
+        const int s_lo = std::max(c_lo, sp.token_offset);
+        const int s_hi = std::min(c_hi, sp.token_offset + sp.num_tokens);
+        if (s_lo < s_hi) {
+          const size_t row_skip = static_cast<size_t>(s_lo - sp.token_offset);
+          chunk_spans.push_back(MultimodalEmbedSpan{
+              s_lo - c_lo,
+              s_hi - s_lo,
+              sp.embeds_f32 + row_skip * static_cast<size_t>(impl_->spec.n_embd),
+          });
+        }
+      }
+
+      const int chunk_start_pos = impl_->seq_len;
+      impl_->forward_body(prompt_tokens.data() + off, chunk, impl_->seq_len,
+                          pos.data(), nullptr, nullptr, nullptr,
+                          /*is_prefill_chunk=*/(chunk > 16),
+                          /*last_token_logits_only=*/true,
+                          /*need_host_logits=*/(is_last && last_logits_out != nullptr),
+                          /*want_top20=*/false,
+                          /*skip_lm_head=*/(!is_last),
+                          chunk_spans);
+      impl_->seq_len += chunk;
+      impl_->max_seq_since_reset = std::max(impl_->max_seq_since_reset, impl_->seq_len);
+      if (impl_->on_prefill_tap_chunk && impl_->d_tap_bf16 != nullptr) {
+        AXD_CU_CK(cudaStreamSynchronize(impl_->compute_stream));
+        const size_t tap_row_elems = impl_->tap_layer_ids.size() * static_cast<size_t>(impl_->spec.n_embd);
+        for (int sub = 0; sub < chunk; sub += kPrefillChunkSize) {
+          const int n_sub = std::min(kPrefillChunkSize, chunk - sub);
+          impl_->on_prefill_tap_chunk(impl_->d_tap_bf16 + static_cast<size_t>(sub) * tap_row_elems,
+                                      chunk_start_pos + sub, n_sub);
+        }
+      }
+      if (is_last) {
+        AXD_CU_CK(cudaMemcpyAsync(&next_tok, impl_->d_argmax, sizeof(int32_t),
+                                  cudaMemcpyDeviceToHost, impl_->compute_stream));
+        if (last_logits_out) {
+          AXD_CU_CK(cudaMemcpyAsync(last_logits_out, impl_->d_logits,
+                                    static_cast<size_t>(impl_->spec.n_vocab) * sizeof(float),
+                                    cudaMemcpyDeviceToHost, impl_->compute_stream));
+        }
+      }
+    }
+    AXD_CU_CK(cudaStreamSynchronize(impl_->compute_stream));
+
+    const auto t1 = std::chrono::steady_clock::now();
+    const double wall_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    impl_->stats.prefill_tokens += total;
+    impl_->stats.prefill_ms += wall_ms;
+    if (impl_->pf_prof_enabled && impl_->pf_prof_chunks > 0) {
+      const char* names[15] = {
+          "Embed", "AttnNorm+Rot", "QKV+Gate_Lin", "QKVPrep+KVWr",
+          "FlashAttn_SWA", "FlashAttn_Glob", "AttnGate+Rot", "Wo_Lin",
+          "PostNorm+Res", "FFNNorm+Rot", "GateUp_Lin", "SwiGLU+Rot",
+          "Down_Lin", "LMHead_Lin", "Argmax/Top20"};
+      double sum_ms = 0.0;
+      for (int i = 0; i < 15; ++i) sum_ms += impl_->pf_prof_ms[i];
+      std::printf("[PF-PROF] total=%zu tok (%d chunks, max_batch=%d, scratch=%.1f MiB) wall=%.1f ms (%.1f tok/s) sum=%.1f ms:\n",
+                  total, impl_->pf_prof_chunks, impl_->max_batch, impl_->w_full_f16_bytes / 1048576.0,
+                  wall_ms, total * 1000.0 / wall_ms, sum_ms);
+      for (int i = 0; i < 15; ++i) {
+        std::printf("  %-15s %8.2f ms (%5.1f%%)\n", names[i], impl_->pf_prof_ms[i],
+                    sum_ms > 0.0 ? (100.0 * impl_->pf_prof_ms[i] / sum_ms) : 0.0);
+      }
+    }
+    return next_tok;
+  }
+
+  int32_t decode_one(int32_t token_id, float* logits_out) override {
+    const auto t0 = std::chrono::steady_clock::now();
+    const int32_t pos = impl_->seq_len;
+    impl_->forward_body(&token_id, 1, impl_->seq_len, &pos, nullptr, nullptr, nullptr,
+                        /*is_prefill_chunk=*/false, /*last_token_logits_only=*/false,
+                        /*need_host_logits=*/(logits_out != nullptr));
+    AXD_CU_CK(cudaMemcpyAsync(impl_->h_argmax_pin, impl_->d_argmax, sizeof(int32_t),
+                              cudaMemcpyDeviceToHost, impl_->compute_stream));
+    if (logits_out) {
+      AXD_CU_CK(cudaMemcpyAsync(logits_out, impl_->d_logits,
+                                static_cast<size_t>(impl_->spec.n_vocab) * sizeof(float),
+                                cudaMemcpyDeviceToHost, impl_->compute_stream));
+    }
+    AXD_CU_CK(cudaStreamSynchronize(impl_->compute_stream));
+    const int32_t next_tok = impl_->h_argmax_pin[0];
+    impl_->seq_len += 1;
+    impl_->max_seq_since_reset = std::max(impl_->max_seq_since_reset, impl_->seq_len);
+
+    const auto t1 = std::chrono::steady_clock::now();
+    impl_->stats.decode_steps += 1;
+    impl_->stats.decode_tokens += 1;
+    impl_->stats.decode_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+    return next_tok;
+  }
+
+  void evaluate_tree(const TreeWindow& tree,
+                     int32_t* argmax_per_node,
+                     float* logits_out,
+                     Top20Row* top20_out) override {
+    const int M = static_cast<int>(tree.tokens.size());
+    if (M <= 0 || M > kMaxSpecWindow) {
+      vx::fail("HybridDenseEngine::evaluate_tree: M={} out of [1, {}]", M, kMaxSpecWindow);
+    }
+    if (static_cast<int>(tree.parent.size()) != M) {
+      vx::fail("HybridDenseEngine::evaluate_tree: parent.size() != tokens.size()");
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<int32_t> depth(static_cast<size_t>(M), 0);
+    std::vector<int32_t> pos(static_cast<size_t>(M), 0);
+    std::vector<uint32_t> mask(static_cast<size_t>(M), 0u);
+    impl_->last_slots_swa.resize(static_cast<size_t>(M));
+    impl_->last_slots_glob.resize(static_cast<size_t>(M));
+
+    int swa_ring = std::max(1024, kPrefillChunkSize);
+    for (size_t l = 0; l < impl_->spec.layers.size(); ++l) {
+      if (impl_->spec.layers[l].is_sliding && impl_->layers[l].swa_ring_cap > 0) {
+        swa_ring = impl_->layers[l].swa_ring_cap;
+        break;
+      }
+    }
+
+    for (int m = 0; m < M; ++m) {
+      if (m == 0) {
+        depth[0] = 0;
+        mask[0] = 1u;
+      } else {
+        const int p = tree.parent[static_cast<size_t>(m)];
+        if (p < 0 || p >= m) vx::fail("evaluate_tree: invalid parent[{}] = {}", m, p);
+        depth[static_cast<size_t>(m)] = depth[static_cast<size_t>(p)] + 1;
+        mask[static_cast<size_t>(m)] = mask[static_cast<size_t>(p)] | (1u << m);
+      }
+      pos[static_cast<size_t>(m)] = impl_->seq_len + depth[static_cast<size_t>(m)];
+      impl_->last_slots_swa[static_cast<size_t>(m)] = swa_ring + m;
+      impl_->last_slots_glob[static_cast<size_t>(m)] = impl_->seq_len + m;
+    }
+    impl_->last_tree_m = M;
+
+    const bool want_top20 = (top20_out != nullptr);
+    impl_->forward_body(tree.tokens.data(), M, impl_->seq_len,
+                        pos.data(), impl_->last_slots_swa.data(), impl_->last_slots_glob.data(),
+                        mask.data(), /*is_prefill_chunk=*/false, /*last_token_logits_only=*/false,
+                        /*need_host_logits=*/(logits_out != nullptr),
+                        want_top20);
+
+    if (argmax_per_node) {
+      AXD_CU_CK(cudaMemcpyAsync(impl_->h_argmax_pin, impl_->d_argmax,
+                                static_cast<size_t>(M) * sizeof(int32_t),
+                                cudaMemcpyDeviceToHost, impl_->compute_stream));
+    }
+    if (want_top20) {
+      const size_t k_cnt = static_cast<size_t>(M) * kern::gpu::kTopK20;
+      AXD_CU_CK(cudaMemcpyAsync(impl_->h_top20_val_pin, impl_->d_top20_val,
+                                k_cnt * sizeof(float), cudaMemcpyDeviceToHost, impl_->compute_stream));
+      AXD_CU_CK(cudaMemcpyAsync(impl_->h_top20_idx_pin, impl_->d_top20_idx,
+                                k_cnt * sizeof(int32_t), cudaMemcpyDeviceToHost, impl_->compute_stream));
+    }
+    if (logits_out) {
+      AXD_CU_CK(cudaMemcpyAsync(logits_out, impl_->d_logits,
+                                static_cast<size_t>(M) * impl_->spec.n_vocab * sizeof(float),
+                                cudaMemcpyDeviceToHost, impl_->compute_stream));
+    }
+    AXD_CU_CK(cudaStreamSynchronize(impl_->compute_stream));
+    if (argmax_per_node) {
+      std::memcpy(argmax_per_node, impl_->h_argmax_pin, static_cast<size_t>(M) * sizeof(int32_t));
+    }
+    if (want_top20) {
+      for (int m = 0; m < M; ++m) {
+        std::memcpy(top20_out[m].vals, impl_->h_top20_val_pin + static_cast<size_t>(m) * Top20Row::kK,
+                    Top20Row::kK * sizeof(float));
+        std::memcpy(top20_out[m].ids, impl_->h_top20_idx_pin + static_cast<size_t>(m) * Top20Row::kK,
+                    Top20Row::kK * sizeof(int32_t));
+      }
+    }
+
+    const auto t1 = std::chrono::steady_clock::now();
+    impl_->stats.decode_steps += 1;
+    impl_->stats.decode_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+  }
+
+  void commit_tree_path(std::span<const int32_t> accepted_nodes) override {
+    if (accepted_nodes.empty()) return;
+    const int K = static_cast<int>(accepted_nodes.size());
+    if (K > kMaxSpecWindow) vx::fail("commit_tree_path: accepted_nodes.size() {} > {}", K, kMaxSpecWindow);
+    TreeCommitPlan32 cplan{};
+    cplan.seq_base = impl_->seq_len;
+    for (int step = 0; step < K; ++step) {
+      const int node = accepted_nodes[static_cast<size_t>(step)];
+      if (node < 0 || node >= impl_->last_tree_m) vx::fail("commit_tree_path: node {} out of range", node);
+      cplan.src_swa[step] = impl_->last_slots_swa[static_cast<size_t>(node)];
+      cplan.src_glob[step] = impl_->last_slots_glob[static_cast<size_t>(node)];
+    }
+    const int max_kv_blocks = (impl_->max_kv_dim + 255) / 256;
+    const dim3 grid(static_cast<unsigned>(std::max(1, max_kv_blocks)),
+                    static_cast<unsigned>(impl_->spec.n_layer));
+    if (impl_->kv_int8) {
+      k_commit_kv_all_layers<true><<<grid, 256, 0, impl_->compute_stream>>>(impl_->d_kv_commit_descs, cplan, K);
+    } else {
+      k_commit_kv_all_layers<false><<<grid, 256, 0, impl_->compute_stream>>>(impl_->d_kv_commit_descs, cplan, K);
+    }
+    impl_->seq_len += K;
+    impl_->max_seq_since_reset = std::max(impl_->max_seq_since_reset, impl_->seq_len);
+    impl_->stats.decode_tokens += accepted_nodes.size();
+  }
+
+  void prefetch_layer0_dma() override {
+    if (impl_->layer0_dma_prefetched) return;
+    if (impl_->layers.empty() || impl_->layers[0].n_dma <= 0) return;
+    const auto& rt0 = impl_->layers[0];
+    AXD_CU_CK(cudaMemcpyAsync(impl_->d_dma_pingpong[0], rt0.h_dma_slab, rt0.dma_total_bytes,
+                              cudaMemcpyHostToDevice, impl_->dma_stream));
+    AXD_CU_CK(cudaEventRecord(impl_->ev_dma_ready[0], impl_->dma_stream));
+    (void)cudaStreamQuery(impl_->dma_stream);
+    impl_->layer0_dma_prefetched = true;
+  }
+
+  void configure_target_taps(std::span<const int32_t> layer_ids,
+                             PrefillTapCallback on_prefill_chunk) override {
+    AXD_CU_CK(cudaSetDevice(impl_->cfg.device));
+    const bool same_layers =
+        (layer_ids.size() == impl_->tap_layer_ids.size()) &&
+        std::equal(layer_ids.begin(), layer_ids.end(), impl_->tap_layer_ids.begin());
+    impl_->on_prefill_tap_chunk = std::move(on_prefill_chunk);
+    if (same_layers && (layer_ids.empty() || impl_->d_tap_bf16 != nullptr)) {
+      return;
+    }
+    impl_->clear_decode_graphs();
+    impl_->tap_layer_ids.assign(layer_ids.begin(), layer_ids.end());
+    if (impl_->tap_layer_ids.empty()) return;
+
+    for (int32_t lid : impl_->tap_layer_ids) {
+      if (lid < 0 || lid >= impl_->spec.n_layer) {
+        vx::fail("HybridDenseEngine::configure_target_taps: layer_id {} out of [0, {})", lid, impl_->spec.n_layer);
+      }
+    }
+    const size_t need_bytes = static_cast<size_t>(impl_->max_batch) *
+                              impl_->tap_layer_ids.size() *
+                              static_cast<size_t>(impl_->spec.n_embd) *
+                              sizeof(uint16_t);
+    if (need_bytes > impl_->d_tap_alloc_bytes) {
+      if (impl_->d_tap_bf16) AXD_CU_CK(cudaFree(impl_->d_tap_bf16));
+      impl_->d_tap_bf16 = nullptr;
+      AXD_CU_CK(cudaMalloc(&impl_->d_tap_bf16, need_bytes));
+      impl_->d_tap_alloc_bytes = need_bytes;
+    }
+  }
+
+  const uint16_t* tap_buffer_bf16() const override { return impl_->d_tap_bf16; }
+  int tap_concat_dim() const override { return static_cast<int>(impl_->tap_layer_ids.size()) * impl_->spec.n_embd; }
+
+  SharedHeadView shared_output_head() const override {
+    SharedHeadView v;
+    v.d_weight = impl_->d_output_head;
+    v.type = impl_->head_type;
+    v.row_bytes = impl_->head_rb;
+    v.n_vocab = impl_->spec.n_vocab;
+    v.n_embd = impl_->spec.n_embd;
+    v.fitq_sp = impl_->head_is_sp;
+    return v;
+  }
+
+  void dequant_token_embedding(int32_t token_id, float* out_f32, float scale) const override {
+    if (token_id < 0 || token_id >= impl_->spec.n_vocab) {
+      vx::fail("HybridDenseEngine::dequant_token_embedding: token_id {} out of [0, {})", token_id, impl_->spec.n_vocab);
+    }
+    vx::quant::dequant_row(impl_->embd_type,
+                           impl_->h_token_embd.data() + static_cast<size_t>(token_id) * impl_->embd_rb,
+                           impl_->spec.n_embd, out_f32);
+    if (scale != 1.0f) {
+      for (int i = 0; i < impl_->spec.n_embd; ++i) out_f32[i] *= scale;
+    }
+  }
+
+ private:
+  std::unique_ptr<GgufEngineImpl> impl_;
+};
+
 HybridDenseEngine::HybridDenseEngine(const ref::RawDenseWeights& weights,
                                      const plan::SplitPlan& split_plan,
                                      const EngineConfig& cfg)
-    : impl_(std::make_unique<Impl>(weights, split_plan, cfg)) {}
+    : backend_(std::make_unique<GgufEngineBackend>(weights, split_plan, cfg)) {}
+
+HybridDenseEngine::HybridDenseEngine(const fitq::Fitq1DenseWeights& weights,
+                                     const plan::SplitPlan& split_plan,
+                                     const EngineConfig& cfg)
+    : backend_(make_fitq1_engine_backend(weights, split_plan, cfg)) {}
 
 HybridDenseEngine::~HybridDenseEngine() = default;
 
-void HybridDenseEngine::reset_kv() {
-  impl_->seq_len = 0;
-  impl_->max_seq_since_reset = 0;
-  impl_->last_tree_m = 0;
-}
-
-void HybridDenseEngine::truncate_kv(int new_seq_len) {
-  impl_->seq_len = std::clamp(new_seq_len, 0, impl_->seq_len);
-  impl_->last_tree_m = 0;
-}
-
-bool HybridDenseEngine::can_reuse_kv_prefix(int prefix_len) const {
-  if (prefix_len <= 0 || prefix_len > impl_->seq_len || prefix_len >= impl_->cfg.max_context) {
-    return false;
-  }
-  for (int l = 0; l < impl_->spec.n_layer; ++l) {
-    const auto& ls = impl_->spec.layers[l];
-    if (!ls.is_sliding) continue;
-    const auto& rt = impl_->layers[l];
-    const int overwritten_end = std::max(0, impl_->max_seq_since_reset - rt.swa_ring_cap);
-    const int oldest_needed = std::max(0, prefix_len - ls.sliding_window + 1);
-    if (overwritten_end > oldest_needed) return false;
-  }
-  return true;
-}
-
-int HybridDenseEngine::seq_len() const { return impl_->seq_len; }
-bool HybridDenseEngine::uses_int8_kv() const { return impl_->kv_int8; }
-const model::DenseModelSpec& HybridDenseEngine::spec() const { return impl_->spec; }
-const plan::SplitPlan& HybridDenseEngine::split_plan() const { return impl_->plan; }
-const EngineStats& HybridDenseEngine::stats() const { return impl_->stats; }
+void HybridDenseEngine::reset_kv() { backend_->reset_kv(); }
+void HybridDenseEngine::truncate_kv(int new_seq_len) { backend_->truncate_kv(new_seq_len); }
+bool HybridDenseEngine::can_reuse_kv_prefix(int prefix_len) const { return backend_->can_reuse_kv_prefix(prefix_len); }
+int HybridDenseEngine::seq_len() const { return backend_->seq_len(); }
+bool HybridDenseEngine::uses_int8_kv() const { return backend_->uses_int8_kv(); }
+const model::DenseModelSpec& HybridDenseEngine::spec() const { return backend_->spec(); }
+const plan::SplitPlan& HybridDenseEngine::split_plan() const { return backend_->split_plan(); }
+const EngineStats& HybridDenseEngine::stats() const { return backend_->stats(); }
 
 int32_t HybridDenseEngine::prefill(std::span<const int32_t> prompt_tokens,
                                    float* last_logits_out,
                                    std::span<const MultimodalEmbedSpan> mm_spans) {
-  if (prompt_tokens.empty()) vx::fail("HybridDenseEngine::prefill: empty prompt");
-  const auto t0 = std::chrono::steady_clock::now();
-  if (impl_->pf_prof_enabled) {
-    for (int i = 0; i < 15; ++i) impl_->pf_prof_ms[i] = 0.0;
-    impl_->pf_prof_chunks = 0;
-    impl_->pf_prof_tokens = 0;
-  }
-
-  int32_t next_tok = 0;
-  const size_t total = prompt_tokens.size();
-  const int micro_tile = (impl_->cfg.prefill_superchunk_micro > 0)
-                             ? std::min(impl_->max_batch, impl_->cfg.prefill_superchunk_micro)
-                             : impl_->max_batch;
-  const bool sc_disabled = []() {
-    const char* e = std::getenv("AXD_DISABLE_SUPERCHUNK");
-    return e && e[0] == '1';
-  }();
-  bool used_superchunk = false;
-  if (!sc_disabled && impl_->any_non_sp_gpu_slice && total > static_cast<size_t>(micro_tile)) {
-    used_superchunk = impl_->try_prefill_layer_first_superchunk(
-        prompt_tokens, last_logits_out, mm_spans, micro_tile, next_tok);
-  }
-  const size_t pf_chunk_cap = static_cast<size_t>(impl_->max_batch);
-  std::vector<MultimodalEmbedSpan> chunk_spans;
-  for (size_t off = 0; !used_superchunk && off < total; off += pf_chunk_cap) {
-    const int chunk = static_cast<int>(std::min<size_t>(pf_chunk_cap, total - off));
-    const bool is_last = (off + chunk == total);
-    std::vector<int32_t> pos(static_cast<size_t>(chunk));
-    for (int i = 0; i < chunk; ++i) pos[static_cast<size_t>(i)] = impl_->seq_len + i;
-
-    chunk_spans.clear();
-    const int c_lo = static_cast<int>(off);
-    const int c_hi = c_lo + chunk;
-    for (const auto& sp : mm_spans) {
-      if (sp.num_tokens <= 0 || !sp.embeds_f32) continue;
-      const int s_lo = std::max(c_lo, sp.token_offset);
-      const int s_hi = std::min(c_hi, sp.token_offset + sp.num_tokens);
-      if (s_lo < s_hi) {
-        const size_t row_skip = static_cast<size_t>(s_lo - sp.token_offset);
-        chunk_spans.push_back(MultimodalEmbedSpan{
-            s_lo - c_lo,
-            s_hi - s_lo,
-            sp.embeds_f32 + row_skip * static_cast<size_t>(impl_->spec.n_embd),
-        });
-      }
-    }
-
-    const int chunk_start_pos = impl_->seq_len;
-    impl_->forward_body(prompt_tokens.data() + off, chunk, impl_->seq_len,
-                        pos.data(), nullptr, nullptr, nullptr,
-                        /*is_prefill_chunk=*/(chunk > 16),
-                        /*last_token_logits_only=*/true,
-                        /*need_host_logits=*/(is_last && last_logits_out != nullptr),
-                        /*want_top20=*/false,
-                        /*skip_lm_head=*/(!is_last),
-                        chunk_spans);
-    impl_->seq_len += chunk;
-    impl_->max_seq_since_reset = std::max(impl_->max_seq_since_reset, impl_->seq_len);
-    if (impl_->on_prefill_tap_chunk && impl_->d_tap_bf16 != nullptr) {
-      AXD_CU_CK(cudaStreamSynchronize(impl_->compute_stream));
-      const size_t tap_row_elems = impl_->tap_layer_ids.size() * static_cast<size_t>(impl_->spec.n_embd);
-      for (int sub = 0; sub < chunk; sub += kPrefillChunkSize) {
-        const int n_sub = std::min(kPrefillChunkSize, chunk - sub);
-        impl_->on_prefill_tap_chunk(impl_->d_tap_bf16 + static_cast<size_t>(sub) * tap_row_elems,
-                                    chunk_start_pos + sub, n_sub);
-      }
-    }
-    if (is_last) {
-      AXD_CU_CK(cudaMemcpyAsync(&next_tok, impl_->d_argmax, sizeof(int32_t),
-                                cudaMemcpyDeviceToHost, impl_->compute_stream));
-      if (last_logits_out) {
-        AXD_CU_CK(cudaMemcpyAsync(last_logits_out, impl_->d_logits,
-                                  static_cast<size_t>(impl_->spec.n_vocab) * sizeof(float),
-                                  cudaMemcpyDeviceToHost, impl_->compute_stream));
-      }
-    }
-  }
-  AXD_CU_CK(cudaStreamSynchronize(impl_->compute_stream));
-
-  const auto t1 = std::chrono::steady_clock::now();
-  const double wall_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-  impl_->stats.prefill_tokens += total;
-  impl_->stats.prefill_ms += wall_ms;
-  if (impl_->pf_prof_enabled && impl_->pf_prof_chunks > 0) {
-    const char* names[15] = {
-        "Embed", "AttnNorm+Rot", "QKV+Gate_Lin", "QKVPrep+KVWr",
-        "FlashAttn_SWA", "FlashAttn_Glob", "AttnGate+Rot", "Wo_Lin",
-        "PostNorm+Res", "FFNNorm+Rot", "GateUp_Lin", "SwiGLU+Rot",
-        "Down_Lin", "LMHead_Lin", "Argmax/Top20"};
-    double sum_ms = 0.0;
-    for (int i = 0; i < 15; ++i) sum_ms += impl_->pf_prof_ms[i];
-    std::printf("[PF-PROF] total=%zu tok (%d chunks, max_batch=%d, scratch=%.1f MiB) wall=%.1f ms (%.1f tok/s) sum=%.1f ms:\n",
-                total, impl_->pf_prof_chunks, impl_->max_batch, impl_->w_full_f16_bytes / 1048576.0,
-                wall_ms, total * 1000.0 / wall_ms, sum_ms);
-    for (int i = 0; i < 15; ++i) {
-      std::printf("  %-15s %8.2f ms (%5.1f%%)\n", names[i], impl_->pf_prof_ms[i],
-                  sum_ms > 0.0 ? (100.0 * impl_->pf_prof_ms[i] / sum_ms) : 0.0);
-    }
-  }
-  return next_tok;
+  return backend_->prefill(prompt_tokens, last_logits_out, mm_spans);
 }
 
 int32_t HybridDenseEngine::decode_one(int32_t token_id, float* logits_out) {
-  const auto t0 = std::chrono::steady_clock::now();
-  const int32_t pos = impl_->seq_len;
-  impl_->forward_body(&token_id, 1, impl_->seq_len, &pos, nullptr, nullptr, nullptr,
-                      /*is_prefill_chunk=*/false, /*last_token_logits_only=*/false,
-                      /*need_host_logits=*/(logits_out != nullptr));
-  AXD_CU_CK(cudaMemcpyAsync(impl_->h_argmax_pin, impl_->d_argmax, sizeof(int32_t),
-                            cudaMemcpyDeviceToHost, impl_->compute_stream));
-  if (logits_out) {
-    AXD_CU_CK(cudaMemcpyAsync(logits_out, impl_->d_logits,
-                              static_cast<size_t>(impl_->spec.n_vocab) * sizeof(float),
-                              cudaMemcpyDeviceToHost, impl_->compute_stream));
-  }
-  AXD_CU_CK(cudaStreamSynchronize(impl_->compute_stream));
-  const int32_t next_tok = impl_->h_argmax_pin[0];
-  impl_->seq_len += 1;
-  impl_->max_seq_since_reset = std::max(impl_->max_seq_since_reset, impl_->seq_len);
-
-  const auto t1 = std::chrono::steady_clock::now();
-  impl_->stats.decode_steps += 1;
-  impl_->stats.decode_tokens += 1;
-  impl_->stats.decode_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
-  return next_tok;
+  return backend_->decode_one(token_id, logits_out);
 }
 
 void HybridDenseEngine::evaluate_tree(const TreeWindow& tree,
                                       int32_t* argmax_per_node,
                                       float* logits_out,
                                       Top20Row* top20_out) {
-  const int M = static_cast<int>(tree.tokens.size());
-  if (M <= 0 || M > kMaxSpecWindow) {
-    vx::fail("HybridDenseEngine::evaluate_tree: M={} out of [1, {}]", M, kMaxSpecWindow);
-  }
-  if (static_cast<int>(tree.parent.size()) != M) {
-    vx::fail("HybridDenseEngine::evaluate_tree: parent.size() != tokens.size()");
-  }
-
-  const auto t0 = std::chrono::steady_clock::now();
-  std::vector<int32_t> depth(static_cast<size_t>(M), 0);
-  std::vector<int32_t> pos(static_cast<size_t>(M), 0);
-  std::vector<uint32_t> mask(static_cast<size_t>(M), 0u);
-  impl_->last_slots_swa.resize(static_cast<size_t>(M));
-  impl_->last_slots_glob.resize(static_cast<size_t>(M));
-
-  int swa_ring = std::max(1024, kPrefillChunkSize);
-  for (size_t l = 0; l < impl_->spec.layers.size(); ++l) {
-    if (impl_->spec.layers[l].is_sliding && impl_->layers[l].swa_ring_cap > 0) {
-      swa_ring = impl_->layers[l].swa_ring_cap;
-      break;
-    }
-  }
-
-  for (int m = 0; m < M; ++m) {
-    if (m == 0) {
-      depth[0] = 0;
-      mask[0] = 1u;
-    } else {
-      const int p = tree.parent[static_cast<size_t>(m)];
-      if (p < 0 || p >= m) vx::fail("evaluate_tree: invalid parent[{}] = {}", m, p);
-      depth[static_cast<size_t>(m)] = depth[static_cast<size_t>(p)] + 1;
-      mask[static_cast<size_t>(m)] = mask[static_cast<size_t>(p)] | (1u << m);
-    }
-    pos[static_cast<size_t>(m)] = impl_->seq_len + depth[static_cast<size_t>(m)];
-    impl_->last_slots_swa[static_cast<size_t>(m)] = swa_ring + m;
-    impl_->last_slots_glob[static_cast<size_t>(m)] = impl_->seq_len + m;
-  }
-  impl_->last_tree_m = M;
-
-  const bool want_top20 = (top20_out != nullptr);
-  impl_->forward_body(tree.tokens.data(), M, impl_->seq_len,
-                      pos.data(), impl_->last_slots_swa.data(), impl_->last_slots_glob.data(),
-                      mask.data(), /*is_prefill_chunk=*/false, /*last_token_logits_only=*/false,
-                      /*need_host_logits=*/(logits_out != nullptr),
-                      want_top20);
-
-  if (argmax_per_node) {
-    AXD_CU_CK(cudaMemcpyAsync(impl_->h_argmax_pin, impl_->d_argmax,
-                              static_cast<size_t>(M) * sizeof(int32_t),
-                              cudaMemcpyDeviceToHost, impl_->compute_stream));
-  }
-  if (want_top20) {
-    const size_t k_cnt = static_cast<size_t>(M) * kern::gpu::kTopK20;
-    AXD_CU_CK(cudaMemcpyAsync(impl_->h_top20_val_pin, impl_->d_top20_val,
-                              k_cnt * sizeof(float), cudaMemcpyDeviceToHost, impl_->compute_stream));
-    AXD_CU_CK(cudaMemcpyAsync(impl_->h_top20_idx_pin, impl_->d_top20_idx,
-                              k_cnt * sizeof(int32_t), cudaMemcpyDeviceToHost, impl_->compute_stream));
-  }
-  if (logits_out) {
-    AXD_CU_CK(cudaMemcpyAsync(logits_out, impl_->d_logits,
-                              static_cast<size_t>(M) * impl_->spec.n_vocab * sizeof(float),
-                              cudaMemcpyDeviceToHost, impl_->compute_stream));
-  }
-  AXD_CU_CK(cudaStreamSynchronize(impl_->compute_stream));
-  if (argmax_per_node) {
-    std::memcpy(argmax_per_node, impl_->h_argmax_pin, static_cast<size_t>(M) * sizeof(int32_t));
-  }
-  if (want_top20) {
-    for (int m = 0; m < M; ++m) {
-      std::memcpy(top20_out[m].vals, impl_->h_top20_val_pin + static_cast<size_t>(m) * Top20Row::kK,
-                  Top20Row::kK * sizeof(float));
-      std::memcpy(top20_out[m].ids, impl_->h_top20_idx_pin + static_cast<size_t>(m) * Top20Row::kK,
-                  Top20Row::kK * sizeof(int32_t));
-    }
-  }
-
-  const auto t1 = std::chrono::steady_clock::now();
-  impl_->stats.decode_steps += 1;
-  impl_->stats.decode_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+  backend_->evaluate_tree(tree, argmax_per_node, logits_out, top20_out);
 }
 
 void HybridDenseEngine::commit_tree_path(std::span<const int32_t> accepted_nodes) {
-  if (accepted_nodes.empty()) return;
-  const int K = static_cast<int>(accepted_nodes.size());
-  if (K > kMaxSpecWindow) vx::fail("commit_tree_path: accepted_nodes.size() {} > {}", K, kMaxSpecWindow);
-  TreeCommitPlan32 cplan{};
-  cplan.seq_base = impl_->seq_len;
-  for (int step = 0; step < K; ++step) {
-    const int node = accepted_nodes[static_cast<size_t>(step)];
-    if (node < 0 || node >= impl_->last_tree_m) vx::fail("commit_tree_path: node {} out of range", node);
-    cplan.src_swa[step] = impl_->last_slots_swa[static_cast<size_t>(node)];
-    cplan.src_glob[step] = impl_->last_slots_glob[static_cast<size_t>(node)];
-  }
-  const int max_kv_blocks = (impl_->max_kv_dim + 255) / 256;
-  const dim3 grid(static_cast<unsigned>(std::max(1, max_kv_blocks)),
-                  static_cast<unsigned>(impl_->spec.n_layer));
-  if (impl_->kv_int8) {
-    k_commit_kv_all_layers<true><<<grid, 256, 0, impl_->compute_stream>>>(impl_->d_kv_commit_descs, cplan, K);
-  } else {
-    k_commit_kv_all_layers<false><<<grid, 256, 0, impl_->compute_stream>>>(impl_->d_kv_commit_descs, cplan, K);
-  }
-  impl_->seq_len += K;
-  impl_->max_seq_since_reset = std::max(impl_->max_seq_since_reset, impl_->seq_len);
-  impl_->stats.decode_tokens += accepted_nodes.size();
+  backend_->commit_tree_path(accepted_nodes);
 }
+
+void HybridDenseEngine::prefetch_layer0_dma() { backend_->prefetch_layer0_dma(); }
 
 void HybridDenseEngine::configure_target_taps(std::span<const int32_t> layer_ids,
                                               PrefillTapCallback on_prefill_chunk) {
-  AXD_CU_CK(cudaSetDevice(impl_->cfg.device));
-  const bool same_layers =
-      (layer_ids.size() == impl_->tap_layer_ids.size()) &&
-      std::equal(layer_ids.begin(), layer_ids.end(), impl_->tap_layer_ids.begin());
-  impl_->on_prefill_tap_chunk = std::move(on_prefill_chunk);
-  if (same_layers && (layer_ids.empty() || impl_->d_tap_bf16 != nullptr)) {
-    return;
-  }
-  impl_->clear_decode_graphs();
-  impl_->tap_layer_ids.assign(layer_ids.begin(), layer_ids.end());
-  if (impl_->tap_layer_ids.empty()) return;
-
-  for (int32_t lid : impl_->tap_layer_ids) {
-    if (lid < 0 || lid >= impl_->spec.n_layer) {
-      vx::fail("HybridDenseEngine::configure_target_taps: layer_id {} out of [0, {})", lid, impl_->spec.n_layer);
-    }
-  }
-  const size_t need_bytes = static_cast<size_t>(impl_->max_batch) *
-                            impl_->tap_layer_ids.size() *
-                            static_cast<size_t>(impl_->spec.n_embd) *
-                            sizeof(uint16_t);
-  if (need_bytes > impl_->d_tap_alloc_bytes) {
-    if (impl_->d_tap_bf16) AXD_CU_CK(cudaFree(impl_->d_tap_bf16));
-    impl_->d_tap_bf16 = nullptr;
-    AXD_CU_CK(cudaMalloc(&impl_->d_tap_bf16, need_bytes));
-    impl_->d_tap_alloc_bytes = need_bytes;
-  }
+  backend_->configure_target_taps(layer_ids, std::move(on_prefill_chunk));
 }
 
-const uint16_t* HybridDenseEngine::tap_buffer_bf16() const {
-  return impl_->d_tap_bf16;
-}
-
-int HybridDenseEngine::tap_concat_dim() const {
-  return static_cast<int>(impl_->tap_layer_ids.size()) * impl_->spec.n_embd;
-}
-
-SharedHeadView HybridDenseEngine::shared_output_head() const {
-  SharedHeadView v;
-  v.d_weight = impl_->d_output_head;
-  v.type = impl_->head_type;
-  v.row_bytes = impl_->head_rb;
-  v.n_vocab = impl_->spec.n_vocab;
-  v.n_embd = impl_->spec.n_embd;
-  v.fitq_sp = impl_->head_is_sp;
-  return v;
-}
-
-void HybridDenseEngine::prefetch_layer0_dma() {
-  if (impl_->layer0_dma_prefetched) return;
-  if (impl_->layers.empty() || impl_->layers[0].n_dma <= 0) return;
-  const auto& rt0 = impl_->layers[0];
-  AXD_CU_CK(cudaMemcpyAsync(impl_->d_dma_pingpong[0], rt0.h_dma_slab, rt0.dma_total_bytes,
-                            cudaMemcpyHostToDevice, impl_->dma_stream));
-  AXD_CU_CK(cudaEventRecord(impl_->ev_dma_ready[0], impl_->dma_stream));
-  (void)cudaStreamQuery(impl_->dma_stream);
-  impl_->layer0_dma_prefetched = true;
-}
+const uint16_t* HybridDenseEngine::tap_buffer_bf16() const { return backend_->tap_buffer_bf16(); }
+int HybridDenseEngine::tap_concat_dim() const { return backend_->tap_concat_dim(); }
+SharedHeadView HybridDenseEngine::shared_output_head() const { return backend_->shared_output_head(); }
 
 void HybridDenseEngine::dequant_token_embedding(int32_t token_id, float* out_f32, float scale) const {
-  if (token_id < 0 || token_id >= impl_->spec.n_vocab) {
-    vx::fail("HybridDenseEngine::dequant_token_embedding: token_id {} out of [0, {})", token_id, impl_->spec.n_vocab);
-  }
-  vx::quant::dequant_row(impl_->embd_type,
-                         impl_->h_token_embd.data() + static_cast<size_t>(token_id) * impl_->embd_rb,
-                         impl_->spec.n_embd, out_f32);
-  if (scale != 1.0f) {
-    for (int i = 0; i < impl_->spec.n_embd; ++i) out_f32[i] *= scale;
-  }
+  backend_->dequant_token_embedding(token_id, out_f32, scale);
 }
 
 }  // namespace axd::engine

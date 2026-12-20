@@ -17,6 +17,8 @@
 
 #include "core/error.h"
 #include "core/ggml_types.h"
+#include "fitq/fitq_dense_model.h"
+#include "fitq/fitq_file.h"
 #include "gguf/gguf.h"
 #include "model/dense_model.h"
 #include "plan/dense_planner.h"
@@ -225,8 +227,13 @@ int cmd_plan(int argc, char** argv) {
 
   axd::model::DenseModelSpec mspec;
   if (!model_path.empty()) {
-    auto mf = vx::gguf::ModelFiles::open(vx::platform::utf8_path(model_path));
-    mspec = axd::model::bind_dense_gguf(mf).spec;
+    const auto mfs = vx::platform::utf8_path(model_path);
+    if (vx::fitq::FitqFile::is_fitq_path(mfs)) {
+      mspec = axd::fitq::bind_dense_fitq(mfs).spec;
+    } else {
+      auto mf = vx::gguf::ModelFiles::open(mfs);
+      mspec = axd::model::bind_dense_gguf(mf).spec;
+    }
   } else {
     mspec = axd::model::make_preset_spec(preset, attn_type, ffn_type, head_type, global_ffn_type);
   }
@@ -854,10 +861,10 @@ int cmd_vision_check(int argc, char** argv) {
     else if (a == "--device") device = std::stoi(std::string(next()));
     else if (a == "--vision-mode") vmode = axd::vision::parse_vision_offload_mode(next());
     else if (a == "--vision-vram-layers") explicit_vram_layers = std::stoi(std::string(next()));
-    else vx::fail("vxd vision-check: unknown argument '{}'", a);
+    else vx::fail("axd vision-check: unknown argument '{}'", a);
   }
-  if (mmproj_path.empty()) vx::fail("vxd vision-check: --mmproj <vision.gguf> is required");
-  if (image_path.empty()) vx::fail("vxd vision-check: --image <path> is required");
+  if (mmproj_path.empty()) vx::fail("axd vision-check: --mmproj <vision.gguf> is required");
+  if (image_path.empty()) vx::fail("axd vision-check: --image <path> is required");
 
   const auto tl0 = std::chrono::steady_clock::now();
   auto vmf = vx::gguf::ModelFiles::open(vx::platform::utf8_path(mmproj_path));
@@ -893,7 +900,7 @@ int cmd_vision_check(int argc, char** argv) {
 
   if (!dump_path.empty()) {
     std::ofstream out(vx::platform::utf8_path(dump_path), std::ios::binary);
-    if (!out) vx::fail("vxd vision-check: cannot open '{}' for writing", dump_path);
+    if (!out) vx::fail("axd vision-check: cannot open '{}' for writing", dump_path);
     int32_t hdr[4] = {res.grid_h, res.grid_w, res.num_merged_tokens, res.text_hidden_size};
     out.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
     out.write(reinterpret_cast<const char*>(res.embeds_f32.data()),
@@ -1012,14 +1019,33 @@ int cmd_run(int argc, char** argv) {
     }
   }
 
-  auto mf_holder = std::make_unique<vx::gguf::ModelFiles>(
-      vx::gguf::ModelFiles::open(vx::platform::utf8_path(model_path)));
-  const auto bound = axd::model::bind_dense_gguf(*mf_holder);
-  axd::tok::Tokenizer tok(axd::tok::load_vocab_from_gguf(*mf_holder));
+  const auto model_fs_path = vx::platform::utf8_path(model_path);
+  const bool is_fitq1_model = vx::fitq::FitqFile::is_fitq_path(model_fs_path);
+
+  std::unique_ptr<vx::gguf::ModelFiles> mf_holder;
+  std::unique_ptr<axd::model::BoundDenseModel> gguf_bound;
+  std::unique_ptr<axd::fitq::Fitq1DenseWeights> fitq1_weights;
+  axd::model::DenseModelSpec model_spec;
+  axd::tok::VocabConfig vocab_cfg;
+  if (is_fitq1_model) {
+    fitq1_weights = std::make_unique<axd::fitq::Fitq1DenseWeights>(axd::fitq::bind_dense_fitq(model_fs_path));
+    model_spec = fitq1_weights->spec;
+    if (fitq1_weights->tokenizer_json_path.empty()) {
+      vx::fail("axd run: missing companion tokenizer.json for FITQ 1.0 model '{}'", model_path);
+    }
+    vocab_cfg = axd::tok::load_vocab_from_hf_tokenizer_json(
+        fitq1_weights->tokenizer_json_path, fitq1_weights->bos_id, fitq1_weights->eos_id, fitq1_weights->pad_id);
+  } else {
+    mf_holder = std::make_unique<vx::gguf::ModelFiles>(vx::gguf::ModelFiles::open(model_fs_path));
+    gguf_bound = std::make_unique<axd::model::BoundDenseModel>(axd::model::bind_dense_gguf(*mf_holder));
+    model_spec = gguf_bound->spec;
+    vocab_cfg = axd::tok::load_vocab_from_gguf(*mf_holder);
+  }
+  axd::tok::Tokenizer tok(std::move(vocab_cfg));
 
   const bool use_chat = (chat_mode == 1) ||
-                        (chat_mode == -1 && (bound.spec.family == axd::model::Family::Gemma4 ||
-                                             bound.spec.family == axd::model::Family::MuseGlimmer));
+                        (chat_mode == -1 && (model_spec.family == axd::model::Family::Gemma4 ||
+                                             model_spec.family == axd::model::Family::MuseGlimmer));
 
   std::unique_ptr<vx::gguf::ModelFiles> draft_mf;
   std::unique_ptr<axd::ref::RawDenseWeights> draft_rw;
@@ -1053,15 +1079,15 @@ int cmd_run(int argc, char** argv) {
   if (wddm_margin_mib >= 0) {
     popts.wddm_margin_bytes = static_cast<uint64_t>(wddm_margin_mib) * 1024ull * 1024ull;
   }
-  auto splan = axd::plan::build_split_plan(bound.spec, hw, popts);
+  auto splan = axd::plan::build_split_plan(model_spec, hw, popts);
   const bool auto_wide_spec = (drafter_arg != "none") && (spec_m <= 0) &&
                               ((splan.host_pinned_dma_bytes + splan.host_avx2_ram_bytes) > 0);
   const int eff_spec_m = (drafter_arg == "none") ? 1 : (auto_wide_spec ? 32 : ((spec_m > 0) ? spec_m : 16));
   if (auto_wide_spec) {
     popts.spec_window_m = eff_spec_m;
-    splan = axd::plan::build_split_plan(bound.spec, hw, popts);
+    splan = axd::plan::build_split_plan(model_spec, hw, popts);
   }
-  const std::string plan_txt = axd::plan::format_split_plan(bound.spec, splan);
+  const std::string plan_txt = axd::plan::format_split_plan(model_spec, splan);
   std::fwrite(plan_txt.data(), 1, plan_txt.size(), stdout);
 
   const auto t_load0 = std::chrono::steady_clock::now();
@@ -1078,18 +1104,21 @@ int cmd_run(int argc, char** argv) {
     ecfg.exact_fp32_fitq = true;
   }
   std::unique_ptr<axd::engine::HybridDenseEngine> target_eng_ptr;
-  {
-    const auto raw_w = axd::ref::load_raw_weights_from_gguf(*mf_holder, bound);
+  if (is_fitq1_model) {
+    target_eng_ptr = std::make_unique<axd::engine::HybridDenseEngine>(*fitq1_weights, splan, ecfg);
+    fitq1_weights.reset();
+  } else {
+    const auto raw_w = axd::ref::load_raw_weights_from_gguf(*mf_holder, *gguf_bound);
     target_eng_ptr = std::make_unique<axd::engine::HybridDenseEngine>(raw_w, splan, ecfg);
+    gguf_bound.reset();
+    mf_holder.reset();
   }
-  // Unmap the 13.75 GiB GGUF file mapping immediately after weights are uploaded/unpacked into VRAM & NUMA DRAM!
-  mf_holder.reset();
   auto& target_eng = *target_eng_ptr;
   const auto t_load1 = std::chrono::steady_clock::now();
   std::printf("[ENGINE] Ready in %.2f s (pf_pinned=%d/%d, i8_unpacked=%d/%d)\n",
               std::chrono::duration<double>(t_load1 - t_load0).count(),
-              target_eng.stats().pf_pinned_layers, bound.spec.n_layer,
-              target_eng.stats().unpacked_i8_layers, bound.spec.n_layer);
+              target_eng.stats().pf_pinned_layers, model_spec.n_layer,
+              target_eng.stats().unpacked_i8_layers, model_spec.n_layer);
 
   if (!prefill_only_lens.empty()) {
     std::vector<int32_t> warm(256, 101);
@@ -1152,7 +1181,7 @@ int cmd_run(int argc, char** argv) {
                 std::chrono::duration<double>(tv1 - tv0).count());
   }
   if (!image_paths.empty() && !vision_eng) {
-    vx::fail("vxd run: --image requires --mmproj <vision.gguf>");
+    vx::fail("axd run: --image requires --mmproj <vision.gguf>");
   }
 
   std::vector<axd::vision::VisionEncodeResult> cli_encoded_images;
@@ -1169,11 +1198,11 @@ int cmd_run(int argc, char** argv) {
   }
 
   std::vector<int32_t> extra_eos;
-  if (bound.spec.family == axd::model::Family::MuseGlimmer) {
+  if (model_spec.family == axd::model::Family::MuseGlimmer) {
     for (int32_t id : tok.encode("<|eot|>")) {
       if (id != tok.bos_id()) extra_eos.push_back(id);
     }
-  } else if (bound.spec.family == axd::model::Family::Gemma4) {
+  } else if (model_spec.family == axd::model::Family::Gemma4) {
     const auto eot_ids = tok.encode("<turn|>");
     for (int32_t id : eot_ids) {
       if (id != tok.bos_id()) extra_eos.push_back(id);
@@ -1189,7 +1218,7 @@ int cmd_run(int argc, char** argv) {
       std::string formatted = c.text;
       std::string route_tag = "raw";
       if (use_chat) {
-        if (bound.spec.family == axd::model::Family::MuseGlimmer &&
+        if (model_spec.family == axd::model::Family::MuseGlimmer &&
             formatted.find("<|start|>") == std::string::npos) {
           std::string user_body = formatted;
           if (!cli_encoded_images.empty()) {
@@ -1212,7 +1241,7 @@ int cmd_run(int argc, char** argv) {
           route_tag = think_on ? "to=self" : "to=user";
           formatted = axd::server::format_chat_messages(
               axd::model::Family::MuseGlimmer, msgs, /*enable_thinking=*/think_on, reasoning_effort);
-        } else if (bound.spec.family == axd::model::Family::Gemma4 &&
+        } else if (model_spec.family == axd::model::Family::Gemma4 &&
                    formatted.find("<|turn>") == std::string::npos) {
           route_tag = "gemma4";
           formatted = "<|turn>user\n" + formatted + "<turn|>\n<|turn>model\n<|channel>thought\n<channel|>";
@@ -1319,7 +1348,7 @@ int cmd_serve(int argc, char** argv) {
   int max_ctx = 4096;
   int device = 0;
   int threads = 0;
-  int spec_m = 16;
+  int spec_m = 0;  // 0 = auto (32 on 3-Way Offload for Wide SpecTree, 16 on Full-VRAM!)
   double geglu_skip = 0.0;
   double dma_ratio = -1.0;
   int wddm_margin_mib = -1;
@@ -1362,16 +1391,35 @@ int cmd_serve(int argc, char** argv) {
   vx::probe::probe_gpus(pr, po);
   const auto hw = axd::plan::envelope_from_probe(pr, device);
 
-  auto mf_holder = std::make_unique<vx::gguf::ModelFiles>(
-      vx::gguf::ModelFiles::open(vx::platform::utf8_path(model_path)));
-  const auto bound = axd::model::bind_dense_gguf(*mf_holder);
-  axd::tok::Tokenizer tok(axd::tok::load_vocab_from_gguf(*mf_holder));
+  const auto model_fs_path = vx::platform::utf8_path(model_path);
+  const bool is_fitq1_model = vx::fitq::FitqFile::is_fitq_path(model_fs_path);
+
+  std::unique_ptr<vx::gguf::ModelFiles> mf_holder;
+  std::unique_ptr<axd::model::BoundDenseModel> gguf_bound;
+  std::unique_ptr<axd::fitq::Fitq1DenseWeights> fitq1_weights;
+  axd::model::DenseModelSpec model_spec;
+  axd::tok::VocabConfig vocab_cfg;
+  if (is_fitq1_model) {
+    fitq1_weights = std::make_unique<axd::fitq::Fitq1DenseWeights>(axd::fitq::bind_dense_fitq(model_fs_path));
+    model_spec = fitq1_weights->spec;
+    if (fitq1_weights->tokenizer_json_path.empty()) {
+      vx::fail("axd serve: missing companion tokenizer.json for FITQ 1.0 model '{}'", model_path);
+    }
+    vocab_cfg = axd::tok::load_vocab_from_hf_tokenizer_json(
+        fitq1_weights->tokenizer_json_path, fitq1_weights->bos_id, fitq1_weights->eos_id, fitq1_weights->pad_id);
+  } else {
+    mf_holder = std::make_unique<vx::gguf::ModelFiles>(vx::gguf::ModelFiles::open(model_fs_path));
+    gguf_bound = std::make_unique<axd::model::BoundDenseModel>(axd::model::bind_dense_gguf(*mf_holder));
+    model_spec = gguf_bound->spec;
+    vocab_cfg = axd::tok::load_vocab_from_gguf(*mf_holder);
+  }
+  axd::tok::Tokenizer tok(std::move(vocab_cfg));
 
   if (srv_cfg.model_id.empty()) {
-    srv_cfg.model_id = vx::platform::utf8_path(model_path).stem().string();
+    srv_cfg.model_id = is_fitq1_model ? model_spec.name : model_fs_path.stem().string();
   }
   srv_cfg.max_context = max_ctx;
-  srv_cfg.default_spec_window = (drafter_arg == "none") ? 1 : spec_m;
+  srv_cfg.default_spec_window = (drafter_arg == "none") ? 1 : ((spec_m > 0) ? spec_m : 16);
 
   std::unique_ptr<vx::gguf::ModelFiles> draft_mf;
   std::unique_ptr<axd::ref::RawDenseWeights> draft_rw;
@@ -1405,8 +1453,15 @@ int cmd_serve(int argc, char** argv) {
   if (wddm_margin_mib >= 0) {
     popts.wddm_margin_bytes = static_cast<uint64_t>(wddm_margin_mib) * 1024ull * 1024ull;
   }
-  const auto splan = axd::plan::build_split_plan(bound.spec, hw, popts);
-  const std::string plan_txt = axd::plan::format_split_plan(bound.spec, splan);
+  auto splan = axd::plan::build_split_plan(model_spec, hw, popts);
+  const bool auto_wide_spec = (drafter_arg != "none") && (spec_m <= 0) &&
+                              ((splan.host_pinned_dma_bytes + splan.host_avx2_ram_bytes) > 0);
+  if (auto_wide_spec) {
+    srv_cfg.default_spec_window = 32;
+    popts.spec_window_m = 32;
+    splan = axd::plan::build_split_plan(model_spec, hw, popts);
+  }
+  const std::string plan_txt = axd::plan::format_split_plan(model_spec, splan);
   std::fwrite(plan_txt.data(), 1, plan_txt.size(), stdout);
 
   const auto t_load0 = std::chrono::steady_clock::now();
@@ -1423,17 +1478,21 @@ int cmd_serve(int argc, char** argv) {
     ecfg.exact_fp32_fitq = true;
   }
   std::unique_ptr<axd::engine::HybridDenseEngine> target_eng_ptr;
-  {
-    const auto raw_w = axd::ref::load_raw_weights_from_gguf(*mf_holder, bound);
+  if (is_fitq1_model) {
+    target_eng_ptr = std::make_unique<axd::engine::HybridDenseEngine>(*fitq1_weights, splan, ecfg);
+    fitq1_weights.reset();
+  } else {
+    const auto raw_w = axd::ref::load_raw_weights_from_gguf(*mf_holder, *gguf_bound);
     target_eng_ptr = std::make_unique<axd::engine::HybridDenseEngine>(raw_w, splan, ecfg);
+    gguf_bound.reset();
+    mf_holder.reset();
   }
-  mf_holder.reset();
   auto& target_eng = *target_eng_ptr;
   const auto t_load1 = std::chrono::steady_clock::now();
   std::printf("[ENGINE] Ready in %.2f s (pf_pinned=%d/%d, i8_unpacked=%d/%d)\n",
               std::chrono::duration<double>(t_load1 - t_load0).count(),
-              target_eng.stats().pf_pinned_layers, bound.spec.n_layer,
-              target_eng.stats().unpacked_i8_layers, bound.spec.n_layer);
+              target_eng.stats().pf_pinned_layers, model_spec.n_layer,
+              target_eng.stats().unpacked_i8_layers, model_spec.n_layer);
 
   if (use_dflash && draft_mf) {
     const auto td0 = std::chrono::steady_clock::now();
@@ -1511,7 +1570,7 @@ int main(int argc, char** argv) {
     if (cmd == "run" || cmd == "bench" || cmd == "vx-prefill" || cmd == "prefill") return cmd_run(argc, argv);
     if (cmd == "serve" || cmd == "server") return cmd_serve(argc, argv);
 #endif
-    vx::fail("Unknown command '{}' (run `vxd --help`)", cmd);
+    vx::fail("Unknown command '{}' (run `axd --help`)", cmd);
   } catch (const std::exception& e) {
     std::fprintf(stderr, "Error: %s\n", e.what());
     return 1;

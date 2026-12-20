@@ -20,6 +20,10 @@
 #include "plan/dense_planner.h"
 #include "ref/dense_ref.h"
 
+namespace axd::fitq {
+struct Fitq1DenseWeights;
+}
+
 namespace axd::engine {
 
 inline constexpr int kMaxSpecWindow = 32;
@@ -70,6 +74,18 @@ struct SharedHeadView {
   int n_vocab = 0;
   int n_embd = 0;
   bool fitq_sp = false;
+
+  // Native FITQ 1.0 (`.fitq`) LM head view (valid when `is_fitq1 == true`):
+  bool is_fitq1 = false;
+  bool fitq1_is_plain8 = false;
+  uint8_t fitq1_code = 0;
+  const uint16_t* d_fitq1_s_row = nullptr;
+  const uint32_t* d_fitq1_sign_in = nullptr;
+  const uint32_t* d_fitq1_out_signs = nullptr;
+  float fitq1_unit = 0.0f;
+  int32_t fitq1_c256 = 0;
+  int fitq1_rot_in = 1;
+  int fitq1_rot_out = 1;
 };
 
 struct MultimodalEmbedSpan {
@@ -80,9 +96,14 @@ struct MultimodalEmbedSpan {
 
 using PrefillTapCallback = std::function<void(const uint16_t* d_taps_bf16, int start_pos, int num_tokens)>;
 
+class EngineBackend;
+
 class HybridDenseEngine {
  public:
   HybridDenseEngine(const ref::RawDenseWeights& weights,
+                    const plan::SplitPlan& split_plan,
+                    const EngineConfig& cfg = {});
+  HybridDenseEngine(const fitq::Fitq1DenseWeights& weights,
                     const plan::SplitPlan& split_plan,
                     const EngineConfig& cfg = {});
   ~HybridDenseEngine();
@@ -134,8 +155,7 @@ class HybridDenseEngine {
   void dequant_token_embedding(int32_t token_id, float* out_f32, float scale) const;
 
  private:
-  struct Impl;
-  std::unique_ptr<Impl> impl_;
+  std::unique_ptr<EngineBackend> backend_;
 };
 
 }  // namespace axd::engine

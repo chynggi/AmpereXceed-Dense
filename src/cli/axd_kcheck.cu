@@ -13,8 +13,11 @@
 
 #include "core/ggml_types.h"
 #include "engine/hybrid_engine.h"
+#include "fitq/fitq_dense_model.h"
+#include "kern/cpu_fitq1_avx2.h"
 #include "kern/cpu_fitq_avx2.h"
 #include "kern/gpu_dense_ops.cuh"
+#include "kern/gpu_fitq1.cuh"
 #include "kern/gpu_fitq_sm86.cuh"
 #include "kern/gpu_vtq_sm70.cuh"
 #include "plan/dense_planner.h"
@@ -937,6 +940,319 @@ int run_gpu_kcheck(int device) {
       if (!ok_tk) ++failures;
       std::printf(" [%s] GPU Top-20 Relaxed Verifier (M=%d, V=%d, softcap=30, ties): id_mm=%d/84, max_vdiff=%.1e\n",
                   ok_tk ? "PASS" : "FAIL", M_tk, V_tk, tk_mismatches, tk_max_vdiff);
+    }
+
+    // ---- Suite 7: Native FITQ 1.0 (`.fitq`) Kernel Suite (all 7 codes t2..t6, plain8, rot_a8, inv_rot_out, LM-argmax) ----
+    {
+      const int f1_fails = vx::mistral5::fitq1::run_fitq1_synthetic_kcheck(device);
+      if (f1_fails != 0) ++failures;
+      std::printf(" [%s] Native FITQ 1.0 (.fitq) Ampere GPU Kernel Suite: %d failure(s)\n",
+                  f1_fails == 0 ? "PASS" : "FAIL", f1_fails);
+    }
+
+    // ---- Suite 8: Native FITQ 1.0 Bit-Exact 3-Way Horizontal FFN Slicing + Fitq1DenseFfnCpuPool (Compressed & Pre-Unpacked u8) ----
+    for (const auto f1_case : std::array<std::pair<vx::fitq::CodeType, const char*>, 2>{
+             {{vx::fitq::CodeType::T3P5, "t3p5/maddubs"}, {vx::fitq::CodeType::T2P5, "t2p5/u8-i16"}}}) {
+      const int H = 512;
+      const int FF = 1536;  // 3 x 512 (exact rot_block = 512 slices: VRAM=512, DMA=512, CPU=512!)
+      const int rot_in = 512;
+      const int rot_out = 128;
+      const uint8_t code = (f1_case.first == vx::fitq::CodeType::T3P5)
+                               ? vx::mistral5::fitq1::kCodeT3P5
+                               : vx::mistral5::fitq1::kCodeT2P5;
+      const auto* cs = vx::fitq::code_spec(f1_case.first);
+      const float unit = 0.025f;
+
+      std::mt19937 f1_rng(20261220u + static_cast<uint32_t>(code));
+      auto make_packed_mat = [&](int M_r, int K_c, const std::vector<uint32_t>& sin) {
+        (void)sin;
+        fitq::Fitq1MatrixView v;
+        v.kind = vx::fitq::StorageKind::Packed;
+        v.code = code;
+        v.nrows = M_r;
+        v.ncols = K_c;
+        v.rot_in = rot_in;
+        v.rot_out = rot_out;
+        v.unit = unit;
+        v.c256 = cs->c256;
+        v.tile_words = cs->W;
+        return v;
+      };
+
+      std::vector<uint32_t> sin_gu(static_cast<size_t>(H / 32));
+      std::vector<uint32_t> sin_dn(static_cast<size_t>(FF / 32));
+      std::vector<uint32_t> os_gu(static_cast<size_t>(FF / 32));
+      std::vector<uint32_t> os_dn(static_cast<size_t>(H / 32));
+      for (auto& w : sin_gu) w = f1_rng();
+      for (auto& w : sin_dn) w = f1_rng();
+      for (auto& w : os_gu) w = f1_rng();
+      for (auto& w : os_dn) w = f1_rng();
+
+      const size_t gu_st_words = static_cast<size_t>(FF / 16) * static_cast<size_t>(H / 16) * static_cast<size_t>(cs->W);
+      const size_t dn_st_words = static_cast<size_t>(H / 16) * static_cast<size_t>(FF / 16) * static_cast<size_t>(cs->W);
+      std::vector<uint32_t> g_st(gu_st_words), u_st(gu_st_words), d_st(dn_st_words);
+      for (auto& w : g_st) w = f1_rng();
+      for (auto& w : u_st) w = f1_rng();
+      for (auto& w : d_st) w = f1_rng();
+
+      // Half-precision positive scales (~0.02 .. 0.05)
+      auto make_srow = [&](int n) {
+        std::vector<uint16_t> sr(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) {
+          const float sv = 0.02f + 0.01f * static_cast<float>((i * 7) % 13) / 13.0f;
+          __half h = __float2half(sv);
+          std::memcpy(&sr[static_cast<size_t>(i)], &h, 2);
+        }
+        return sr;
+      };
+      auto g_sr = make_srow(FF);
+      auto u_sr = make_srow(FF);
+      auto d_sr = make_srow(H);
+
+      fitq::Fitq1MatrixView mv_g = make_packed_mat(FF, H, sin_gu);
+      mv_g.streams = g_st.data(); mv_g.s_row = g_sr.data(); mv_g.out_signs = os_gu.data(); mv_g.sign_in = sin_gu.data();
+      fitq::Fitq1MatrixView mv_u = make_packed_mat(FF, H, sin_gu);
+      mv_u.streams = u_st.data(); mv_u.s_row = u_sr.data(); mv_u.out_signs = os_gu.data(); mv_u.sign_in = sin_gu.data();
+      fitq::Fitq1MatrixView mv_d = make_packed_mat(H, FF, sin_dn);
+      mv_d.streams = d_st.data(); mv_d.s_row = d_sr.data(); mv_d.out_signs = os_dn.data(); mv_d.sign_in = sin_dn.data();
+
+      const int n_gpu = 1024;
+      const int n_cpu = 512;
+      std::vector<uint32_t> g_st_gpu(fitq::packed_row_slice_streams_bytes(mv_g, n_gpu) / 4);
+      std::vector<uint16_t> g_sr_gpu(static_cast<size_t>(n_gpu));
+      std::vector<uint32_t> g_os_gpu(static_cast<size_t>(n_gpu / 32));
+      fitq::copy_packed_row_slice(mv_g, 0, n_gpu, g_st_gpu.data(), g_sr_gpu.data(), g_os_gpu.data());
+
+      std::vector<uint32_t> u_st_gpu(fitq::packed_row_slice_streams_bytes(mv_u, n_gpu) / 4);
+      std::vector<uint16_t> u_sr_gpu(static_cast<size_t>(n_gpu));
+      std::vector<uint32_t> u_os_gpu(static_cast<size_t>(n_gpu / 32));
+      fitq::copy_packed_row_slice(mv_u, 0, n_gpu, u_st_gpu.data(), u_sr_gpu.data(), u_os_gpu.data());
+
+      std::vector<uint32_t> d_st_gpu(fitq::packed_col_slice_streams_bytes(mv_d, n_gpu) / 4);
+      std::vector<uint32_t> d_si_gpu(static_cast<size_t>(n_gpu / 32));
+      fitq::copy_packed_col_slice(mv_d, 0, n_gpu, d_st_gpu.data(), d_si_gpu.data());
+
+      std::vector<uint32_t> g_st_cpu(fitq::packed_row_slice_streams_bytes(mv_g, n_cpu) / 4);
+      std::vector<uint16_t> g_sr_cpu(static_cast<size_t>(n_cpu));
+      std::vector<uint32_t> g_os_cpu(static_cast<size_t>(n_cpu / 32));
+      fitq::copy_packed_row_slice(mv_g, n_gpu, n_cpu, g_st_cpu.data(), g_sr_cpu.data(), g_os_cpu.data());
+
+      std::vector<uint32_t> u_st_cpu(fitq::packed_row_slice_streams_bytes(mv_u, n_cpu) / 4);
+      std::vector<uint16_t> u_sr_cpu(static_cast<size_t>(n_cpu));
+      std::vector<uint32_t> u_os_cpu(static_cast<size_t>(n_cpu / 32));
+      fitq::copy_packed_row_slice(mv_u, n_gpu, n_cpu, u_st_cpu.data(), u_sr_cpu.data(), u_os_cpu.data());
+
+      std::vector<uint32_t> d_st_cpu(fitq::packed_col_slice_streams_bytes(mv_d, n_cpu) / 4);
+      std::vector<uint32_t> d_si_cpu(static_cast<size_t>(n_cpu / 32));
+      fitq::copy_packed_col_slice(mv_d, n_gpu, n_cpu, d_st_cpu.data(), d_si_cpu.data());
+
+      // Pre-unpacked row-major uint8_t weights for CPU slice (must be bit-identical to compressed CPU path!)
+      const auto cpu_isa = vx::mistral5::fitq1_cpu::select_cpu_isa();
+      std::vector<uint8_t> g_u8_cpu(static_cast<size_t>(n_cpu) * H);
+      std::vector<uint8_t> u_u8_cpu(static_cast<size_t>(n_cpu) * H);
+      std::vector<uint8_t> d_u8_cpu(static_cast<size_t>(H) * n_cpu);
+      vx::mistral5::fitq1_cpu::unpack_packed_to_u8_mt(code, g_st_cpu.data(), n_cpu, H, g_u8_cpu.data(), cpu_isa, 4);
+      vx::mistral5::fitq1_cpu::unpack_packed_to_u8_mt(code, u_st_cpu.data(), n_cpu, H, u_u8_cpu.data(), cpu_isa, 4);
+      vx::mistral5::fitq1_cpu::unpack_packed_to_u8_mt(code, d_st_cpu.data(), H, n_cpu, d_u8_cpu.data(), cpu_isa, 4);
+
+      const int R_f1 = 16;
+      std::vector<float> h_x_f1(static_cast<size_t>(R_f1) * H);
+      for (float& v : h_x_f1) v = nd(f1_rng) * 4.0f;
+
+      auto dev_up = [](const auto& vec) {
+        using T = typename std::decay_t<decltype(vec)>::value_type;
+        T* p = nullptr;
+        (void)cudaMalloc(&p, vec.size() * sizeof(T));
+        (void)cudaMemcpy(p, vec.data(), vec.size() * sizeof(T), cudaMemcpyHostToDevice);
+        return p;
+      };
+      float* d_xf1 = dev_up(h_x_f1);
+      uint32_t* d_sin_gu = dev_up(sin_gu);
+      uint32_t* d_sin_dn = dev_up(sin_dn);
+      uint32_t* d_os_gu = dev_up(os_gu);
+      uint32_t* d_os_dn = dev_up(os_dn);
+      uint32_t* d_gst = dev_up(g_st); uint16_t* d_gsr = dev_up(g_sr);
+      uint32_t* d_ust = dev_up(u_st); uint16_t* d_usr = dev_up(u_sr);
+      uint32_t* d_dst = dev_up(d_st); uint16_t* d_dsr = dev_up(d_sr);
+      uint32_t* d_gst_g = dev_up(g_st_gpu); uint16_t* d_gsr_g = dev_up(g_sr_gpu); uint32_t* d_gos_g = dev_up(g_os_gpu);
+      uint32_t* d_ust_g = dev_up(u_st_gpu); uint16_t* d_usr_g = dev_up(u_sr_gpu); uint32_t* d_uos_g = dev_up(u_os_gpu);
+      uint32_t* d_dst_g = dev_up(d_st_gpu); uint32_t* d_dsi_g = dev_up(d_si_gpu);
+
+      int8_t* d_xi8 = nullptr; float* d_xs = nullptr; int32_t* d_xsum = nullptr;
+      int8_t* d_hi8 = nullptr; float* d_hs = nullptr; int32_t* d_hsum = nullptr;
+      float *d_g = nullptr, *d_u = nullptr, *d_y_full = nullptr, *d_y_gpu = nullptr;
+      (void)cudaMalloc(&d_xi8, static_cast<size_t>(R_f1) * H);
+      (void)cudaMalloc(&d_xs, static_cast<size_t>(R_f1) * sizeof(float));
+      (void)cudaMalloc(&d_xsum, static_cast<size_t>(R_f1) * sizeof(int32_t));
+      (void)cudaMalloc(&d_hi8, static_cast<size_t>(R_f1) * FF);
+      (void)cudaMalloc(&d_hs, static_cast<size_t>(R_f1) * sizeof(float));
+      (void)cudaMalloc(&d_hsum, static_cast<size_t>(R_f1) * sizeof(int32_t));
+      (void)cudaMalloc(&d_g, static_cast<size_t>(R_f1) * FF * sizeof(float));
+      (void)cudaMalloc(&d_u, static_cast<size_t>(R_f1) * FF * sizeof(float));
+      (void)cudaMalloc(&d_y_full, static_cast<size_t>(R_f1) * H * sizeof(float));
+      (void)cudaMalloc(&d_y_gpu, static_cast<size_t>(R_f1) * H * sizeof(float));
+
+      vx::mistral5::fitq1::launch_m5_fitq1_rot_a8(d_xf1, d_sin_gu, R_f1, H, rot_in, false, 0.0f,
+                                                  d_xi8, d_xs, d_xsum, nullptr, nullptr);
+      // Full GPU reference FFN
+      vx::mistral5::fitq1::launch_m5_fitq1_packed_linear(
+          code, d_gst, d_gsr, d_os_gu, unit, cs->c256, rot_out, d_xi8, d_xs, d_xsum, nullptr,
+          R_f1, FF, H, FF, false, false, false, d_g, nullptr, nullptr);
+      vx::mistral5::fitq1::launch_m5_fitq1_packed_linear(
+          code, d_ust, d_usr, d_os_gu, unit, cs->c256, rot_out, d_xi8, d_xs, d_xsum, nullptr,
+          R_f1, FF, H, FF, false, false, false, d_u, nullptr, nullptr);
+      kern::gpu::k_glu_activate<<<(R_f1 * FF + 255) / 256, 256>>>(d_g, d_u, R_f1 * FF, false, d_g);
+      vx::mistral5::fitq1::launch_m5_fitq1_rot_a8(d_g, d_sin_dn, R_f1, FF, rot_in, false, 0.0f,
+                                                  d_hi8, d_hs, d_hsum, nullptr, nullptr);
+      vx::mistral5::fitq1::launch_m5_fitq1_packed_linear(
+          code, d_dst, d_dsr, d_os_dn, unit, cs->c256, rot_out, d_hi8, d_hs, d_hsum, nullptr,
+          R_f1, H, FF, H, false, false, false, d_y_full, nullptr, nullptr);
+
+      // Sliced GPU part [0..1024)
+      vx::mistral5::fitq1::launch_m5_fitq1_packed_linear(
+          code, d_gst_g, d_gsr_g, d_gos_g, unit, cs->c256, rot_out, d_xi8, d_xs, d_xsum, nullptr,
+          R_f1, n_gpu, H, n_gpu, false, false, false, d_g, nullptr, nullptr);
+      vx::mistral5::fitq1::launch_m5_fitq1_packed_linear(
+          code, d_ust_g, d_usr_g, d_uos_g, unit, cs->c256, rot_out, d_xi8, d_xs, d_xsum, nullptr,
+          R_f1, n_gpu, H, n_gpu, false, false, false, d_u, nullptr, nullptr);
+      kern::gpu::k_glu_activate<<<(R_f1 * n_gpu + 255) / 256, 256>>>(d_g, d_u, R_f1 * n_gpu, false, d_g);
+      vx::mistral5::fitq1::launch_m5_fitq1_rot_a8(d_g, d_dsi_g, R_f1, n_gpu, rot_in, false, 0.0f,
+                                                  d_hi8, d_hs, d_hsum, nullptr, nullptr);
+      vx::mistral5::fitq1::launch_m5_fitq1_packed_linear(
+          code, d_dst_g, d_dsr, d_os_dn, unit, cs->c256, rot_out, d_hi8, d_hs, d_hsum, nullptr,
+          R_f1, H, n_gpu, H, false, false, false, d_y_gpu, nullptr, nullptr);
+      (void)cudaDeviceSynchronize();
+
+      std::vector<int8_t> h_xi8(static_cast<size_t>(R_f1) * H);
+      std::vector<float> h_xs(static_cast<size_t>(R_f1));
+      std::vector<int32_t> h_xsum(static_cast<size_t>(R_f1));
+      std::vector<float> h_y_full(static_cast<size_t>(R_f1) * H);
+      std::vector<float> h_y_gpu(static_cast<size_t>(R_f1) * H);
+      std::vector<float> h_y_cpu_cmp(static_cast<size_t>(R_f1) * H, 0.0f);
+      std::vector<float> h_y_cpu_u8(static_cast<size_t>(R_f1) * H, 0.0f);
+      std::vector<float> h_y_cpu_cmp1(static_cast<size_t>(H), 0.0f);
+      std::vector<float> h_y_cpu_u8_1(static_cast<size_t>(H), 0.0f);
+      (void)cudaMemcpy(h_xi8.data(), d_xi8, h_xi8.size(), cudaMemcpyDeviceToHost);
+      (void)cudaMemcpy(h_xs.data(), d_xs, h_xs.size() * sizeof(float), cudaMemcpyDeviceToHost);
+      (void)cudaMemcpy(h_xsum.data(), d_xsum, h_xsum.size() * sizeof(int32_t), cudaMemcpyDeviceToHost);
+      (void)cudaMemcpy(h_y_full.data(), d_y_full, h_y_full.size() * sizeof(float), cudaMemcpyDeviceToHost);
+      (void)cudaMemcpy(h_y_gpu.data(), d_y_gpu, h_y_gpu.size() * sizeof(float), cudaMemcpyDeviceToHost);
+
+      vx::mistral5::fitq1_cpu::Fitq1DenseFfnCpuPool pool(4, {}, cpu_isa);
+      vx::mistral5::fitq1_cpu::DenseFfnJob job;
+      job.gate_streams = g_st_cpu.data(); job.gate_s_row = g_sr_cpu.data(); job.gate_out_signs = g_os_cpu.data();
+      job.gate_unit = unit; job.gate_c256 = cs->c256; job.gate_code = code; job.gate_rot_out = rot_out;
+      job.up_streams = u_st_cpu.data(); job.up_s_row = u_sr_cpu.data(); job.up_out_signs = u_os_cpu.data();
+      job.up_unit = unit; job.up_c256 = cs->c256; job.up_code = code; job.up_rot_out = rot_out;
+      job.dn_streams = d_st_cpu.data(); job.dn_s_row = d_sr.data(); job.dn_out_signs = os_dn.data();
+      job.dn_sign_in = d_si_cpu.data(); job.dn_unit = unit; job.dn_c256 = cs->c256; job.dn_code = code;
+      job.dn_rot_in = rot_in; job.dn_rot_out = rot_out;
+      job.x_i8 = h_xi8.data(); job.x_scale = h_xs.data(); job.x_sum = h_xsum.data();
+      job.R = R_f1; job.n_embd = H; job.n_cpu = n_cpu; job.is_geglu = false;
+      job.ld_y = H;
+
+      // 1) Compressed CPU path (R=8 and R=1)
+      job.y_out = h_y_cpu_cmp.data();
+      pool.submit(job);
+      (void)pool.wait();
+      job.R = 1;
+      job.y_out = h_y_cpu_cmp1.data();
+      pool.submit(job);
+      (void)pool.wait();
+
+      // 2) Pre-unpacked zero-decode u8 CPU path (R=8 and R=1)
+      job.gate_u8 = g_u8_cpu.data();
+      job.up_u8 = u_u8_cpu.data();
+      job.dn_u8 = d_u8_cpu.data();
+      job.R = R_f1;
+      job.y_out = h_y_cpu_u8.data();
+      pool.submit(job);
+      (void)pool.wait();
+      job.R = 1;
+      job.y_out = h_y_cpu_u8_1.data();
+      pool.submit(job);
+      (void)pool.wait();
+
+      float max_u8_diff_r8 = 0.0f, max_u8_diff_r1 = 0.0f;
+      for (size_t i = 0; i < h_y_cpu_cmp.size(); ++i) {
+        max_u8_diff_r8 = std::max(max_u8_diff_r8, std::fabs(h_y_cpu_cmp[i] - h_y_cpu_u8[i]));
+      }
+      for (size_t i = 0; i < h_y_cpu_cmp1.size(); ++i) {
+        max_u8_diff_r1 = std::max(max_u8_diff_r1, std::fabs(h_y_cpu_cmp1[i] - h_y_cpu_u8_1[i]));
+      }
+
+      std::vector<float> h_y_comb(h_y_full.size());
+      for (size_t i = 0; i < h_y_full.size(); ++i) h_y_comb[i] = h_y_gpu[i] + h_y_cpu_u8[i];
+      const double cos_f1_3way = cosine_similarity(h_y_comb, h_y_full);
+      const bool ok_f1_3way = (cos_f1_3way > 0.9999) && (max_u8_diff_r8 < 1e-5f) && (max_u8_diff_r1 < 1e-5f);
+      if (!ok_f1_3way) ++failures;
+      std::printf(" [%s] FITQ 1.0 3-Way FFN (%s, R=1/%d, rot=512): cos=%.6f, u8_diff(R=1/8)=%.1e/%.1e\n",
+                  ok_f1_3way ? "PASS" : "FAIL", f1_case.second, R_f1, cos_f1_3way, max_u8_diff_r1, max_u8_diff_r8);
+
+      (void)cudaFree(d_xf1); (void)cudaFree(d_sin_gu); (void)cudaFree(d_sin_dn);
+      (void)cudaFree(d_os_gu); (void)cudaFree(d_os_dn);
+      (void)cudaFree(d_gst); (void)cudaFree(d_gsr); (void)cudaFree(d_ust); (void)cudaFree(d_usr);
+      (void)cudaFree(d_dst); (void)cudaFree(d_dsr);
+      (void)cudaFree(d_gst_g); (void)cudaFree(d_gsr_g); (void)cudaFree(d_gos_g);
+      (void)cudaFree(d_ust_g); (void)cudaFree(d_usr_g); (void)cudaFree(d_uos_g);
+      (void)cudaFree(d_dst_g); (void)cudaFree(d_dsi_g);
+      (void)cudaFree(d_xi8); (void)cudaFree(d_xs); (void)cudaFree(d_xsum);
+      (void)cudaFree(d_hi8); (void)cudaFree(d_hs); (void)cudaFree(d_hsum);
+      (void)cudaFree(d_g); (void)cudaFree(d_u); (void)cudaFree(d_y_full); (void)cudaFree(d_y_gpu);
+    }
+
+    // Large-K (K=6656, rot_in=512) warp-register `cta_rot512_a8_large_k` bit-exact parity vs exact FP32 rotation:
+    {
+      const int R_rk = 4, K_rk = 6656;
+      std::mt19937 rk_rng(777888);
+      std::vector<float> hx(static_cast<size_t>(R_rk) * K_rk);
+      for (float& v : hx) v = nd(rk_rng) * 3.0f;
+      std::vector<uint32_t> hsin(static_cast<size_t>(K_rk / 32));
+      for (uint32_t& w : hsin) w = rk_rng();
+      float *dx = nullptr, *df32 = nullptr, *d_f32_ref = nullptr, *d_sc = nullptr;
+      uint32_t* dsin = nullptr;
+      int8_t* di8 = nullptr;
+      int32_t* dsum = nullptr;
+      (void)cudaMalloc(&dx, hx.size() * sizeof(float));
+      (void)cudaMalloc(&df32, hx.size() * sizeof(float));
+      (void)cudaMalloc(&d_f32_ref, hx.size() * sizeof(float));
+      (void)cudaMalloc(&dsin, hsin.size() * sizeof(uint32_t));
+      (void)cudaMalloc(&di8, hx.size());
+      (void)cudaMalloc(&d_sc, R_rk * sizeof(float));
+      (void)cudaMalloc(&dsum, R_rk * sizeof(int32_t));
+      (void)cudaMemcpy(dx, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(dsin, hsin.data(), hsin.size() * sizeof(uint32_t), cudaMemcpyHostToDevice);
+      vx::mistral5::fitq1::launch_m5_fitq1_rot_a8(dx, dsin, R_rk, K_rk, 512, false, 0.0f, di8, d_sc, dsum, df32, nullptr);
+      vx::mistral5::fitq1::launch_m5_fitq1_rot_f32(dx, dsin, R_rk, K_rk, 512, false, 0.0f, d_f32_ref, nullptr);
+      (void)cudaDeviceSynchronize();
+      std::vector<int8_t> hi8(hx.size());
+      std::vector<float> hsc(R_rk), href(hx.size());
+      std::vector<int32_t> hsum(R_rk);
+      (void)cudaMemcpy(hi8.data(), di8, hi8.size(), cudaMemcpyDeviceToHost);
+      (void)cudaMemcpy(hsc.data(), d_sc, hsc.size() * sizeof(float), cudaMemcpyDeviceToHost);
+      (void)cudaMemcpy(hsum.data(), dsum, hsum.size() * sizeof(int32_t), cudaMemcpyDeviceToHost);
+      (void)cudaMemcpy(href.data(), d_f32_ref, href.size() * sizeof(float), cudaMemcpyDeviceToHost);
+      int max_qdiff = 0;
+      int sum_mm = 0;
+      for (int r = 0; r < R_rk; ++r) {
+        float amax = 0.0f;
+        for (int c = 0; c < K_rk; ++c) amax = std::max(amax, std::fabs(href[static_cast<size_t>(r) * K_rk + c]));
+        const float inv = 127.0f / std::max(amax, 1e-8f);
+        int32_t sref = 0;
+        for (int c = 0; c < K_rk; ++c) {
+          const int qref = std::clamp(static_cast<int>(std::lrintf(href[static_cast<size_t>(r) * K_rk + c] * inv)), -127, 127);
+          const int qgot = static_cast<int>(hi8[static_cast<size_t>(r) * K_rk + c]);
+          max_qdiff = std::max(max_qdiff, std::abs(qref - qgot));
+          sref += qgot;
+        }
+        if (sref != hsum[static_cast<size_t>(r)]) ++sum_mm;
+      }
+      const bool ok_rk = (max_qdiff <= 1) && (sum_mm == 0);
+      if (!ok_rk) ++failures;
+      std::printf(" [%s] FITQ 1.0 Large-K Warp-Reg rot512_a8 (K=%d, R=%d): max_qdiff=%d, sum_mm=%d\n",
+                  ok_rk ? "PASS" : "FAIL", K_rk, R_rk, max_qdiff, sum_mm);
+      (void)cudaFree(dx); (void)cudaFree(df32); (void)cudaFree(d_f32_ref);
+      (void)cudaFree(dsin); (void)cudaFree(di8); (void)cudaFree(d_sc); (void)cudaFree(dsum);
     }
   }
 

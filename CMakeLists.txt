@@ -65,13 +65,17 @@ add_library(axdhost STATIC
   src/platform/platform_windows.cpp
   src/core/ggml_types.cpp
   src/core/json.cpp
+  src/core/sha256.cpp
   src/gguf/gguf.cpp
+  src/fitq/fitq_file.cpp
+  src/fitq/fitq_dense_model.cpp
   src/probe/probe_host.cpp
   src/quant/dequant.cpp
   src/tokenizer/tokenizer.cpp
   src/model/dense_model.cpp
   src/plan/dense_planner.cpp
   src/kern/cpu_fitq_avx2.cpp
+  src/kern/cpu_fitq1_avx2.cpp
   src/spec/json_grammar.cpp
   src/spec/prose.cpp
   src/ref/dense_ref.cpp
@@ -91,7 +95,9 @@ if(AXD_CUDA)
     src/probe/probe_cuda.cu
     src/quant/fitq_encoder_128.cu
     src/quant/vtq_encoder_sm70.cu
+    src/kern/gpu_fitq1.cu
     src/engine/hybrid_engine.cu
+    src/engine/fitq1_engine_backend.cu
     src/vision/vision_encoder.cu
     src/spec/dflash_drafter.cu
     src/spec/speculative.cpp

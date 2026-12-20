@@ -106,6 +106,7 @@ struct SplitPlan {
 };
 
 HardwareEnvelope envelope_from_probe(const vx::probe::Result& pr, int gpu_idx = 0);
+uint64_t query_physical_free_vram_bytes(int gpu_idx = 0);
 HardwareEnvelope make_preset_card(std::string_view card_slug);
 SplitPlan build_split_plan(const model::DenseModelSpec& model, const HardwareEnvelope& hw, const PlanOptions& opts);
 std::string format_split_plan(const model::DenseModelSpec& model, const SplitPlan& plan);

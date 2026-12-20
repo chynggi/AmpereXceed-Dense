@@ -53,6 +53,7 @@ struct LayerSpec {
   float attn_softcap = 0.0f;
   float qk_scale_factor = 1.0f;  // 3.87f on Muse Glimmer weightless Q-Norm
   int n_ff = 0;
+  int ffn_slice_align_blocks128 = 1;  // 1 for GGUF FITQ-128; lcm(rot_out, rot_in)/128 (e.g. 4 for 512) on FITQ 1.0 (.fitq)
   uint32_t layer_attn_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T4);
   uint32_t layer_ffn_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T3P5);
   bool has_qkv_bias = false;
@@ -108,6 +109,8 @@ struct DenseModelSpec {
   float output_multiplier = 1.0f;  // 0.196116135f on Muse Glimmer (applied before final_logit_softcap = 20.0f)
   float final_logit_softcap = 0.0f;
   bool tied_lm_head = false;
+  bool is_fitq1_container = false; // true when loaded from a Morrowmake FITQ 1.0 (`.fitq`) container
+  std::string fitq1_recipe_summary; // e.g. "Attn=t3p5/t4/t5 | FFN=t2p5/t3/t3p5 | Head=plain8"
   int ple_dim = 0;
 
   uint32_t embd_type = static_cast<uint32_t>(vx::GgmlType::F16);

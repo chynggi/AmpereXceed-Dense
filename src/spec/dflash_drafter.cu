@@ -15,6 +15,7 @@
 #include "core/error.h"
 #include "kern/fitq_sp.cuh"
 #include "kern/gpu_dense_ops.cuh"
+#include "kern/gpu_fitq1.cuh"
 #include "kern/gpu_fitq_sm86.cuh"
 #include "kern/gpu_vtq_sm70.cuh"
 #include "quant/dequant.h"
@@ -1136,6 +1137,12 @@ struct DFlashDrafter::Impl {
   void* d_w_unpack_scratch = nullptr;
   size_t unpack_scratch_bytes = 0;
 
+  // Optional FITQ 1.0 (`.fitq`) shared LM head activation scratch (< 1.1 MiB)
+  int8_t* d_fitq1_i8 = nullptr;
+  float* d_fitq1_scale = nullptr;
+  int32_t* d_fitq1_sum = nullptr;
+  float* d_fitq1_rot_tmp = nullptr;
+
   // DFlash-2 `CandidateSelector` scratch
   float* d_topk_s1_val = nullptr;   // [kMaxSpecWindow * kTopKChunks * kMaxSelTopK]
   int32_t* d_topk_s1_idx = nullptr; // [kMaxSpecWindow * kTopKChunks * kMaxSelTopK]
@@ -1348,6 +1355,12 @@ struct DFlashDrafter::Impl {
         }
       }
     }
+    if (target.shared_output_head().is_fitq1) {
+      AXD_DF_CK(cudaMalloc(&d_fitq1_i8, mw * spec.n_embd * sizeof(int8_t)));
+      AXD_DF_CK(cudaMalloc(&d_fitq1_scale, mw * sizeof(float)));
+      AXD_DF_CK(cudaMalloc(&d_fitq1_sum, mw * sizeof(int32_t)));
+      AXD_DF_CK(cudaMalloc(&d_fitq1_rot_tmp, mw * spec.n_embd * sizeof(float)));
+    }
   }
 
   ~Impl() {
@@ -1382,6 +1395,7 @@ struct DFlashDrafter::Impl {
     cf(d_cand_unary); cf(d_cand_ids); cf(d_row_mass);
     cf(d_cand_probs); cf(d_sel_hidden); cf(d_proposal);
     cf(d_xq); cf(d_x_rot_f16); cf(d_w_unpack_scratch);
+    cf(d_fitq1_i8); cf(d_fitq1_scale); cf(d_fitq1_sum); cf(d_fitq1_rot_tmp);
     if (stream) (void)cudaStreamDestroy(stream);
   }
 
@@ -1776,22 +1790,44 @@ void DFlashDrafter::propose_block(int32_t root_token,
     }
 
     // 3) Final `dflash.norm` + FWHT128/2x64 on rows `1 .. q_len - 1` -> Shared Target LM Head (+ `w_sel_hidden`)
-    const bool head_tr = df_is_trellis128(head.type);
-    const bool head_vtq = df_is_vtq(head.type);
+    const bool head_tr = (!head.is_fitq1) && df_is_trellis128(head.type);
+    const bool head_vtq = (!head.is_fitq1) && df_is_vtq(head.type);
     const bool sel_tr = impl_->has_selector && df_is_trellis128(impl_->w_sel_hidden.type);
     const bool sel_vtq = impl_->has_selector && df_is_vtq(impl_->w_sel_hidden.type);
     impl_->rmsnorm_and_quant(impl_->d_x + s.n_embd, impl_->d_output_norm, s.n_embd, n_draft,
                              impl_->d_x_norm, head_tr || sel_tr, head_tr ? head_vtq : sel_vtq);
 
-    kern::gpu::launch_dense_linear_cuda(impl_->stream, head.type, head.d_weight, head.row_bytes,
-                                        head.n_vocab, s.n_embd, impl_->d_x_norm, s.n_embd,
-                                        impl_->use_wmma_fp16 ? nullptr : impl_->d_xq,
-                                        nullptr, nullptr, n_draft, impl_->d_logits, head.n_vocab,
-                                        /*accumulate=*/false, /*exact_fp32=*/false, /*allow_tc=*/true,
-                                        impl_->use_wmma_fp16 ? impl_->d_x_rot_f16 : nullptr,
-                                        /*force_wmma_fp16=*/false,
-                                        impl_->d_w_unpack_scratch, impl_->unpack_scratch_bytes,
-                                        head.fitq_sp);
+    if (head.is_fitq1) {
+      vx::mistral5::fitq1::launch_m5_fitq1_rot_a8(
+          impl_->d_x_norm, head.d_fitq1_sign_in, n_draft, s.n_embd, head.fitq1_rot_in,
+          false, 0.0f, impl_->d_fitq1_i8, impl_->d_fitq1_scale, impl_->d_fitq1_sum,
+          impl_->d_fitq1_rot_tmp, impl_->stream);
+      if (head.fitq1_is_plain8) {
+        vx::mistral5::fitq1::launch_m5_fitq1_plain8_linear(
+            head.d_weight, head.d_fitq1_s_row, head.d_fitq1_out_signs, head.fitq1_rot_out,
+            impl_->d_fitq1_i8, impl_->d_fitq1_scale, impl_->d_fitq1_sum, nullptr,
+            n_draft, head.n_vocab, s.n_embd, head.n_vocab, /*add_to_y=*/false,
+            /*exact_mode=*/false, /*det_mode=*/false, impl_->d_logits, nullptr, impl_->stream);
+      } else {
+        vx::mistral5::fitq1::launch_m5_fitq1_packed_linear(
+            head.fitq1_code, reinterpret_cast<const uint32_t*>(head.d_weight),
+            head.d_fitq1_s_row, head.d_fitq1_out_signs, head.fitq1_unit, head.fitq1_c256,
+            head.fitq1_rot_out,
+            impl_->d_fitq1_i8, impl_->d_fitq1_scale, impl_->d_fitq1_sum, nullptr,
+            n_draft, head.n_vocab, s.n_embd, head.n_vocab, /*add_to_y=*/false,
+            /*exact_mode=*/false, /*det_mode=*/false, impl_->d_logits, nullptr, impl_->stream);
+      }
+    } else {
+      kern::gpu::launch_dense_linear_cuda(impl_->stream, head.type, head.d_weight, head.row_bytes,
+                                          head.n_vocab, s.n_embd, impl_->d_x_norm, s.n_embd,
+                                          impl_->use_wmma_fp16 ? nullptr : impl_->d_xq,
+                                          nullptr, nullptr, n_draft, impl_->d_logits, head.n_vocab,
+                                          /*accumulate=*/false, /*exact_fp32=*/false, /*allow_tc=*/true,
+                                          impl_->use_wmma_fp16 ? impl_->d_x_rot_f16 : nullptr,
+                                          /*force_wmma_fp16=*/false,
+                                          impl_->d_w_unpack_scratch, impl_->unpack_scratch_bytes,
+                                          head.fitq_sp);
+    }
 
     if (impl_->has_selector) {
       if (sel_tr && (!head_tr || head_vtq == sel_vtq)) {

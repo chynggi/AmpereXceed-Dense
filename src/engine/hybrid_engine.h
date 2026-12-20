@@ -35,6 +35,7 @@ struct EngineConfig {
   int kv_int8_override = -1;    // -1 = follow SplitPlan.opts.kv_fp8_or_q8, 0 = force FP16 KV, 1 = force INT8 KV
   bool fast_bench_init = false; // true = skip transpose re-encoding when benchmarking synthetic full-31B footprint
   uint64_t reserved_vram_after_engine = 0;  // Optional VRAM reserved for post-init modules (e.g. VisionEncoder mmproj) so prefill max_batch doesn't starve them
+  int prefill_superchunk_micro = 0;         // 0 = auto (`max_batch`), >0 = override micro-tile for Layer-First Super-Chunk tests
 };
 
 struct TreeWindow {

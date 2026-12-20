@@ -384,6 +384,53 @@ int run_gpu_kcheck(int device) {
     std::printf(" [%s] Double-Buffered H2D + Tensor-Core Prefill Parity: KL=%.2e (gold=%.2e), top1=%d (expected %d)\n",
                 ok_pf ? "PASS" : "FAIL", pf_kl, pf_gold_kl, pf_top, seq_top);
 
+    // 2b-1b) Layer-First Super-Chunk Offload Prefill Parity (`sc_ffn` 4-norm Gemma-4 + `direct_res` 2-norm Muse-Glimmer!)
+    {
+      engine::EngineConfig sc_cfg = ecfg;
+      sc_cfg.prefill_superchunk_micro = 12;  // 24 tokens -> 2 micro-tiles inside Layer-First Super-Chunk!
+      engine::HybridDenseEngine sc_gemma(synth, forced_plan, sc_cfg);
+      std::vector<float> sc_g_logits(256);
+      const int32_t sc_g_top = sc_gemma.prefill(seq_tokens, sc_g_logits.data());
+      const double sc_g_kl = kl_divergence_logits(hyb_logits.data(), sc_g_logits.data(), 256);
+
+      // 2-norm Muse-Glimmer 3-way split (`direct_res_mode`, M = 48, micro = 24 -> 2 micro-tiles!)
+      auto muse_sc = ref::make_synthetic_muse_glimmer_fitq(/*n_layer=*/4, /*n_embd=*/512, /*n_ff=*/1536, /*n_vocab=*/256,
+                                                           /*fitq_type=*/61, /*swa_window=*/16, /*use_gpu_encoder=*/true);
+      plan::SplitPlan muse_3way{};
+      muse_3way.layers.resize(4);
+      for (int l = 0; l < 4; ++l) {
+        muse_3way.layers[l].layer_idx = l;
+        muse_3way.layers[l].attn_in_vram = true;
+        muse_3way.layers[l].total_ffn_blocks128 = 12;
+        muse_3way.layers[l].vram_ffn_blocks128 = 6;
+        muse_3way.layers[l].dma_ffn_blocks128 = 3;
+        muse_3way.layers[l].cpu_ffn_blocks128 = 3;
+      }
+      std::vector<int32_t> sc_m_toks(48);
+      for (int i = 0; i < 48; ++i) sc_m_toks[static_cast<size_t>(i)] = (i * 37 + 13) % 256;
+
+      engine::EngineConfig m_base_cfg;
+      m_base_cfg.device = device;
+      m_base_cfg.max_context = 128;
+      m_base_cfg.allow_imma = true;
+      engine::HybridDenseEngine m_ref_eng(muse_sc, muse_3way, m_base_cfg);
+      std::vector<float> m_ref_logits(256);
+      const int32_t m_ref_top = m_ref_eng.prefill(sc_m_toks, m_ref_logits.data());
+
+      engine::EngineConfig m_sc_cfg = m_base_cfg;
+      m_sc_cfg.prefill_superchunk_micro = 24;
+      engine::HybridDenseEngine m_sc_eng(muse_sc, muse_3way, m_sc_cfg);
+      std::vector<float> m_sc_logits(256);
+      const int32_t m_sc_top = m_sc_eng.prefill(sc_m_toks, m_sc_logits.data());
+      const double sc_m_kl = kl_divergence_logits(m_ref_logits.data(), m_sc_logits.data(), 256);
+
+      const bool ok_sc = (sc_g_kl < 5e-4) && (sc_g_top == seq_top) &&
+                         (sc_m_kl < 2e-4) && (m_sc_top == m_ref_top);
+      if (!ok_sc) ++failures;
+      std::printf(" [%s] Layer-First Super-Chunk Offload Prefill (4-Norm sc_ffn + 2-Norm direct_res): KL=%.2e / %.2e, top1=%d/%d\n",
+                  ok_sc ? "PASS" : "FAIL", sc_g_kl, sc_m_kl, sc_g_top, m_sc_top);
+    }
+
     // 2b-2) VRAM-Gated GeGLU Router + Transposed W_down^T Sparse Mode (`skip_ratio = 0.0` lossless & `0.45` sparse!)
     plan::SplitPlan router_plan = forced_plan;
     router_plan.opts.cpu_geglu_skip_ratio = 0.0;  // First verify transposed W_down^T + VRAM Gate Router at 0% skip!

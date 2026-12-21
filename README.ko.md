@@ -91,13 +91,15 @@ TTFT와 분리된 순수 프리필 처리량(`--prefill-only`, `sc_cap=4096, mic
 - **Layer-First Super-Chunk 오프로드 프리필**: 최대 `4,096`토큰 슈퍼청크(`micro=256`) 단위로 오프로드 가중치 PCIe H2D 전송을 상각하고 `sm_86` INT8 IMMA 연산 뒤에 완전 은닉.
 - **투기적 디코딩, 문법 제약 및 비전**:
   - VRAM 상주 **`DFlash-2`** (`B=16`) + 오프로드 특화 **와이드 멀티-브랜치 SpecTree (`M=32`)**, 비편향 `T > 0` SpecInfer, 자동 도메인 라우터(`to=user`/`to=self`), Byte-Trie JSON Schema Grammar 및 50레이어 Auto-Tier 비전 인코더.
-  - `.fitq` 및 `.gguf` 모두를 지원하는 OpenAI 호환 HTTP/SSE 서버(`axd serve`, Web UI 및 프리픽스 KV 캐시 포함).
+  - `.fitq` 및 `.gguf` 모두를 지원하는 OpenAI 호환 HTTP/SSE 서버(`axd serve`): **Muse-Glimmer 1.5 `<atem:function_calls>` 공식 Tool Calling**(`tools`, `tool_choice`, `parallel_tool_calls`, `role: "tool"`, SSE 스트리밍), **`axd serve` 및 `axd run` 양쪽의 0%-누출 멀티-세그먼트 추론 분리**(`reasoning_content` / `content`), 풀 OpenAI 샘플링(`top_p`, `top_k`, `min_p`, `presence_penalty`, `frequency_penalty`, `repetition_penalty`, `logit_bias`), 확장 JSON Schema(`$ref`/`$defs`, `enum`, `const`, `anyOf`/`oneOf`, 128B/UTF-8 키), Web UI, 프리픽스 KV 캐시, 인증·소켓 타임아웃·로컬 이미지 옵트인(`--allow-local-images`) 보안 강화.
+- **`v0.5.1` 실기 안정화 및 플랫폼 호환성**:
+  - **CUDA 12.x / 13.x**(`cublasLt`/`cublas` 로더 및 `cudaMemAdvise`/`cudaMemPrefetchAsync` v2 ABI), Windows UTF-8 경로/CLI(`utf8.manifest` + `CommandLineToArgvW`), WDDM 단일 차감 플래너(`--vram-margin-mb` / `--wddm-margin-mib`), `AXD_MAX_BATCH` 프리필 상한, `FITQ_T2/T3` AVX2 `int16` 오버플로 방지, `O(N log N)` BPE + RFC 3629 `StreamDecoder`, 기본 100% 무손실(`--relax 0.0`).
 
 ---
 
 ## 빌드 및 검증 (Windows / Linux)
 
-**CUDA Toolkit 12.x**, **CMake 3.24+**, **Ninja**, **C++20 컴파일러**(Windows MSVC 2022 또는 Linux GCC 11+ / Clang 15+)가 필요합니다.
+**CUDA Toolkit 12.x / 13.x**, **CMake 3.24+**, **Ninja**, **C++20 컴파일러**(Windows MSVC 2022 또는 Linux GCC 11+ / Clang 15+)가 필요합니다.
 
 ```powershell
 # Ampere 듀얼 아키텍처 Release 빌드 (sm_86 RTX 30시리즈/A4000-A6000 + sm_80 A100/CMP 170HX)
@@ -105,7 +107,7 @@ cmake -S . -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release `
   -DAXD_CUDA_ARCH="86-real;80-real" -DAXD_WERROR=ON
 cmake --build build-cuda --parallel 8
 
-# 호스트 단위 테스트 (9/9) 및 실장비 GPU/CPU 커널 정합성 검증 (27/27)
+# 호스트 단위 테스트 (15/15) 및 실장비 GPU/CPU 커널 정합성 검증 (kcheck: 0 failures)
 .\build-cuda\axd-host-tests.exe
 .\build-cuda\axd.exe kcheck --device 0
 ```

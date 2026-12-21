@@ -116,8 +116,8 @@ struct ArchTraits {
 __host__ __device__ constexpr ArchTraits arch_traits_for(int cc_code) {
   const int cc = cc_code / 10;
   if (cc_code >= 1200) {
-    // Blackwell GeForce / Workstation (sm_120 / sm_120a: RTX 5050 ~ 5090, RTX PRO 6000 Blackwell): 128KB smem/SM
-    return {cc_code, 131072, 65536, 3, false, true, true, true, false, true, false, true, true, true, true, true, cc, 16};
+    // Blackwell GeForce / Workstation (sm_120 / sm_120a: RTX 5050 ~ 5090, RTX PRO 6000 Blackwell): 99KB opt-in smem/SM
+    return {cc_code, 101376, 49152, 3, false, true, true, true, false, true, false, true, true, true, true, true, cc, 16};
   } else if (cc_code >= 1000) {
     // Blackwell Datacenter (sm_100: B100 / B200 / GB200): 228KB smem/SM, full datacenter FP16/BF16/FP8/FP4 TC + TMA
     return {cc_code, 233472, 114688, 3, false, true, true, true, false, true, false, true, false, true, true, true, cc, 16};

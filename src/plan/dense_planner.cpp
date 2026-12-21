@@ -18,43 +18,67 @@ namespace axd::plan {
 
 namespace {
 
-// On Windows WDDM, `cudaMemGetInfo` reports per-process virtual WDDM quota (~11.5 GiB on 12 GiB) even when other
-// desktop processes hold 2+ GiB of physical GDDR6, triggering catastrophic silent WDDM paging over PCIe!
-// Querying `nvml.dll` (`nvmlDeviceGetMemoryInfo`) returns the TRUE physical free GDDR6 across the entire OS!
-uint64_t query_nvml_physical_free_vram(int gpu_idx) {
+// On Windows WDDM, `cudaMemGetInfo` reports per-process virtual WDDM quota even when other desktop
+// processes hold 2+ GiB of physical GDDR6, risking silent WDDM paging over PCIe.
+// Querying `nvml.dll` via PCI bus ID (`nvmlDeviceGetHandleByPciBusId_v2`) returns the TRUE physical
+// free GDDR for the exact CUDA device (never mixing up CUDA vs NVML ordinals) and cleanly shuts down NVML.
+uint64_t query_nvml_physical_free_vram(std::string_view pci_bus_id, int fallback_gpu_idx) {
 #if defined(_WIN32)
   struct NvmlMemory {
     unsigned long long total;
     unsigned long long free;
     unsigned long long used;
   };
-  HMODULE h = LoadLibraryA("nvml.dll");
+  HMODULE h = LoadLibraryW(L"nvml.dll");
+  if (!h) {
+    wchar_t pf[MAX_PATH] = {};
+    const DWORD n = GetEnvironmentVariableW(L"ProgramFiles", pf, MAX_PATH);
+    if (n > 0 && n < MAX_PATH - 40) {
+      std::wstring nvsmi = std::wstring(pf) + L"\\NVIDIA Corporation\\NVSMI\\nvml.dll";
+      h = LoadLibraryExW(nvsmi.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    }
+  }
   if (!h) return 0;
   using FnInit = int (*)();
+  using FnShutdown = int (*)();
+  using FnGetByPci = int (*)(const char*, void**);
   using FnGetDev = int (*)(unsigned int, void**);
   using FnGetMem = int (*)(void*, NvmlMemory*);
   auto fn_init = reinterpret_cast<FnInit>(GetProcAddress(h, "nvmlInit_v2"));
+  auto fn_shutdown = reinterpret_cast<FnShutdown>(GetProcAddress(h, "nvmlShutdown"));
+  auto fn_by_pci = reinterpret_cast<FnGetByPci>(GetProcAddress(h, "nvmlDeviceGetHandleByPciBusId_v2"));
   auto fn_dev = reinterpret_cast<FnGetDev>(GetProcAddress(h, "nvmlDeviceGetHandleByIndex_v2"));
   auto fn_mem = reinterpret_cast<FnGetMem>(GetProcAddress(h, "nvmlDeviceGetMemoryInfo"));
   uint64_t phys_free = 0;
-  if (fn_init && fn_dev && fn_mem && fn_init() == 0) {
+  if (fn_init && fn_mem && fn_init() == 0) {
     void* dev = nullptr;
+    bool got_dev = false;
+    if (!pci_bus_id.empty() && fn_by_pci) {
+      std::string pci_s(pci_bus_id);
+      got_dev = (fn_by_pci(pci_s.c_str(), &dev) == 0 && dev != nullptr);
+    }
+    if (!got_dev && fn_dev) {
+      got_dev = (fn_dev(static_cast<unsigned int>(std::max(0, fallback_gpu_idx)), &dev) == 0 && dev != nullptr);
+    }
     NvmlMemory mem{};
-    if (fn_dev(static_cast<unsigned int>(std::max(0, gpu_idx)), &dev) == 0 && fn_mem(dev, &mem) == 0) {
+    if (got_dev && fn_mem(dev, &mem) == 0) {
       phys_free = static_cast<uint64_t>(mem.free);
     }
+    if (fn_shutdown) fn_shutdown();
   }
+  FreeLibrary(h);
   return phys_free;
 #else
-  (void)gpu_idx;
+  (void)pci_bus_id;
+  (void)fallback_gpu_idx;
   return 0;
 #endif
 }
 
 }  // namespace
 
-uint64_t query_physical_free_vram_bytes(int gpu_idx) {
-  return query_nvml_physical_free_vram(gpu_idx);
+uint64_t query_physical_free_vram_bytes(int gpu_idx, std::string_view pci_bus_id) {
+  return query_nvml_physical_free_vram(pci_bus_id, gpu_idx);
 }
 
 HardwareEnvelope envelope_from_probe(const vx::probe::Result& pr, int gpu_idx) {
@@ -130,15 +154,17 @@ HardwareEnvelope envelope_from_probe(const vx::probe::Result& pr, int gpu_idx) {
   if (!found_gpu && !pr.gpus.empty()) {
     found_gpu = &pr.gpus[0];
   }
+  int resolved_gpu_idx = gpu_idx;
   if (found_gpu) {
     const auto& g = *found_gpu;
+    resolved_gpu_idx = g.index;
     env.gpu_name = std::format("{} (sm_{}{})", g.name, g.cc_major, g.cc_minor);
     env.cc_major = g.cc_major;
     env.cc_minor = g.cc_minor;
     env.is_wddm = (g.driver_model == "WDDM");
     env.vram_total_bytes = g.vram_total;
     env.vram_free_bytes = g.vram_free > 0 ? g.vram_free : static_cast<uint64_t>(g.vram_total * 0.94);
-    const uint64_t nvml_free = query_nvml_physical_free_vram(gpu_idx);
+    const uint64_t nvml_free = query_nvml_physical_free_vram(g.pci_bus_id, g.index);
     if (nvml_free > 0 && nvml_free < env.vram_free_bytes) {
       env.vram_free_bytes = nvml_free;
     }
@@ -146,7 +172,7 @@ HardwareEnvelope envelope_from_probe(const vx::probe::Result& pr, int gpu_idx) {
     // `opts.wddm_margin_bytes` guard above `env.vram_free_bytes` (fixes prior double-counted -1856 MiB loss!).
   }
   for (const auto& lk : pr.links) {
-    if (lk.gpu == gpu_idx) {
+    if (lk.gpu == resolved_gpu_idx) {
       if (lk.hbm_gbs > 10.0) env.gddr_bw_gbs = lk.hbm_gbs;
       if (lk.h2d_gbs > 1.0) env.pcie_h2d_bw_gbs = lk.h2d_gbs;
       break;
@@ -252,33 +278,31 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   const uint64_t free_safe = (hw.vram_free_bytes > margin) ? (hw.vram_free_bytes - margin) : (hw.vram_free_bytes / 2);
   p.usable_vram_budget = std::min(cap_total, free_safe);
 
-  // 2. Exact KV Cache sizing (INT8 + FP16 per-head scale = ~1.03125 B/elem vs FP16 = 2.0 B/elem).
+  // 2. Exact KV Cache sizing matching HybridDenseEngine / Fitq1EngineBackend allocations (`2 * kv_dim` per layer, SWA ring + prefill/spec margin).
   const double elem_bytes = opts.kv_fp8_or_q8 ? 1.03125 : 2.0;
   uint64_t kv_opt = 0;
   uint64_t kv_naive = 0;
   const int ctx = std::max(64, opts.max_context);
+  const int spec_pad = std::max(32, opts.spec_window_m) + 8;  // matches kMaxSpecWindow (32) + 8
   for (int l = 0; l < m.n_layer; ++l) {
     const auto& ls = m.layers[l];
     // Naive baseline is always FP16 full-context (2 B * K + V on all layers).
     kv_naive += static_cast<uint64_t>(ctx) * 2ull * ls.kv_dim() * 2ull;
 
+    // Engines allocate `sliding_window + 512 + spec_pad` for SWA layers and `ctx + spec_pad` for Global layers,
+    // with separate K and V buffers (even when k_eq_v is true, until single-buffer unified KV is implemented).
     const int eff_tokens = ls.is_sliding
-                               ? std::min(ctx, ls.sliding_window + 512 + std::max(16, opts.spec_window_m) + 8)
-                               : ctx;
-    if (ls.k_eq_v && opts.unified_global_kv) {
-      const int stored_dim_per_head = ls.head_dim + ls.rope_dim;
-      kv_opt += static_cast<uint64_t>(std::ceil(static_cast<double>(eff_tokens) * ls.n_head_kv * stored_dim_per_head * elem_bytes));
-    } else {
-      kv_opt += static_cast<uint64_t>(std::ceil(static_cast<double>(eff_tokens) * 2.0 * ls.kv_dim() * elem_bytes));
-    }
+                               ? (ls.sliding_window + 512 + spec_pad)
+                               : (ctx + spec_pad);
+    kv_opt += static_cast<uint64_t>(std::ceil(static_cast<double>(eff_tokens) * 2.0 * ls.kv_dim() * elem_bytes));
   }
   p.kv_cache_vram_bytes = kv_opt;
   p.naive_kv_cache_bytes = kv_naive;
 
-  // 3. Exact Activation + Prefill/DMA Staging Workspace (accounts for 256-token prefill buffers + 2-slot prefill/DMA ping-pong!).
+  // 3. Exact Activation + Prefill/DMA Staging Workspace (accounts for 256-512 token prefill buffers + 2-slot prefill/DMA ping-pong!).
   uint64_t max_l_ffn = 0;
   for (uint64_t fb : m.layer_ffn_bytes) max_l_ffn = std::max(max_l_ffn, fb);
-  const uint64_t base_ws = m.is_fitq1_container ? (368ull * 1024 * 1024) : (224ull * 1024 * 1024);
+  const uint64_t base_ws = (m.is_fitq1_container ? (368ull * 1024 * 1024) : (224ull * 1024 * 1024)) + opts.vision_vram_bytes;
   p.drafter_vram_bytes = (opts.spec_window_m > 1) ? opts.drafter_vram_bytes : 0;
   const uint64_t all_vram_needed = p.kv_cache_vram_bytes + base_ws + p.drafter_vram_bytes +
                                    m.bytes_head + m.bytes_norms + m.bytes_attn_total + m.bytes_ffn_total;
@@ -331,18 +355,23 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
     }
   }
 
-  // 4. Prioritize pinning the 10 Global reasoning layers' FFNs in VRAM if possible, OR symmetric split across Local layers!
-  // Wait: symmetric per-layer split keeps EVERY layer balanced (`GPU || PCIe || AVX2`) with zero bursty stalls.
-  // When GeGLU dynamic sparsity (`cpu_geglu_skip_ratio > 0`) is enabled:
-  //   Each CPU-spilled block keeps its `W_gate` (`1/3` of block bytes) in GPU VRAM (`vram_cpu_gate_router_bytes`),
-  //   leaving only `W_up + W_down^T` (`2/3` of block bytes) on CPU, and CPU only reads `(1 - skip_ratio)` of those!
-  const double skip_r = (!m.is_fitq1_container && m.act == model::ActKind::GeGLU)
+  // 4. Hybrid FFN split across VRAM, Async PCIe DMA (GPU), and Dual-NUMA INT8-AVX2 (CPU, FITQ-128 & FITQ 1.0).
+  // Non-FITQ types (e.g. VTQ) lack pre-unpacked INT8 AVX2 CPU kernels and fall back to slow scalar dequant on CPU,
+  // so route 100% of spilled non-FITQ blocks through fast GPU PCIe DMA SP/QP slabs instead of scalar CPU offload!
+  const bool ffn_is_fitq = m.is_fitq1_container ||
+                           (m.ffn_type >= static_cast<uint32_t>(vx::GgmlType::FITQ_T2) &&
+                            m.ffn_type <= static_cast<uint32_t>(vx::GgmlType::FITQ_T5));
+  const bool allow_cpu_ffn = opts.enable_cpu_avx2_overlap && (ffn_is_fitq || !opts.enable_pcie_dma_overlap);
+  const double skip_r = (!m.is_fitq1_container && ffn_is_fitq && m.act == model::ActKind::GeGLU)
                             ? std::clamp(opts.cpu_geglu_skip_ratio, 0.0, 0.85)
                             : 0.0;
-  const bool use_vram_gate_router = (skip_r > 0.01);
+  const bool use_vram_gate_router = allow_cpu_ffn && (skip_r > 0.01);
 
   int64_t total_blocks_all = 0;
   for (int l = 0; l < m.n_layer; ++l) {
+    if (m.layers[l].n_ff % 128 != 0) {
+      vx::fail("dense_planner: layer {} n_ff={} must be divisible by 128", l, m.layers[l].n_ff);
+    }
     p.layers[l].layer_idx = l;
     p.layers[l].total_ffn_blocks128 = m.layers[l].n_ff / 128;
     total_blocks_all += p.layers[l].total_ffn_blocks128;
@@ -354,7 +383,7 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
     avg_fitq_blk_b = static_cast<double>(m.bytes_ffn_total) /
                      (3.0 * static_cast<double>(total_blocks_all) * static_cast<double>(m.n_embd));
   }
-  const bool can_unpack_i8 = (hw.host_ram_avail_bytes > (12ull * 1024 * 1024 * 1024));
+  const bool can_unpack_i8 = ffn_is_fitq && (hw.host_ram_avail_bytes > (12ull * 1024 * 1024 * 1024));
   const double unpack_ratio = can_unpack_i8
                                   ? ((m.is_fitq1_container ? 128.0 : 132.0) / std::max(34.0, avg_fitq_blk_b))
                                   : 1.0;
@@ -376,7 +405,7 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   const double active_frac = use_vram_gate_router ? (1.0 - skip_r) : 1.0;
   const double bw_dma = opts.enable_pcie_dma_overlap ? hw.pcie_h2d_bw_gbs : 0.0;
   const double cpu_bytes_factor = (use_vram_gate_router ? ((2.0 / 3.0) * active_frac) : 1.0) * unpack_ratio;
-  const double eff_bw_cpu_logical = opts.enable_cpu_avx2_overlap
+  const double eff_bw_cpu_logical = allow_cpu_ffn
                                         ? ((hw.cpu_avx2_bw_gbs * m_cpu_eff) / std::max(0.1, cpu_bytes_factor))
                                         : 0.0;
   const double auto_dma_share = (bw_dma + eff_bw_cpu_logical > 1e-6) ? (bw_dma / (bw_dma + eff_bw_cpu_logical)) : 0.0;
@@ -412,7 +441,7 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
     int over = tot - v_blk;
     int d_blk = 0, c_blk = 0;
     if (over > 0) {
-      if (opts.enable_pcie_dma_overlap && opts.enable_cpu_avx2_overlap) {
+      if (opts.enable_pcie_dma_overlap && allow_cpu_ffn) {
         const int max_d_aligned = (over / align) * align;
         d_blk = std::clamp(static_cast<int>(std::nearbyint((over * dma_share) / align)) * align, 0, max_d_aligned);
         c_blk = over - d_blk;
@@ -428,7 +457,8 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
     while (v_blk > 0 && vram_need_l > rem_vram) {
       const int step = std::min(v_blk, align);
       v_blk -= step;
-      c_blk += step;
+      if (opts.enable_pcie_dma_overlap && !allow_cpu_ffn) d_blk += step;
+      else c_blk += step;
       vram_need_l = static_cast<uint64_t>(v_blk) * b_per_blk +
                     (use_vram_gate_router ? static_cast<uint64_t>(c_blk) * gate_b_per_blk : 0ull);
     }

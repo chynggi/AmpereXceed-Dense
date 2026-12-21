@@ -18,6 +18,7 @@ class EngineBackend {
   virtual void truncate_kv(int new_seq_len) = 0;
   virtual bool can_reuse_kv_prefix(int prefix_len) const = 0;
   virtual int seq_len() const = 0;
+  virtual int device() const = 0;
   virtual bool uses_int8_kv() const = 0;
   virtual const model::DenseModelSpec& spec() const = 0;
   virtual const plan::SplitPlan& split_plan() const = 0;

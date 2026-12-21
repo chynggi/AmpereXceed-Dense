@@ -248,6 +248,7 @@ static __global__ void __launch_bounds__(256) k_rmsnorm_and_rot128(
     volatile uint32_t* __restrict__ ready_flag_mapped = nullptr,
     uint32_t ready_tag = 0) {
   __shared__ float warp_sums[8];
+  __shared__ float s_bcast;
   const int m = static_cast<int>(blockIdx.x);
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
@@ -280,11 +281,11 @@ static __global__ void __launch_bounds__(256) k_rmsnorm_and_rot128(
     float tot = (lane < 8) ? warp_sums[lane] : 0.0f;
 #pragma unroll
     for (int mask = 16; mask > 0; mask >>= 1) tot += __shfl_xor_sync(0xFFFFFFFFu, tot, mask);
-    if (lane == 0) warp_sums[0] = rsqrtf(tot / static_cast<float>(D) + eps);
+    if (lane == 0) s_bcast = rsqrtf(tot / static_cast<float>(D) + eps);
   }
   __syncthreads();
 
-  const float inv_rms = warp_sums[0];
+  const float inv_rms = s_bcast;
   const int nb = D >> 7;
   const bool vec4 = ((ldx & 3) == 0);
   for (int b = warp; b < nb; b += 8) {
@@ -355,6 +356,7 @@ static __global__ void __launch_bounds__(256) k_postnorm_res_and_rmsnorm_rot128(
     bool vtq_r64 = false,
     const float* __restrict__ sub2 = nullptr, int lds2 = 0) {
   __shared__ float warp_sums[8];
+  __shared__ float s_bcast;
   const int m = static_cast<int>(blockIdx.x);
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
@@ -388,10 +390,10 @@ static __global__ void __launch_bounds__(256) k_postnorm_res_and_rmsnorm_rot128(
       float tot = (lane < 8) ? warp_sums[lane] : 0.0f;
 #pragma unroll
       for (int mask = 16; mask > 0; mask >>= 1) tot += __shfl_xor_sync(0xFFFFFFFFu, tot, mask);
-      if (lane == 0) warp_sums[0] = rsqrtf(tot / static_cast<float>(D) + post_eps);
+      if (lane == 0) s_bcast = rsqrtf(tot / static_cast<float>(D) + post_eps);
     }
     __syncthreads();
-    inv_post = warp_sums[0];
+    inv_post = s_bcast;
   }
 
   // Pass 2: Update `res_m` in-place AND simultaneously accumulate `sq_next` for the next sublayer's RMSNorm!
@@ -444,12 +446,12 @@ static __global__ void __launch_bounds__(256) k_postnorm_res_and_rmsnorm_rot128(
     float tot = (lane < 8) ? warp_sums[lane] : 0.0f;
 #pragma unroll
     for (int mask = 16; mask > 0; mask >>= 1) tot += __shfl_xor_sync(0xFFFFFFFFu, tot, mask);
-    if (lane == 0) warp_sums[0] = rsqrtf(tot / static_cast<float>(D) + next_eps);
+    if (lane == 0) s_bcast = rsqrtf(tot / static_cast<float>(D) + next_eps);
   }
   __syncthreads();
 
   // Pass 3: `res_m` is L1-hot in this exact CTA -> apply `next_w` + FWHT-128/2x64 directly into `d_xq` / `x_rot_f16`!
-  const float inv_next = warp_sums[0];
+  const float inv_next = s_bcast;
   const int nb = D >> 7;
   for (int b = warp; b < nb; b += 8) {
     const int base = b * 128 + lane * 4;
@@ -3194,15 +3196,14 @@ struct VoltaPrefillOverlapPool {
   int pf_vtype = 0;
 };
 
-inline VoltaPrefillOverlapPool* get_volta_prefill_overlap() {
+inline VoltaPrefillOverlapPool* get_volta_prefill_overlap_for_dev(int dev, bool create) {
   static std::mutex mu;
   static VoltaPrefillOverlapPool per_dev[16] = {};
-  int dev = 0;
-  (void)cudaGetDevice(&dev);
   if (dev < 0 || dev >= 16) return nullptr;
   std::lock_guard<std::mutex> lk(mu);
   auto& p = per_dev[dev];
   if (!p.ready) {
+    if (!create) return nullptr;
     if (cudaStreamCreateWithFlags(&p.unpack_stream, cudaStreamNonBlocking) == cudaSuccess &&
         cudaEventCreateWithFlags(&p.ev_start, cudaEventDisableTiming) == cudaSuccess &&
         cudaEventCreateWithFlags(&p.ev_up[0], cudaEventDisableTiming) == cudaSuccess &&
@@ -3216,6 +3217,31 @@ inline VoltaPrefillOverlapPool* get_volta_prefill_overlap() {
     }
   }
   return &p;
+}
+
+inline VoltaPrefillOverlapPool* get_volta_prefill_overlap() {
+  int dev = 0;
+  (void)cudaGetDevice(&dev);
+  return get_volta_prefill_overlap_for_dev(dev, /*create=*/true);
+}
+
+inline void drain_prefill_overlap_if_pending(cudaStream_t stream, void* d_scratch) {
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) return;
+  VoltaPrefillOverlapPool* ov = get_volta_prefill_overlap_for_dev(dev, /*create=*/false);
+  if (!ov || !ov->ready || ov->pf_w == nullptr) return;
+  if (d_scratch == nullptr || ov->pf_scratch == d_scratch) {
+    (void)cudaStreamWaitEvent(stream, ov->ev_up[0], 0);
+    ov->pf_w = nullptr;
+  }
+}
+
+inline void sync_prefill_overlap_stream(int dev) {
+  VoltaPrefillOverlapPool* ov = get_volta_prefill_overlap_for_dev(dev, /*create=*/false);
+  if (!ov || !ov->ready) return;
+  (void)cudaSetDevice(dev);
+  if (ov->unpack_stream) (void)cudaStreamSynchronize(ov->unpack_stream);
+  ov->pf_w = nullptr;
 }
 
 template <int FTYPE>
@@ -3236,6 +3262,7 @@ inline void launch_fitq_wmma_prefill_sm70_typed(cudaStream_t stream, const uint8
   }
   const int max_rows = static_cast<int>(scratch_bytes / (static_cast<size_t>(K) * sizeof(__half))) & ~127;
   const int half_rows = static_cast<int>((scratch_bytes / 2) / (static_cast<size_t>(K) * sizeof(__half))) & ~127;
+  drain_prefill_overlap_if_pending(stream, d_scratch);
   __half* d_w_f16 = static_cast<__half*>(d_scratch);
   const int nb = K >> 7;
   const int nb4 = (nb + 3) >> 2;
@@ -3761,6 +3788,7 @@ inline void launch_vtq_wmma_prefill_sm70_typed(cudaStream_t stream, const uint8_
   }
 
   VoltaPrefillOverlapPool* ov_raw = can_overlap ? get_volta_prefill_overlap() : nullptr;
+  if (!can_overlap) drain_prefill_overlap_if_pending(stream, d_scratch);
   const bool pf_hit = (ov_raw != nullptr && n_jobs >= 1 && n_jobs < 64 &&
                        ov_raw->pf_w == d_w && ov_raw->pf_scratch == d_scratch &&
                        ov_raw->pf_K == K && ov_raw->pf_vtype == VTYPE &&

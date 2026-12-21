@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(AmpereXceedDense VERSION 0.5.0 LANGUAGES CXX)
+project(AmpereXceedDense VERSION 0.5.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -14,8 +14,8 @@ endif()
 
 if(MSVC)
   add_compile_options(
-    "$<$<COMPILE_LANGUAGE:CXX>:/W4;/permissive-;/utf-8;/EHsc;/bigobj;/arch:AVX2>"
-    "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8,/EHsc,/permissive-,/bigobj,/arch:AVX2,/wd4100,/wd4189,/wd4244,/wd4267,/wd4324,/wd4456,/wd4458>"
+    "$<$<COMPILE_LANGUAGE:CXX>:/W4;/permissive-;/utf-8;/Zc:__cplusplus;/EHsc;/bigobj;/arch:AVX2>"
+    "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8,/Zc:__cplusplus,/EHsc,/permissive-,/bigobj,/arch:AVX2,/wd4100,/wd4189,/wd4244,/wd4267,/wd4324,/wd4456,/wd4458>"
   )
   if(AXD_WERROR)
     add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:/WX>")
@@ -31,7 +31,7 @@ else()
   endif()
 endif()
 
-set(_AXD_BUILD_ID "0.5.0-sm86")
+set(_AXD_BUILD_ID "0.5.1-sm86")
 set_source_files_properties(
   src/platform/platform_common.cpp
   PROPERTIES COMPILE_DEFINITIONS "VX_BUILD_ID=\"${_AXD_BUILD_ID}\""
@@ -52,10 +52,21 @@ if(AXD_CUDA)
   set(CMAKE_CUDA_ARCHITECTURES "${AXD_CUDA_ARCH}")
   set(CMAKE_CUDA_RUNTIME_LIBRARY Static)
   if(MSVC)
-    add_link_options(/NODEFAULTLIB:LIBCMT)
+    add_link_options(
+      "$<$<CONFIG:Debug>:/NODEFAULTLIB:LIBCMTD>"
+      "$<$<NOT:$<CONFIG:Debug>>:/NODEFAULTLIB:LIBCMT>"
+    )
   endif()
   enable_language(CUDA)
   set(CMAKE_CUDA_STANDARD 20)
+  set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+  set(CMAKE_CUDA_EXTENSIONS OFF)
+  list(JOIN AXD_CUDA_ARCH "," _axd_arch_csv)
+  set_source_files_properties(
+    src/probe/probe_cuda.cu
+    PROPERTIES COMPILE_DEFINITIONS
+      "VX_VERSION_STR=\"${PROJECT_VERSION}\";CX_BRAND_NAME=\"AmpereXceed-Dense\";CX_BRAND_SLUG=\"amperexceed-dense\";VX_COMPILED_CUDA_ARCHS=\"${_axd_arch_csv}\""
+  )
   message(STATUS "AmpereXceed-Dense CUDA ${CUDAToolkit_VERSION} architectures: ${CMAKE_CUDA_ARCHITECTURES}")
 endif()
 
@@ -78,12 +89,13 @@ add_library(axdhost STATIC
   src/kern/cpu_fitq1_avx2.cpp
   src/spec/json_grammar.cpp
   src/spec/prose.cpp
+  src/server/openai_server.cpp
   src/ref/dense_ref.cpp
   src/vision/vision_image.cpp
 )
 target_include_directories(axdhost PUBLIC src third_party)
 if(WIN32)
-  target_link_libraries(axdhost PUBLIC synchronization ws2_32)
+  target_link_libraries(axdhost PUBLIC synchronization ws2_32 shell32)
 else()
   find_package(Threads REQUIRED)
   target_link_libraries(axdhost PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
@@ -101,7 +113,6 @@ if(AXD_CUDA)
     src/vision/vision_encoder.cu
     src/spec/dflash_drafter.cu
     src/spec/speculative.cpp
-    src/server/openai_server.cpp
     src/cli/axd_kcheck.cu
   )
   target_compile_definitions(axdcuda PUBLIC AXD_HAVE_CUDA=1 VX_HAVE_CUDA=1)
@@ -114,7 +125,12 @@ if(AXD_CUDA)
   target_link_libraries(fitq_encoder PRIVATE CUDA::cudart_static)
 endif()
 
-add_executable(axd src/cli/axd_main.cpp)
+set(_AXD_WIN_MANIFEST "")
+if(MSVC)
+  set(_AXD_WIN_MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/cmake/utf8.manifest")
+endif()
+
+add_executable(axd src/cli/axd_main.cpp ${_AXD_WIN_MANIFEST})
 if(AXD_CUDA)
   target_link_libraries(axd PRIVATE axdcuda axdhost axdcuda)
 else()
@@ -122,7 +138,7 @@ else()
 endif()
 
 enable_testing()
-add_executable(axd-host-tests tests/test_axd_host.cpp)
+add_executable(axd-host-tests tests/test_axd_host.cpp ${_AXD_WIN_MANIFEST})
 if(AXD_CUDA)
   target_link_libraries(axd-host-tests PRIVATE axdcuda axdhost axdcuda)
 else()

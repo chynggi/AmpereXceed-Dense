@@ -41,7 +41,8 @@ struct PlanOptions {
   bool kv_fp8_or_q8 = true;              // v0.2 default ON: INT8 KV (+fp16 head scale) rescues ~650+ MiB VRAM!
   bool unified_global_kv = true;
   uint64_t drafter_vram_bytes = 160ull * 1024 * 1024;  // Compact 1-2L DFlash2/MTP head or 0 for Suffix/Self-Spec
-  uint64_t wddm_margin_bytes = 832ull * 1024 * 1024;   // Single physical GDDR6 guard above NVML free VRAM (no double-count!)
+  uint64_t vision_vram_bytes = 0;                      // Optional VRAM reserve for VisionEncoder (--mmproj)
+  uint64_t wddm_margin_bytes = 640ull * 1024 * 1024;   // Single physical GDDR6 guard above NVML free VRAM (no double-count!)
   bool enable_pcie_dma_overlap = true;
   bool enable_cpu_avx2_overlap = true;
   // Optional manual override for overflow split fraction sent to PCIe DMA (`[0.0, 1.0]`, `< 0` = auto roofline):
@@ -106,7 +107,7 @@ struct SplitPlan {
 };
 
 HardwareEnvelope envelope_from_probe(const vx::probe::Result& pr, int gpu_idx = 0);
-uint64_t query_physical_free_vram_bytes(int gpu_idx = 0);
+uint64_t query_physical_free_vram_bytes(int gpu_idx = 0, std::string_view pci_bus_id = {});
 HardwareEnvelope make_preset_card(std::string_view card_slug);
 SplitPlan build_split_plan(const model::DenseModelSpec& model, const HardwareEnvelope& hw, const PlanOptions& opts);
 std::string format_split_plan(const model::DenseModelSpec& model, const SplitPlan& plan);

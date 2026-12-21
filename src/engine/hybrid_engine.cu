@@ -6,8 +6,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -372,10 +374,15 @@ struct GgufEngineImpl {
   cudaStream_t compute_stream = nullptr;
   cudaStream_t dma_stream = nullptr;
   cudaEvent_t ev_x_ready = nullptr;
+  cudaEvent_t ev_embd_raw_copied = nullptr;
+  bool embd_raw_pending = false;
   cudaEvent_t ev_dma_ready[2] = {nullptr, nullptr};
   cudaEvent_t ev_dma_consumed[2] = {nullptr, nullptr};
+  bool dma_pp_in_use[2] = {false, false};
   cudaEvent_t ev_pf_cpu_ready[2] = {nullptr, nullptr};
   cudaEvent_t ev_pf_cpu_consumed[2] = {nullptr, nullptr};
+  bool pf_cpu_pp_in_use[2] = {false, false};
+  std::string dev_pci_bus_id;
 
   // Ping-pong VRAM & Host Prefill staging buffers (2 slots)
   size_t max_dma_slab_bytes = 0;
@@ -484,7 +491,34 @@ struct GgufEngineImpl {
 
   GgufEngineImpl(const ref::RawDenseWeights& rw, const plan::SplitPlan& sp, const EngineConfig& c)
       : spec(rw.spec), plan(sp), cfg(c) {
+    try {
+      init(rw);
+    } catch (...) {
+      cleanup();
+      throw;
+    }
+  }
+
+  void init(const ref::RawDenseWeights& rw) {
     AXD_CU_CK(cudaSetDevice(cfg.device));
+    char pci_buf[64] = {};
+    if (cudaDeviceGetPCIBusId(pci_buf, static_cast<int>(sizeof(pci_buf)), cfg.device) == cudaSuccess) {
+      dev_pci_bus_id = pci_buf;
+    } else {
+      (void)cudaGetLastError();
+    }
+    if (static_cast<int>(plan.layers.size()) != spec.n_layer) {
+      vx::fail("HybridDenseEngine: split plan layer count {} != model n_layer {}",
+               plan.layers.size(), spec.n_layer);
+    }
+    if (plan.attn_layers_in_vram < spec.n_layer ||
+        plan.pinned_head_vram_bytes < (spec.bytes_head + spec.bytes_norms)) {
+      vx::fail("HybridDenseEngine: insufficient VRAM to keep output head and all {} attention layers resident "
+               "(attn_in_vram={}/{}, head_vram={} MiB < {} MiB). Try smaller --ctx, --drafter none, or higher compression.",
+               spec.n_layer, plan.attn_layers_in_vram, spec.n_layer,
+               plan.pinned_head_vram_bytes / (1024 * 1024),
+               (spec.bytes_head + spec.bytes_norms) / (1024 * 1024));
+    }
     unsigned int dev_flags = 0;
     if (cudaGetDeviceFlags(&dev_flags) == cudaSuccess && (dev_flags & cudaDeviceMapHost) == 0) {
       (void)cudaGetLastError();
@@ -499,6 +533,7 @@ struct GgufEngineImpl {
     AXD_CU_CK(cudaStreamCreateWithFlags(&compute_stream, cudaStreamNonBlocking));
     AXD_CU_CK(cudaStreamCreateWithFlags(&dma_stream, cudaStreamNonBlocking));
     AXD_CU_CK(cudaEventCreateWithFlags(&ev_x_ready, cudaEventDisableTiming));
+    AXD_CU_CK(cudaEventCreateWithFlags(&ev_embd_raw_copied, cudaEventDisableTiming));
     for (int i = 0; i < 2; ++i) {
       AXD_CU_CK(cudaEventCreateWithFlags(&ev_dma_ready[i], cudaEventDisableTiming));
       AXD_CU_CK(cudaEventCreateWithFlags(&ev_dma_consumed[i], cudaEventDisableTiming));
@@ -535,31 +570,56 @@ struct GgufEngineImpl {
       }
     }
 
-    if (const char* pfe = std::getenv("VXD_PROFILE_PREFILL"); pfe && pfe[0] == '1') {
+    if (const char* pfe = std::getenv("AXD_PROFILE_PREFILL"); pfe && pfe[0] == '1') {
       pf_prof_enabled = true;
+    } else if (const char* pfe2 = std::getenv("VXD_PROFILE_PREFILL"); pfe2 && pfe2[0] == '1') {
+      pf_prof_enabled = true;
+    }
+    if (pf_prof_enabled) {
       AXD_CU_CK(cudaEventCreate(&pf_ev0));
       AXD_CU_CK(cudaEventCreate(&pf_ev1));
     }
-    if (const char* dpe = std::getenv("VXD_PROFILE_DECODE"); dpe && dpe[0] == '1') {
+    if (const char* dpe = std::getenv("AXD_PROFILE_DECODE"); dpe && dpe[0] == '1') {
       dec_prof_enabled = true;
+    } else if (const char* dpe2 = std::getenv("VXD_PROFILE_DECODE"); dpe2 && dpe2[0] == '1') {
+      dec_prof_enabled = true;
+    }
+    if (dec_prof_enabled) {
       cuda_graph_disabled = true;
       if (!pf_ev0) AXD_CU_CK(cudaEventCreate(&pf_ev0));
       if (!pf_ev1) AXD_CU_CK(cudaEventCreate(&pf_ev1));
     }
-    if (plan.host_pinned_dma_bytes == 0 && plan.host_avx2_ram_bytes == 0) {
+    int env_max_batch_cap = 0;
+    const char* mb_env = std::getenv("AXD_MAX_BATCH");
+    if (!mb_env || !*mb_env) mb_env = std::getenv("BXD_MAX_BATCH");
+    if (!mb_env || !*mb_env) mb_env = std::getenv("VXD_MAX_BATCH");
+    if (mb_env && *mb_env) {
+      char* endp = nullptr;
+      const long parsed = std::strtol(mb_env, &endp, 10);
+      if (endp != mb_env && (*endp == '\0' || std::isspace(static_cast<unsigned char>(*endp))) && parsed > 0) {
+        const int clamped = static_cast<int>(std::clamp<long>(parsed, 256l, 4096l));
+        env_max_batch_cap = std::max(256, (clamped / 64) * 64);
+        if (env_max_batch_cap < max_batch) {
+          max_batch = env_max_batch_cap;
+        }
+      }
+    }
+    const int promo_cap = (env_max_batch_cap > 0) ? env_max_batch_cap : 4096;
+    if (promo_cap > kPrefillChunkSize && plan.host_pinned_dma_bytes == 0 && plan.host_avx2_ram_bytes == 0) {
+      const uint64_t plan_reserved = plan.drafter_vram_bytes + plan.opts.vision_vram_bytes;
+      const uint64_t extra_reserved = (cfg.reserved_vram_after_engine > plan_reserved)
+                                          ? (cfg.reserved_vram_after_engine - plan_reserved)
+                                          : 0ull;
       const uint64_t raw_spare = (plan.usable_vram_budget > plan.total_vram_used_bytes)
                                      ? (plan.usable_vram_budget - plan.total_vram_used_bytes)
                                      : 0ull;
-      const uint64_t spare_vram = (raw_spare > cfg.reserved_vram_after_engine)
-                                      ? (raw_spare - cfg.reserved_vram_after_engine)
-                                      : 0ull;
+      const uint64_t spare_vram = (raw_spare > extra_reserved) ? (raw_spare - extra_reserved) : 0ull;
       if (spare_vram > (1700ull * 1024 * 1024)) {
-        // Full-VRAM with >= 1.7 GiB spare HBM2 (e.g. V100 vx-prefill): 4096-token prefill chunks unpack 30B weights ONCE per 4K!
-        max_batch = 4096;
+        max_batch = std::min(4096, promo_cap);
       } else if (spare_vram > (1200ull * 1024 * 1024)) {
-        max_batch = 2048;
+        max_batch = std::min(2048, promo_cap);
       } else if (spare_vram > (900ull * 1024 * 1024)) {
-        max_batch = 1024;
+        max_batch = std::min(1024, promo_cap);
       }
     }
 
@@ -1116,9 +1176,11 @@ struct GgufEngineImpl {
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
           const size_t full_b = static_cast<size_t>(max_n_ff) * spec.n_embd * sizeof(__half);
           const size_t cap_b = (max_batch >= 1024) ? full_b : std::min<size_t>(full_b, 160ull << 20);
-          const size_t drafter_reserve = plan.opts.drafter_vram_bytes +
-                                         (plan.opts.drafter_vram_bytes > 0 ? (96ull << 20) : 0ull);
-          if (free_b > cap_b + drafter_reserve + (96ull << 20)) {
+          const size_t post_reserve =
+              std::max<uint64_t>(plan.drafter_vram_bytes + plan.opts.vision_vram_bytes, cfg.reserved_vram_after_engine) +
+              (plan.drafter_vram_bytes > 0 ? (96ull << 20) : 0ull) +
+              (plan.hw.is_wddm ? (320ull << 20) : (96ull << 20));
+          if (free_b > cap_b + post_reserve) {
             if (cudaMalloc(&d_w_full_f16, cap_b) == cudaSuccess) {
               w_full_f16_bytes = cap_b;
             } else {
@@ -1177,6 +1239,103 @@ struct GgufEngineImpl {
     decode_graphs.clear();
   }
 
+  void cleanup() noexcept {
+    (void)cudaSetDevice(cfg.device);
+    if (compute_stream) (void)cudaStreamSynchronize(compute_stream);
+    if (dma_stream) (void)cudaStreamSynchronize(dma_stream);
+    kern::gpu::sync_prefill_overlap_stream(cfg.device);
+    clear_decode_graphs();
+    if (cpu_pool) {
+      cpu_pool->wait();
+      cpu_pool.reset();
+    }
+    auto cf = [](auto*& p) { if (p) { (void)cudaFree(p); p = nullptr; } };
+    auto chf = [](auto*& p) { if (p) { (void)cudaFreeHost(p); p = nullptr; } };
+    auto cev = [](cudaEvent_t& ev) { if (ev) { (void)cudaEventDestroy(ev); ev = nullptr; } };
+    auto cst = [](cudaStream_t& st) { if (st) { (void)cudaStreamDestroy(st); st = nullptr; } };
+
+    for (auto& rt : layers) {
+      cf(rt.d_attn_norm); cf(rt.d_q_norm); cf(rt.d_k_norm);
+      cf(rt.d_post_attn_norm); cf(rt.d_ffn_norm); cf(rt.d_post_ffn_norm);
+      cf(rt.d_layer_scalar); cf(rt.d_bq); cf(rt.d_bk); cf(rt.d_bv);
+      cf(rt.d_qkvg); cf(rt.d_wo);
+      cf(rt.d_k_cache); cf(rt.d_v_cache); cf(rt.d_k_scale); cf(rt.d_v_scale);
+      cf(rt.d_gate_up_vram); cf(rt.d_down_vram);
+      cf(rt.d_gate_cpu_router);
+      if (rt.h_dma_cuda_host) {
+        chf(rt.h_dma_slab);
+      } else {
+        if (rt.h_dma_registered && rt.h_dma_slab) (void)cudaHostUnregister(rt.h_dma_slab);
+        if (rt.h_dma_slab) kern::cpu::free_numa_bytes(rt.h_dma_slab, rt.h_dma_alloc_bytes);
+        rt.h_dma_slab = nullptr;
+      }
+      if (rt.h_pf_cuda_host) {
+        chf(rt.h_pf_fitq_slab);
+      } else {
+        if (rt.h_pf_registered && rt.h_pf_fitq_slab) (void)cudaHostUnregister(rt.h_pf_fitq_slab);
+        if (rt.h_pf_fitq_slab) kern::cpu::free_numa_bytes(rt.h_pf_fitq_slab, rt.h_pf_alloc_bytes);
+        rt.h_pf_fitq_slab = nullptr;
+      }
+      for (auto& na : rt.numa_allocs) {
+        if (na.cuda_registered && na.ptr) (void)cudaHostUnregister(na.ptr);
+        if (na.ptr) kern::cpu::free_numa_bytes(na.ptr, na.bytes);
+        na.ptr = nullptr;
+      }
+      rt.numa_allocs.clear();
+    }
+    layers.clear();
+    cf(d_output_norm); cf(d_output_head);
+    for (int i = 0; i < 2; ++i) {
+      cf(d_dma_pingpong[i]);
+      cf(d_pf_cpu_pingpong[i]);
+      if (h_pf_stage_cuda_host[i]) {
+        chf(h_pf_cpu_stage[i]);
+      } else {
+        if (h_pf_stage_registered[i] && h_pf_cpu_stage[i]) (void)cudaHostUnregister(h_pf_cpu_stage[i]);
+        if (h_pf_cpu_stage[i]) kern::cpu::free_numa_bytes(h_pf_cpu_stage[i], h_pf_stage_alloc_bytes);
+        h_pf_cpu_stage[i] = nullptr;
+      }
+      cev(ev_dma_ready[i]);
+      cev(ev_dma_consumed[i]);
+      cev(ev_pf_cpu_ready[i]);
+      cev(ev_pf_cpu_consumed[i]);
+    }
+    cev(ev_x_ready);
+    cev(ev_embd_raw_copied);
+    embd_raw_pending = false;
+    cf(d_x); cf(d_x_norm); cf(d_q); d_attn_out = nullptr;
+    cf(d_k_raw); cf(d_v_raw); cf(d_attn_gate);
+    cf(d_proj_tmp); cf(d_gate_buf); d_up_buf = nullptr; d_h_buf = nullptr;
+    cf(d_gate_router_act); cf(d_ffn_accum); cf(d_logits); cf(d_argmax);
+    cf(d_argmax_pval); cf(d_argmax_pidx);
+    cf(d_top20_s1_val); cf(d_top20_s1_idx); cf(d_top20_val); cf(d_top20_idx);
+    chf(h_top20_val_pin); chf(h_top20_idx_pin);
+    cf(d_kv_commit_descs);
+    cf(d_positions); cf(d_slots_swa); cf(d_slots_glob); cf(d_tree_mask);
+    cf(d_xq); cf(d_xq_ffn_in); cf(d_x_rot); cf(d_x_sum); cf(d_x_rot_f16); cf(d_w_full_f16);
+    cf(d_x_done_cnt);
+    cf(d_tap_bf16); d_tap_alloc_bytes = 0;
+    cf(d_embd_raw_stage);
+    cf(d_step_meta);
+    chf(h_embd_raw_pin);
+    chf(h_embd_stage_pin);
+    chf(h_argmax_pin);
+    chf(h_step_meta_pin);
+    chf(h_x_pin); d_x_pin_mapped = nullptr;
+    chf(h_xq_pin); d_xq_pin_mapped = nullptr;
+    if (h_x_ready_flag) {
+      (void)cudaFreeHost(const_cast<uint32_t*>(h_x_ready_flag));
+      h_x_ready_flag = nullptr;
+      d_x_ready_flag = nullptr;
+    }
+    chf(h_gate_act_pin); d_gate_act_mapped = nullptr;
+    chf(h_y_cpu_mapped); d_y_cpu_mapped = nullptr;
+    cev(pf_ev0);
+    cev(pf_ev1);
+    cst(compute_stream);
+    cst(dma_stream);
+  }
+
   ~GgufEngineImpl() {
     if (compute_stream) (void)cudaStreamSynchronize(compute_stream);
     if (dec_prof_enabled && dec_prof_steps > 0) {
@@ -1195,78 +1354,7 @@ struct GgufEngineImpl {
                      sum_ms > 0.0 ? (100.0 * dec_prof_ms[i] / sum_ms) : 0.0);
       }
     }
-    clear_decode_graphs();
-    if (cpu_pool) cpu_pool->wait();
-    auto cf = [](void* p) { if (p) (void)cudaFree(p); };
-    auto chf = [](void* p) { if (p) (void)cudaFreeHost(p); };
-
-    for (auto& rt : layers) {
-      cf(rt.d_attn_norm); cf(rt.d_q_norm); cf(rt.d_k_norm);
-      cf(rt.d_post_attn_norm); cf(rt.d_ffn_norm); cf(rt.d_post_ffn_norm);
-      cf(rt.d_layer_scalar); cf(rt.d_bq); cf(rt.d_bk); cf(rt.d_bv);
-      cf(rt.d_qkvg); cf(rt.d_wo);
-      cf(rt.d_k_cache); cf(rt.d_v_cache); cf(rt.d_k_scale); cf(rt.d_v_scale);
-      cf(rt.d_gate_up_vram); cf(rt.d_down_vram);
-      cf(rt.d_gate_cpu_router);
-      if (rt.h_dma_cuda_host) {
-        chf(rt.h_dma_slab);
-      } else {
-        if (rt.h_dma_registered && rt.h_dma_slab) (void)cudaHostUnregister(rt.h_dma_slab);
-        if (rt.h_dma_slab) kern::cpu::free_numa_bytes(rt.h_dma_slab, rt.h_dma_alloc_bytes);
-      }
-      if (rt.h_pf_cuda_host) {
-        chf(rt.h_pf_fitq_slab);
-      } else {
-        if (rt.h_pf_registered && rt.h_pf_fitq_slab) (void)cudaHostUnregister(rt.h_pf_fitq_slab);
-        if (rt.h_pf_fitq_slab) kern::cpu::free_numa_bytes(rt.h_pf_fitq_slab, rt.h_pf_alloc_bytes);
-      }
-      for (auto& na : rt.numa_allocs) {
-        if (na.cuda_registered && na.ptr) (void)cudaHostUnregister(na.ptr);
-        kern::cpu::free_numa_bytes(na.ptr, na.bytes);
-      }
-    }
-    cf(d_output_norm); cf(d_output_head);
-    for (int i = 0; i < 2; ++i) {
-      cf(d_dma_pingpong[i]);
-      cf(d_pf_cpu_pingpong[i]);
-      if (h_pf_stage_cuda_host[i]) {
-        chf(h_pf_cpu_stage[i]);
-      } else {
-        if (h_pf_stage_registered[i] && h_pf_cpu_stage[i]) (void)cudaHostUnregister(h_pf_cpu_stage[i]);
-        if (h_pf_cpu_stage[i]) kern::cpu::free_numa_bytes(h_pf_cpu_stage[i], h_pf_stage_alloc_bytes);
-      }
-      if (ev_dma_ready[i]) (void)cudaEventDestroy(ev_dma_ready[i]);
-      if (ev_dma_consumed[i]) (void)cudaEventDestroy(ev_dma_consumed[i]);
-      if (ev_pf_cpu_ready[i]) (void)cudaEventDestroy(ev_pf_cpu_ready[i]);
-      if (ev_pf_cpu_consumed[i]) (void)cudaEventDestroy(ev_pf_cpu_consumed[i]);
-    }
-    if (ev_x_ready) (void)cudaEventDestroy(ev_x_ready);
-    cf(d_x); cf(d_x_norm); cf(d_q); cf(d_k_raw); cf(d_v_raw); cf(d_attn_gate);
-    cf(d_proj_tmp); cf(d_gate_buf);
-    cf(d_gate_router_act); cf(d_ffn_accum); cf(d_logits); cf(d_argmax);
-    cf(d_argmax_pval); cf(d_argmax_pidx);
-    cf(d_top20_s1_val); cf(d_top20_s1_idx); cf(d_top20_val); cf(d_top20_idx);
-    chf(h_top20_val_pin); chf(h_top20_idx_pin);
-    cf(d_kv_commit_descs);
-    cf(d_positions); cf(d_slots_swa); cf(d_slots_glob); cf(d_tree_mask);
-    cf(d_xq); cf(d_xq_ffn_in); cf(d_x_rot); cf(d_x_sum); cf(d_x_rot_f16); cf(d_w_full_f16);
-    cf(d_x_done_cnt);
-    cf(d_tap_bf16);
-    cf(d_embd_raw_stage);
-    cf(d_step_meta);
-    chf(h_embd_raw_pin);
-    chf(h_embd_stage_pin);
-    chf(h_argmax_pin);
-    chf(h_step_meta_pin);
-    chf(h_x_pin);
-    chf(h_xq_pin);
-    chf(const_cast<uint32_t*>(h_x_ready_flag));
-    chf(h_gate_act_pin);
-    chf(h_y_cpu_mapped);
-    if (pf_ev0) (void)cudaEventDestroy(pf_ev0);
-    if (pf_ev1) (void)cudaEventDestroy(pf_ev1);
-    if (compute_stream) (void)cudaStreamDestroy(compute_stream);
-    if (dma_stream) (void)cudaStreamDestroy(dma_stream);
+    cleanup();
   }
 
   bool can_gpu_dequant_vtq_embd() const {
@@ -1275,6 +1363,10 @@ struct GgufEngineImpl {
   }
 
   void stage_embeddings_h2d_only(const int32_t* tokens, int M, bool& out_gpu_vtq_deq, float* d_x_override = nullptr) {
+    if (embd_raw_pending && ev_embd_raw_copied) {
+      host_spin_wait_event(ev_embd_raw_copied);
+      embd_raw_pending = false;
+    }
     out_gpu_vtq_deq = can_gpu_dequant_vtq_embd();
     if (out_gpu_vtq_deq) {
       for (int m = 0; m < M; ++m) {
@@ -1287,9 +1379,12 @@ struct GgufEngineImpl {
       AXD_CU_CK(cudaMemcpyAsync(d_embd_raw_stage, h_embd_raw_pin,
                                 static_cast<size_t>(M) * embd_rb,
                                 cudaMemcpyHostToDevice, compute_stream));
+      AXD_CU_CK(cudaEventRecord(ev_embd_raw_copied, compute_stream));
+      embd_raw_pending = true;
       return;
     }
-    float* dst_base = (M <= kMaxSpecWindow && h_embd_stage_pin) ? h_embd_stage_pin : h_embd_stage.data();
+    const bool use_pinned = (M <= kMaxSpecWindow && h_embd_stage_pin != nullptr);
+    float* dst_base = use_pinned ? h_embd_stage_pin : h_embd_stage.data();
     for (int m = 0; m < M; ++m) {
       const int32_t tid = tokens[m];
       if (tid < 0 || tid >= spec.n_vocab) vx::fail("HybridDenseEngine: token_id {} out of range [0, {})", tid, spec.n_vocab);
@@ -1302,6 +1397,10 @@ struct GgufEngineImpl {
     AXD_CU_CK(cudaMemcpyAsync(d_x_override ? d_x_override : d_x, dst_base,
                               static_cast<size_t>(M) * spec.n_embd * sizeof(float),
                               cudaMemcpyHostToDevice, compute_stream));
+    if (use_pinned) {
+      AXD_CU_CK(cudaEventRecord(ev_embd_raw_copied, compute_stream));
+      embd_raw_pending = true;
+    }
   }
 
   void run_embedding_gpu_ops(int M, bool gpu_vtq_deq, float* d_x_override = nullptr) {
@@ -1601,8 +1700,6 @@ struct GgufEngineImpl {
       //  - Pre-fills ping-pong slots `0` (reusing `prefetch_layer0_dma()` if active!) and `1` before the layer loop.
       //  - Enqueues `l + 2` IMMEDIATELY after `ev_dma_consumed[pp]` BEFORE `cpu_pool->wait()` and flushes `dma_stream`
       //    so the PCIe Copy Engine NEVER idles waiting for CPU AVX2 to finish!
-      bool dma_slot_used[2] = {false, false};
-      bool pf_slot_used[2] = {false, false};
       int next_dma_l = 0;
       int next_pf_l = 0;
 
@@ -1614,16 +1711,16 @@ struct GgufEngineImpl {
         const int pp = l & 1;
         if (l == 0 && layer0_dma_prefetched) {
           layer0_dma_prefetched = false;
-          dma_slot_used[pp] = true;
+          dma_pp_in_use[pp] = true;
           return;
         }
-        if (dma_slot_used[pp]) {
+        if (dma_pp_in_use[pp]) {
           AXD_CU_CK(cudaStreamWaitEvent(dma_stream, ev_dma_consumed[pp], 0));
         }
         AXD_CU_CK(cudaMemcpyAsync(d_dma_pingpong[pp], rt.h_dma_slab, rt.dma_total_bytes,
                                   cudaMemcpyHostToDevice, dma_stream));
         AXD_CU_CK(cudaEventRecord(ev_dma_ready[pp], dma_stream));
-        dma_slot_used[pp] = true;
+        dma_pp_in_use[pp] = true;
       };
 
       auto enqueue_pf_l = [&](int l) {
@@ -1632,7 +1729,7 @@ struct GgufEngineImpl {
         const auto& rt = layers[l];
         if (rt.n_cpu <= 0 || !rt.h_pf_fitq_slab) return;
         const int pp = l & 1;
-        if (pf_slot_used[pp]) {
+        if (pf_cpu_pp_in_use[pp]) {
           if (rt.h_pf_registered) {
             AXD_CU_CK(cudaStreamWaitEvent(dma_stream, ev_pf_cpu_consumed[pp], 0));
           } else {
@@ -1648,7 +1745,7 @@ struct GgufEngineImpl {
                                     cudaMemcpyHostToDevice, dma_stream));
         }
         AXD_CU_CK(cudaEventRecord(ev_pf_cpu_ready[pp], dma_stream));
-        pf_slot_used[pp] = true;
+        pf_cpu_pp_in_use[pp] = true;
       };
 
       enqueue_dma_l(0);
@@ -2292,7 +2389,7 @@ struct GgufEngineImpl {
       (void)cudaGetLastError();
       return false;
     }
-    const uint64_t nvml_free = plan::query_physical_free_vram_bytes(cfg.device);
+    const uint64_t nvml_free = plan::query_physical_free_vram_bytes(cfg.device, dev_pci_bus_id);
     if (nvml_free > 0) free_b = static_cast<size_t>(nvml_free);
     const size_t base_guard = plan.hw.is_wddm ? (320ull << 20) : (160ull << 20);
     const size_t safety_reserve = std::max<size_t>(base_guard, cfg.reserved_vram_after_engine + (192ull << 20));
@@ -2377,8 +2474,6 @@ struct GgufEngineImpl {
                   (sc_cap * bytes_per_tok) / 1048576.0);
     }
 
-    bool dma_slot_used[2] = {false, false};
-    bool pf_slot_used[2] = {false, false};
     std::vector<int32_t> h_sc_pos(sc_cap);
 
     for (size_t sc_off = 0; sc_off < total; sc_off += sc_cap) {
@@ -2434,16 +2529,16 @@ struct GgufEngineImpl {
         const int pp = l & 1;
         if (l == 0 && layer0_dma_prefetched) {
           layer0_dma_prefetched = false;
-          dma_slot_used[pp] = true;
+          dma_pp_in_use[pp] = true;
           return;
         }
-        if (dma_slot_used[pp]) {
+        if (dma_pp_in_use[pp]) {
           AXD_CU_CK(cudaStreamWaitEvent(dma_stream, ev_dma_consumed[pp], 0));
         }
         AXD_CU_CK(cudaMemcpyAsync(d_dma_pingpong[pp], rt.h_dma_slab, rt.dma_total_bytes,
                                   cudaMemcpyHostToDevice, dma_stream));
         AXD_CU_CK(cudaEventRecord(ev_dma_ready[pp], dma_stream));
-        dma_slot_used[pp] = true;
+        dma_pp_in_use[pp] = true;
       };
       auto enqueue_pf_l = [&](int l) {
         if (l < 0 || l >= spec.n_layer || l < next_pf_l) return;
@@ -2451,7 +2546,7 @@ struct GgufEngineImpl {
         const auto& rt = layers[l];
         if (rt.n_cpu <= 0 || !rt.h_pf_fitq_slab) return;
         const int pp = l & 1;
-        if (pf_slot_used[pp]) {
+        if (pf_cpu_pp_in_use[pp]) {
           if (rt.h_pf_registered) {
             AXD_CU_CK(cudaStreamWaitEvent(dma_stream, ev_pf_cpu_consumed[pp], 0));
           } else {
@@ -2467,7 +2562,7 @@ struct GgufEngineImpl {
                                     cudaMemcpyHostToDevice, dma_stream));
         }
         AXD_CU_CK(cudaEventRecord(ev_pf_cpu_ready[pp], dma_stream));
-        pf_slot_used[pp] = true;
+        pf_cpu_pp_in_use[pp] = true;
       };
 
       enqueue_dma_l(0);
@@ -2960,6 +3055,7 @@ class GgufEngineBackend final : public EngineBackend {
   }
 
   int seq_len() const override { return impl_->seq_len; }
+  int device() const override { return impl_->cfg.device; }
   bool uses_int8_kv() const override { return impl_->kv_int8; }
   const model::DenseModelSpec& spec() const override { return impl_->spec; }
   const plan::SplitPlan& split_plan() const override { return impl_->plan; }
@@ -2968,7 +3064,31 @@ class GgufEngineBackend final : public EngineBackend {
   int32_t prefill(std::span<const int32_t> prompt_tokens,
                   float* last_logits_out,
                   std::span<const MultimodalEmbedSpan> mm_spans) override {
+    AXD_CU_CK(cudaSetDevice(impl_->cfg.device));
     if (prompt_tokens.empty()) vx::fail("HybridDenseEngine::prefill: empty prompt");
+    if (static_cast<int64_t>(impl_->seq_len) + static_cast<int64_t>(prompt_tokens.size()) >
+        static_cast<int64_t>(impl_->cfg.max_context)) {
+      vx::fail("HybridDenseEngine::prefill: prompt length {} + seq_len {} exceeds max_context {}",
+               prompt_tokens.size(), impl_->seq_len, impl_->cfg.max_context);
+    }
+    for (const auto& sp : mm_spans) {
+      if (sp.num_tokens <= 0) continue;
+      if (!sp.embeds_f32) vx::fail("HybridDenseEngine::prefill: null multimodal embeds_f32 span");
+      if (sp.hidden_size > 0 && sp.hidden_size != impl_->spec.n_embd) {
+        vx::fail("HybridDenseEngine::prefill: vision hidden_size {} != target n_embd {}",
+                 sp.hidden_size, impl_->spec.n_embd);
+      }
+      const size_t need_elems = static_cast<size_t>(sp.num_tokens) * static_cast<size_t>(impl_->spec.n_embd);
+      if (sp.num_elems > 0 && sp.num_elems < need_elems) {
+        vx::fail("HybridDenseEngine::prefill: multimodal embeds buffer too small ({} < {})",
+                 sp.num_elems, need_elems);
+      }
+      if (sp.token_offset < 0 ||
+          static_cast<size_t>(sp.token_offset) + static_cast<size_t>(sp.num_tokens) > prompt_tokens.size()) {
+        vx::fail("HybridDenseEngine::prefill: multimodal span [{}, {}) out of prompt bounds ({})",
+                 sp.token_offset, sp.token_offset + sp.num_tokens, prompt_tokens.size());
+      }
+    }
     const auto t0 = std::chrono::steady_clock::now();
     if (impl_->pf_prof_enabled) {
       for (int i = 0; i < 15; ++i) impl_->pf_prof_ms[i] = 0.0;
@@ -3011,6 +3131,8 @@ class GgufEngineBackend final : public EngineBackend {
               s_lo - c_lo,
               s_hi - s_lo,
               sp.embeds_f32 + row_skip * static_cast<size_t>(impl_->spec.n_embd),
+              impl_->spec.n_embd,
+              static_cast<size_t>(s_hi - s_lo) * static_cast<size_t>(impl_->spec.n_embd),
           });
         }
       }
@@ -3071,6 +3193,11 @@ class GgufEngineBackend final : public EngineBackend {
   }
 
   int32_t decode_one(int32_t token_id, float* logits_out) override {
+    AXD_CU_CK(cudaSetDevice(impl_->cfg.device));
+    if (impl_->seq_len >= impl_->cfg.max_context) {
+      vx::fail("HybridDenseEngine::decode_one: seq_len {} reached max_context {}",
+               impl_->seq_len, impl_->cfg.max_context);
+    }
     const auto t0 = std::chrono::steady_clock::now();
     const int32_t pos = impl_->seq_len;
     impl_->forward_body(&token_id, 1, impl_->seq_len, &pos, nullptr, nullptr, nullptr,
@@ -3099,12 +3226,22 @@ class GgufEngineBackend final : public EngineBackend {
                      int32_t* argmax_per_node,
                      float* logits_out,
                      Top20Row* top20_out) override {
+    AXD_CU_CK(cudaSetDevice(impl_->cfg.device));
     const int M = static_cast<int>(tree.tokens.size());
     if (M <= 0 || M > kMaxSpecWindow) {
       vx::fail("HybridDenseEngine::evaluate_tree: M={} out of [1, {}]", M, kMaxSpecWindow);
     }
     if (static_cast<int>(tree.parent.size()) != M) {
       vx::fail("HybridDenseEngine::evaluate_tree: parent.size() != tokens.size()");
+    }
+    if (impl_->seq_len >= impl_->cfg.max_context) {
+      vx::fail("HybridDenseEngine::evaluate_tree: seq_len {} reached max_context {}",
+               impl_->seq_len, impl_->cfg.max_context);
+    }
+    if (static_cast<int64_t>(impl_->seq_len) + M >
+        static_cast<int64_t>(impl_->cfg.max_context) + kMaxSpecWindow) {
+      vx::fail("HybridDenseEngine::evaluate_tree: seq_len {} + M {} exceeds KV buffer capacity",
+               impl_->seq_len, M);
     }
 
     const auto t0 = std::chrono::steady_clock::now();
@@ -3182,8 +3319,13 @@ class GgufEngineBackend final : public EngineBackend {
 
   void commit_tree_path(std::span<const int32_t> accepted_nodes) override {
     if (accepted_nodes.empty()) return;
+    AXD_CU_CK(cudaSetDevice(impl_->cfg.device));
     const int K = static_cast<int>(accepted_nodes.size());
     if (K > kMaxSpecWindow) vx::fail("commit_tree_path: accepted_nodes.size() {} > {}", K, kMaxSpecWindow);
+    if (impl_->seq_len + K > impl_->cfg.max_context) {
+      vx::fail("commit_tree_path: seq_len {} + K {} exceeds max_context {}",
+               impl_->seq_len, K, impl_->cfg.max_context);
+    }
     TreeCommitPlan32 cplan{};
     cplan.seq_base = impl_->seq_len;
     for (int step = 0; step < K; ++step) {
@@ -3208,11 +3350,16 @@ class GgufEngineBackend final : public EngineBackend {
   void prefetch_layer0_dma() override {
     if (impl_->layer0_dma_prefetched) return;
     if (impl_->layers.empty() || impl_->layers[0].n_dma <= 0) return;
+    AXD_CU_CK(cudaSetDevice(impl_->cfg.device));
+    if (impl_->dma_pp_in_use[0]) {
+      AXD_CU_CK(cudaStreamWaitEvent(impl_->dma_stream, impl_->ev_dma_consumed[0], 0));
+    }
     const auto& rt0 = impl_->layers[0];
     AXD_CU_CK(cudaMemcpyAsync(impl_->d_dma_pingpong[0], rt0.h_dma_slab, rt0.dma_total_bytes,
                               cudaMemcpyHostToDevice, impl_->dma_stream));
     AXD_CU_CK(cudaEventRecord(impl_->ev_dma_ready[0], impl_->dma_stream));
     (void)cudaStreamQuery(impl_->dma_stream);
+    impl_->dma_pp_in_use[0] = true;
     impl_->layer0_dma_prefetched = true;
   }
 
@@ -3293,6 +3440,7 @@ void HybridDenseEngine::reset_kv() { backend_->reset_kv(); }
 void HybridDenseEngine::truncate_kv(int new_seq_len) { backend_->truncate_kv(new_seq_len); }
 bool HybridDenseEngine::can_reuse_kv_prefix(int prefix_len) const { return backend_->can_reuse_kv_prefix(prefix_len); }
 int HybridDenseEngine::seq_len() const { return backend_->seq_len(); }
+int HybridDenseEngine::device() const { return backend_->device(); }
 bool HybridDenseEngine::uses_int8_kv() const { return backend_->uses_int8_kv(); }
 const model::DenseModelSpec& HybridDenseEngine::spec() const { return backend_->spec(); }
 const plan::SplitPlan& HybridDenseEngine::split_plan() const { return backend_->split_plan(); }

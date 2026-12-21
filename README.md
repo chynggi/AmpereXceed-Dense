@@ -91,13 +91,15 @@ Pure prefill throughput separated from TTFT (`--prefill-only`, `sc_cap=4096, mic
 - **Layer-First Super-Chunk Offload Prefill**: Amortizes offloaded PCIe H2D weight transfers across up to `4,096`-token super-chunks (`micro=256`) hidden behind `sm_86` INT8 IMMA compute.
 - **Speculative Decoding, Grammar & Vision**:
   - VRAM-resident **`DFlash-2`** (`B=16`) + offload-aware **Wide Multi-Branch SpecTree (`M=32`)**, unbiased `T > 0` SpecInfer, Auto Domain Router (`to=user` / `to=self`), Byte-Trie JSON Schema Grammar, and 50-layer Auto-Tier Vision Encoder.
-  - Unified OpenAI-compatible HTTP/SSE server (`axd serve`) supporting both `.fitq` and `.gguf` with Web UI and prefix KV caching.
+  - Unified OpenAI-compatible HTTP/SSE server (`axd serve`) supporting both `.fitq` and `.gguf` with **Muse-Glimmer 1.5 `<atem:function_calls>` Tool Calling** (`tools`, `tool_choice`, `parallel_tool_calls`, `role: "tool"`, SSE streaming), **0%-leak multi-segment reasoning separation** (`reasoning_content` vs `content` in both `axd serve` and `axd run`), full OpenAI sampling (`top_p`, `top_k`, `min_p`, `presence_penalty`, `frequency_penalty`, `repetition_penalty`, `logit_bias`), advanced JSON Schema (`$ref`/`$defs`, `enum`, `const`, `anyOf`/`oneOf`, 128B/UTF-8 keys), Web UI, prefix KV caching, and hardened auth/socket/local-image security (`--allow-local-images` opt-in).
+- **`v0.5.1` Hardening & Platform Compatibility**:
+  - **CUDA 12.x / 13.x** (`cublasLt` & `cublas` loader, `cudaMemAdvise` / `cudaMemPrefetchAsync` v2 struct ABI), Windows UTF-8 CLI/paths (`utf8.manifest` + `CommandLineToArgvW`), WDDM single-deduction planner (`--vram-margin-mb` / `--wddm-margin-mib`), `AXD_MAX_BATCH` prefill cap, `FITQ_T2/T3` AVX2 `int16` overflow guard, `O(N log N)` BPE + RFC 3629 `StreamDecoder`, and strict lossless default (`--relax 0.0`).
 
 ---
 
 ## Build & Verification (Windows & Linux)
 
-Requires **CUDA Toolkit 12.x**, **CMake 3.24+**, **Ninja**, and a **C++20 compiler** (MSVC 2022 on Windows or GCC 11+ / Clang 15+ on Linux).
+Requires **CUDA Toolkit 12.x / 13.x**, **CMake 3.24+**, **Ninja**, and a **C++20 compiler** (MSVC 2022 on Windows or GCC 11+ / Clang 15+ on Linux).
 
 ```powershell
 # Dual-architecture Ampere Release build (sm_86 RTX 30-series/A4000-A6000 + sm_80 A100/CMP 170HX)
@@ -105,7 +107,7 @@ cmake -S . -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release `
   -DAXD_CUDA_ARCH="86-real;80-real" -DAXD_WERROR=ON
 cmake --build build-cuda --parallel 8
 
-# Host unit tests (9/9) & live GPU/CPU kernel parity verification (27/27)
+# Host unit tests (15/15) & live GPU/CPU kernel parity verification (kcheck: 0 failures)
 .\build-cuda\axd-host-tests.exe
 .\build-cuda\axd.exe kcheck --device 0
 ```

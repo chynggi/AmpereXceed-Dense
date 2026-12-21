@@ -13,6 +13,7 @@
 
 #include "core/error.h"
 #include "core/ggml_types.h"
+#include "platform/platform.h"
 
 namespace axd::fitq {
 
@@ -207,7 +208,7 @@ Fitq1DenseWeights bind_dense_fitq(const std::filesystem::path& path,
   if (std::filesystem::exists(cfg_path)) {
     (void)ff.verify_used_source_path(cfg_path, &verified_srcs);
     std::ifstream in(cfg_path, std::ios::binary);
-    if (!in) vx::fail("bind_dense_fitq: failed to open '{}'", cfg_path.string());
+    if (!in) vx::fail("bind_dense_fitq: failed to open '{}'", vx::platform::path_to_utf8(cfg_path));
     in >> root_cfg;
   } else if (!ff.meta_model_json().empty()) {
     root_cfg = nlohmann::json::parse(ff.meta_model_json());
@@ -215,7 +216,8 @@ Fitq1DenseWeights bind_dense_fitq(const std::filesystem::path& path,
       root_cfg = root_cfg["config"];
     }
   } else {
-    vx::fail("bind_dense_fitq: missing companion config.json and meta.model config for '{}'", path.string());
+    vx::fail("bind_dense_fitq: missing companion config.json and meta.model config for '{}'",
+             vx::platform::path_to_utf8(path));
   }
 
   const nlohmann::json& tc = (root_cfg.contains("text_config") && root_cfg["text_config"].is_object())
@@ -230,8 +232,8 @@ Fitq1DenseWeights bind_dense_fitq(const std::filesystem::path& path,
 
   auto& s = out.spec;
   s.is_fitq1_container = true;
-  s.name = ff.folder().filename().string();
-  if (s.name.empty()) s.name = ff.path().stem().string();
+  s.name = vx::platform::path_to_utf8(ff.folder().filename());
+  if (s.name.empty()) s.name = vx::platform::path_to_utf8(ff.path().stem());
   s.arch_str = tc.value("model_type", root_cfg.value("model_type", ff.model_type()));
   s.family = detect_family_str(s.arch_str);
   if (s.family == axd::model::Family::GenericDense && root_cfg.contains("architectures") &&

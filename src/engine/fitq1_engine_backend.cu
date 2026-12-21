@@ -421,7 +421,34 @@ class Fitq1EngineBackend final : public EngineBackend {
         cfg_(c),
         fitq_file_(fw.file),
         embed_rec_(fw.embed_rec) {
+    try {
+      init(fw);
+    } catch (...) {
+      cleanup();
+      throw;
+    }
+  }
+
+  void init(const fitq::Fitq1DenseWeights& fw) {
     AXD_F1_CK(cudaSetDevice(cfg_.device));
+    char pci_buf[64] = {};
+    if (cudaDeviceGetPCIBusId(pci_buf, static_cast<int>(sizeof(pci_buf)), cfg_.device) == cudaSuccess) {
+      dev_pci_bus_id_ = pci_buf;
+    } else {
+      (void)cudaGetLastError();
+    }
+    if (static_cast<int>(plan_.layers.size()) != spec_.n_layer) {
+      vx::fail("Fitq1EngineBackend: split plan layer count {} != model n_layer {}",
+               plan_.layers.size(), spec_.n_layer);
+    }
+    if (plan_.attn_layers_in_vram < spec_.n_layer ||
+        plan_.pinned_head_vram_bytes < (spec_.bytes_head + spec_.bytes_norms)) {
+      vx::fail("Fitq1EngineBackend: insufficient VRAM to keep output head and all {} attention layers resident "
+               "(attn_in_vram={}/{}, head_vram={} MiB < {} MiB). Try smaller --ctx, --drafter none, or higher compression.",
+               spec_.n_layer, plan_.attn_layers_in_vram, spec_.n_layer,
+               plan_.pinned_head_vram_bytes / (1024 * 1024),
+               (spec_.bytes_head + spec_.bytes_norms) / (1024 * 1024));
+    }
 
     if (cfg_.kv_int8_override >= 0) {
       kv_int8_ = (cfg_.kv_int8_override != 0);
@@ -431,6 +458,7 @@ class Fitq1EngineBackend final : public EngineBackend {
 
     AXD_F1_CK(cudaStreamCreateWithFlags(&compute_stream_, cudaStreamNonBlocking));
     AXD_F1_CK(cudaStreamCreateWithFlags(&dma_stream_, cudaStreamNonBlocking));
+    AXD_F1_CK(cudaEventCreateWithFlags(&ev_embd_copied_, cudaEventDisableTiming));
     for (int i = 0; i < 2; ++i) {
       AXD_F1_CK(cudaEventCreateWithFlags(&ev_dma_ready_[i], cudaEventDisableTiming));
       AXD_F1_CK(cudaEventCreateWithFlags(&ev_dma_consumed_[i], cudaEventDisableTiming));
@@ -709,9 +737,20 @@ class Fitq1EngineBackend final : public EngineBackend {
     // Dynamic `max_batch` sizing using TRUE physical free VRAM (NVML on WDDM -> zero silent PCIe paging!).
     max_batch_ = kPrefillChunkSize;
     {
+      const char* mb_env = std::getenv("AXD_MAX_BATCH");
+      if (!mb_env || !*mb_env) mb_env = std::getenv("BXD_MAX_BATCH");
+      if (!mb_env || !*mb_env) mb_env = std::getenv("VXD_MAX_BATCH");
+      if (mb_env && *mb_env) {
+        char* endp = nullptr;
+        const long parsed = std::strtol(mb_env, &endp, 10);
+        if (endp != mb_env && parsed > 0) {
+          const int clamped = static_cast<int>(std::clamp<long>(parsed, 64l, 4096l));
+          max_batch_ = std::min(max_batch_, std::max(64, (clamped / 64) * 64));
+        }
+      }
       size_t free_vram_now = 0, total_vram_now = 0;
       if (cudaMemGetInfo(&free_vram_now, &total_vram_now) == cudaSuccess) {
-        const uint64_t nvml_free = plan::query_physical_free_vram_bytes(cfg_.device);
+        const uint64_t nvml_free = plan::query_physical_free_vram_bytes(cfg_.device, dev_pci_bus_id_);
         if (nvml_free > 0) free_vram_now = static_cast<size_t>(nvml_free);
         const size_t min_headroom =
             (plan_.hw.is_wddm ? (320ull << 20) : (240ull << 20)) + cfg_.reserved_vram_after_engine;
@@ -835,11 +874,18 @@ class Fitq1EngineBackend final : public EngineBackend {
     }
   }
 
-  ~Fitq1EngineBackend() override {
+  void cleanup() noexcept {
+    (void)cudaSetDevice(cfg_.device);
     if (compute_stream_) (void)cudaStreamSynchronize(compute_stream_);
-    if (cpu_pool_) (void)cpu_pool_->wait();
-    auto cf = [](void* p) { if (p) (void)cudaFree(p); };
-    auto chf = [](void* p) { if (p) (void)cudaFreeHost(p); };
+    if (dma_stream_) (void)cudaStreamSynchronize(dma_stream_);
+    if (cpu_pool_) {
+      (void)cpu_pool_->wait();
+      cpu_pool_.reset();
+    }
+    auto cf = [](auto*& p) { if (p) { (void)cudaFree(p); p = nullptr; } };
+    auto chf = [](auto*& p) { if (p) { (void)cudaFreeHost(p); p = nullptr; } };
+    auto cev = [](cudaEvent_t& ev) { if (ev) { (void)cudaEventDestroy(ev); ev = nullptr; } };
+    auto cst = [](cudaStream_t& st) { if (st) { (void)cudaStreamDestroy(st); st = nullptr; } };
 
     for (auto& rt : layers_) {
       cf(rt.d_attn_norm); cf(rt.d_q_norm); cf(rt.d_k_norm);
@@ -848,9 +894,9 @@ class Fitq1EngineBackend final : public EngineBackend {
       free_dev_mat(rt.wq); free_dev_mat(rt.wk); free_dev_mat(rt.wv);
       free_dev_mat(rt.wgate); free_dev_mat(rt.wo);
       cf(rt.d_sign_in_qkv);
-      if (rt.d_v_cache && rt.d_v_cache != rt.d_k_cache) cf(rt.d_v_cache);
+      if (rt.d_v_cache && rt.d_v_cache != rt.d_k_cache) { cf(rt.d_v_cache); } else { rt.d_v_cache = nullptr; }
       cf(rt.d_k_cache);
-      if (rt.d_v_scale && rt.d_v_scale != rt.d_k_scale) cf(rt.d_v_scale);
+      if (rt.d_v_scale && rt.d_v_scale != rt.d_k_scale) { cf(rt.d_v_scale); } else { rt.d_v_scale = nullptr; }
       cf(rt.d_k_scale);
       cf(rt.d_ffn_gate_sign_in); cf(rt.d_ffn_up_sign_in);
       cf(rt.d_dn_s_row); cf(rt.d_dn_out_signs);
@@ -860,17 +906,21 @@ class Fitq1EngineBackend final : public EngineBackend {
       } else {
         if (rt.h_dma_registered && rt.h_dma_slab) (void)cudaHostUnregister(rt.h_dma_slab);
         if (rt.h_dma_slab) kern::cpu::free_numa_bytes(rt.h_dma_slab, rt.h_dma_alloc_bytes);
+        rt.h_dma_slab = nullptr;
       }
       if (rt.h_cpu_cuda_host) {
         chf(rt.h_cpu_slab);
       } else {
         if (rt.h_cpu_registered && rt.h_cpu_slab) (void)cudaHostUnregister(rt.h_cpu_slab);
         if (rt.h_cpu_slab) kern::cpu::free_numa_bytes(rt.h_cpu_slab, rt.h_cpu_alloc_bytes);
+        rt.h_cpu_slab = nullptr;
       }
       if (rt.h_cpu_u8_slab) {
         kern::cpu::free_numa_bytes(rt.h_cpu_u8_slab, rt.h_cpu_u8_alloc_bytes);
+        rt.h_cpu_u8_slab = nullptr;
       }
     }
+    layers_.clear();
     cf(d_output_norm_);
     free_dev_mat(head_);
     for (int i = 0; i < 2; ++i) {
@@ -881,12 +931,15 @@ class Fitq1EngineBackend final : public EngineBackend {
       } else {
         if (h_pf_stage_registered_[i] && h_pf_cpu_stage_[i]) (void)cudaHostUnregister(h_pf_cpu_stage_[i]);
         if (h_pf_cpu_stage_[i]) kern::cpu::free_numa_bytes(h_pf_cpu_stage_[i], h_pf_stage_alloc_bytes_);
+        h_pf_cpu_stage_[i] = nullptr;
       }
-      if (ev_dma_ready_[i]) (void)cudaEventDestroy(ev_dma_ready_[i]);
-      if (ev_dma_consumed_[i]) (void)cudaEventDestroy(ev_dma_consumed_[i]);
-      if (ev_pf_cpu_ready_[i]) (void)cudaEventDestroy(ev_pf_cpu_ready_[i]);
-      if (ev_pf_cpu_consumed_[i]) (void)cudaEventDestroy(ev_pf_cpu_consumed_[i]);
+      cev(ev_dma_ready_[i]);
+      cev(ev_dma_consumed_[i]);
+      cev(ev_pf_cpu_ready_[i]);
+      cev(ev_pf_cpu_consumed_[i]);
     }
+    cev(ev_embd_copied_);
+    embd_pin_pending_ = false;
     cf(d_x_); cf(d_x_norm_); cf(d_q_); cf(d_attn_out_); cf(d_k_raw_); cf(d_v_raw_);
     cf(d_attn_gate_); cf(d_proj_tmp_); cf(d_gate_buf_); cf(d_up_buf_); cf(d_ffn_accum_);
     cf(d_act_i8_); cf(d_act_scale_); cf(d_act_sum_);
@@ -898,15 +951,22 @@ class Fitq1EngineBackend final : public EngineBackend {
     chf(h_top20_val_pin_); chf(h_top20_idx_pin_); chf(h_argmax_pin_);
     cf(d_kv_commit_descs_);
     cf(d_positions_); cf(d_slots_swa_); cf(d_slots_glob_); cf(d_tree_mask_);
-    cf(d_tap_bf16_);
+    cf(d_tap_bf16_); d_tap_alloc_bytes_ = 0;
     chf(h_embd_stage_pin_);
     chf(h_cpu_i8_pin_); chf(h_cpu_scale_pin_); chf(h_cpu_sum_pin_);
-    chf(h_y_cpu_pin_); chf(h_x_ready_flag_);
-    if (pf_ev0_) (void)cudaEventDestroy(pf_ev0_);
-    if (pf_ev1_) (void)cudaEventDestroy(pf_ev1_);
-    if (compute_stream_) (void)cudaStreamDestroy(compute_stream_);
-    if (dma_stream_) (void)cudaStreamDestroy(dma_stream_);
+    chf(h_y_cpu_pin_);
+    if (h_x_ready_flag_) {
+      (void)cudaFreeHost(h_x_ready_flag_);
+      h_x_ready_flag_ = nullptr;
+      d_x_ready_flag_ = nullptr;
+    }
+    cev(pf_ev0_);
+    cev(pf_ev1_);
+    cst(compute_stream_);
+    cst(dma_stream_);
   }
+
+  ~Fitq1EngineBackend() override { cleanup(); }
 
   void reset_kv() override {
     seq_len_ = 0;
@@ -933,6 +993,7 @@ class Fitq1EngineBackend final : public EngineBackend {
   }
 
   int seq_len() const override { return seq_len_; }
+  int device() const override { return cfg_.device; }
   bool uses_int8_kv() const override { return kv_int8_; }
   const model::DenseModelSpec& spec() const override { return spec_; }
   const plan::SplitPlan& split_plan() const override { return plan_; }
@@ -941,11 +1002,16 @@ class Fitq1EngineBackend final : public EngineBackend {
   void prefetch_layer0_dma() override {
     if (layer0_dma_prefetched_) return;
     if (layers_.empty() || layers_[0].n_dma <= 0) return;
+    AXD_F1_CK(cudaSetDevice(cfg_.device));
+    if (dma_pp_in_use_[0]) {
+      AXD_F1_CK(cudaStreamWaitEvent(dma_stream_, ev_dma_consumed_[0], 0));
+    }
     const auto& rt0 = layers_[0];
     AXD_F1_CK(cudaMemcpyAsync(d_dma_pingpong_[0], rt0.h_dma_slab, rt0.dma_lo.total_bytes,
                               cudaMemcpyHostToDevice, dma_stream_));
     AXD_F1_CK(cudaEventRecord(ev_dma_ready_[0], dma_stream_));
     (void)cudaStreamQuery(dma_stream_);
+    dma_pp_in_use_[0] = true;
     layer0_dma_prefetched_ = true;
   }
 
@@ -1025,7 +1091,31 @@ class Fitq1EngineBackend final : public EngineBackend {
   int32_t prefill(std::span<const int32_t> prompt_tokens,
                   float* last_logits_out,
                   std::span<const MultimodalEmbedSpan> mm_spans) override {
+    AXD_F1_CK(cudaSetDevice(cfg_.device));
     if (prompt_tokens.empty()) vx::fail("Fitq1EngineBackend::prefill: empty prompt");
+    if (static_cast<int64_t>(seq_len_) + static_cast<int64_t>(prompt_tokens.size()) >
+        static_cast<int64_t>(cfg_.max_context)) {
+      vx::fail("Fitq1EngineBackend::prefill: prompt length {} + seq_len {} exceeds max_context {}",
+               prompt_tokens.size(), seq_len_, cfg_.max_context);
+    }
+    for (const auto& sp : mm_spans) {
+      if (sp.num_tokens <= 0) continue;
+      if (!sp.embeds_f32) vx::fail("Fitq1EngineBackend::prefill: null multimodal embeds_f32 span");
+      if (sp.hidden_size > 0 && sp.hidden_size != spec_.n_embd) {
+        vx::fail("Fitq1EngineBackend::prefill: vision hidden_size {} != target n_embd {}",
+                 sp.hidden_size, spec_.n_embd);
+      }
+      const size_t need_elems = static_cast<size_t>(sp.num_tokens) * static_cast<size_t>(spec_.n_embd);
+      if (sp.num_elems > 0 && sp.num_elems < need_elems) {
+        vx::fail("Fitq1EngineBackend::prefill: multimodal embeds buffer too small ({} < {})",
+                 sp.num_elems, need_elems);
+      }
+      if (sp.token_offset < 0 ||
+          static_cast<size_t>(sp.token_offset) + static_cast<size_t>(sp.num_tokens) > prompt_tokens.size()) {
+        vx::fail("Fitq1EngineBackend::prefill: multimodal span [{}, {}) out of prompt bounds ({})",
+                 sp.token_offset, sp.token_offset + sp.num_tokens, prompt_tokens.size());
+      }
+    }
     const auto t0 = std::chrono::steady_clock::now();
     int32_t next_tok = 0;
     const size_t total = prompt_tokens.size();
@@ -1060,7 +1150,9 @@ class Fitq1EngineBackend final : public EngineBackend {
           const size_t rskip = static_cast<size_t>(s_lo - sp.token_offset);
           chunk_spans.push_back(MultimodalEmbedSpan{
               s_lo - c_lo, s_hi - s_lo,
-              sp.embeds_f32 + rskip * static_cast<size_t>(spec_.n_embd)});
+              sp.embeds_f32 + rskip * static_cast<size_t>(spec_.n_embd),
+              spec_.n_embd,
+              static_cast<size_t>(s_hi - s_lo) * static_cast<size_t>(spec_.n_embd)});
         }
       }
 
@@ -1102,6 +1194,11 @@ class Fitq1EngineBackend final : public EngineBackend {
   }
 
   int32_t decode_one(int32_t token_id, float* logits_out) override {
+    AXD_F1_CK(cudaSetDevice(cfg_.device));
+    if (seq_len_ >= cfg_.max_context) {
+      vx::fail("Fitq1EngineBackend::decode_one: seq_len {} reached max_context {}",
+               seq_len_, cfg_.max_context);
+    }
     const auto t0 = std::chrono::steady_clock::now();
     const int32_t pos = seq_len_;
     forward_body(&token_id, 1, seq_len_, &pos, nullptr, nullptr, nullptr,
@@ -1130,9 +1227,22 @@ class Fitq1EngineBackend final : public EngineBackend {
                      int32_t* argmax_per_node,
                      float* logits_out,
                      Top20Row* top20_out) override {
+    AXD_F1_CK(cudaSetDevice(cfg_.device));
     const int M = static_cast<int>(tree.tokens.size());
     if (M <= 0 || M > kMaxSpecWindow) {
       vx::fail("Fitq1EngineBackend::evaluate_tree: M={} out of [1, {}]", M, kMaxSpecWindow);
+    }
+    if (static_cast<int>(tree.parent.size()) != M) {
+      vx::fail("Fitq1EngineBackend::evaluate_tree: parent.size() != tokens.size()");
+    }
+    if (seq_len_ >= cfg_.max_context) {
+      vx::fail("Fitq1EngineBackend::evaluate_tree: seq_len {} reached max_context {}",
+               seq_len_, cfg_.max_context);
+    }
+    if (static_cast<int64_t>(seq_len_) + M >
+        static_cast<int64_t>(cfg_.max_context) + kMaxSpecWindow) {
+      vx::fail("Fitq1EngineBackend::evaluate_tree: seq_len {} + M {} exceeds KV buffer capacity",
+               seq_len_, M);
     }
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<int32_t> depth(static_cast<size_t>(M), 0);
@@ -1207,8 +1317,13 @@ class Fitq1EngineBackend final : public EngineBackend {
 
   void commit_tree_path(std::span<const int32_t> accepted_nodes) override {
     if (accepted_nodes.empty()) return;
+    AXD_F1_CK(cudaSetDevice(cfg_.device));
     const int K = static_cast<int>(accepted_nodes.size());
     if (K > kMaxSpecWindow) vx::fail("commit_tree_path: accepted_nodes.size() {} > {}", K, kMaxSpecWindow);
+    if (seq_len_ + K > cfg_.max_context) {
+      vx::fail("commit_tree_path: seq_len {} + K {} exceeds max_context {}",
+               seq_len_, K, cfg_.max_context);
+    }
     Fitq1TreeCommitPlan32 cplan{};
     cplan.seq_base = seq_len_;
     for (int step = 0; step < K; ++step) {
@@ -1232,6 +1347,10 @@ class Fitq1EngineBackend final : public EngineBackend {
 
  private:
   void stage_embeddings_to_dev(const int32_t* token_ids, int M, float* d_dst) {
+    if (embd_pin_pending_ && ev_embd_copied_) {
+      host_spin_wait_event(ev_embd_copied_);
+      embd_pin_pending_ = false;
+    }
     if (M <= kMaxSpecWindow && h_embd_stage_pin_) {
       for (int m = 0; m < M; ++m) {
         dequant_token_embedding(token_ids[m],
@@ -1241,6 +1360,8 @@ class Fitq1EngineBackend final : public EngineBackend {
       AXD_F1_CK(cudaMemcpyAsync(d_dst, h_embd_stage_pin_,
                                 static_cast<size_t>(M) * spec_.n_embd * sizeof(float),
                                 cudaMemcpyHostToDevice, compute_stream_));
+      AXD_F1_CK(cudaEventRecord(ev_embd_copied_, compute_stream_));
+      embd_pin_pending_ = true;
     } else {
       h_embd_dyn_.resize(static_cast<size_t>(M) * spec_.n_embd);
       for (int m = 0; m < M; ++m) {
@@ -1516,8 +1637,6 @@ class Fitq1EngineBackend final : public EngineBackend {
     }
 
     // Depth-2 Bubble-Free PCIe DMA Pipeline
-    bool dma_slot_used[2] = {false, false};
-    bool pf_slot_used[2] = {false, false};
     int next_dma_l = 0;
     int next_pf_l = 0;
 
@@ -1529,16 +1648,16 @@ class Fitq1EngineBackend final : public EngineBackend {
       const int pp = l & 1;
       if (l == 0 && layer0_dma_prefetched_) {
         layer0_dma_prefetched_ = false;
-        dma_slot_used[pp] = true;
+        dma_pp_in_use_[pp] = true;
         return;
       }
-      if (dma_slot_used[pp]) {
+      if (dma_pp_in_use_[pp]) {
         AXD_F1_CK(cudaStreamWaitEvent(dma_stream_, ev_dma_consumed_[pp], 0));
       }
       AXD_F1_CK(cudaMemcpyAsync(d_dma_pingpong_[pp], rt.h_dma_slab, rt.dma_lo.total_bytes,
                                 cudaMemcpyHostToDevice, dma_stream_));
       AXD_F1_CK(cudaEventRecord(ev_dma_ready_[pp], dma_stream_));
-      dma_slot_used[pp] = true;
+      dma_pp_in_use_[pp] = true;
     };
 
     auto enqueue_pf_l = [&](int l) {
@@ -1547,7 +1666,7 @@ class Fitq1EngineBackend final : public EngineBackend {
       const auto& rt = layers_[static_cast<size_t>(l)];
       if (rt.n_cpu <= 0 || !rt.h_cpu_slab) return;
       const int pp = l & 1;
-      if (pf_slot_used[pp]) {
+      if (pf_cpu_pp_in_use_[pp]) {
         if (rt.h_cpu_registered) {
           AXD_F1_CK(cudaStreamWaitEvent(dma_stream_, ev_pf_cpu_consumed_[pp], 0));
         } else {
@@ -1563,7 +1682,7 @@ class Fitq1EngineBackend final : public EngineBackend {
                                   cudaMemcpyHostToDevice, dma_stream_));
       }
       AXD_F1_CK(cudaEventRecord(ev_pf_cpu_ready_[pp], dma_stream_));
-      pf_slot_used[pp] = true;
+      pf_cpu_pp_in_use_[pp] = true;
     };
 
     enqueue_dma_l(0);
@@ -1810,7 +1929,7 @@ class Fitq1EngineBackend final : public EngineBackend {
       (void)cudaGetLastError();
       return false;
     }
-    const uint64_t nvml_free = plan::query_physical_free_vram_bytes(cfg_.device);
+    const uint64_t nvml_free = plan::query_physical_free_vram_bytes(cfg_.device, dev_pci_bus_id_);
     if (nvml_free > 0) free_b = static_cast<size_t>(nvml_free);
     const size_t base_guard = plan_.hw.is_wddm ? (320ull << 20) : (160ull << 20);
     const size_t safety_reserve = std::max<size_t>(base_guard, cfg_.reserved_vram_after_engine + (192ull << 20));
@@ -1865,8 +1984,6 @@ class Fitq1EngineBackend final : public EngineBackend {
                   total, sc_cap, micro_tile, (sc_cap * bytes_per_tok) / 1048576.0);
     }
 
-    bool dma_slot_used[2] = {false, false};
-    bool pf_slot_used[2] = {false, false};
     std::vector<int32_t> h_sc_pos(sc_cap);
     const float post_eps = spec_.effective_post_rms_eps();
 
@@ -1918,14 +2035,14 @@ class Fitq1EngineBackend final : public EngineBackend {
         const int pp = l & 1;
         if (l == 0 && layer0_dma_prefetched_) {
           layer0_dma_prefetched_ = false;
-          dma_slot_used[pp] = true;
+          dma_pp_in_use_[pp] = true;
           return;
         }
-        if (dma_slot_used[pp]) AXD_F1_CK(cudaStreamWaitEvent(dma_stream_, ev_dma_consumed_[pp], 0));
+        if (dma_pp_in_use_[pp]) AXD_F1_CK(cudaStreamWaitEvent(dma_stream_, ev_dma_consumed_[pp], 0));
         AXD_F1_CK(cudaMemcpyAsync(d_dma_pingpong_[pp], rt.h_dma_slab, rt.dma_lo.total_bytes,
                                   cudaMemcpyHostToDevice, dma_stream_));
         AXD_F1_CK(cudaEventRecord(ev_dma_ready_[pp], dma_stream_));
-        dma_slot_used[pp] = true;
+        dma_pp_in_use_[pp] = true;
       };
       auto enqueue_pf_l = [&](int l) {
         if (l < 0 || l >= spec_.n_layer || l < next_pf_l) return;
@@ -1933,7 +2050,7 @@ class Fitq1EngineBackend final : public EngineBackend {
         const auto& rt = layers_[static_cast<size_t>(l)];
         if (rt.n_cpu <= 0 || !rt.h_cpu_slab) return;
         const int pp = l & 1;
-        if (pf_slot_used[pp]) {
+        if (pf_cpu_pp_in_use_[pp]) {
           if (rt.h_cpu_registered) AXD_F1_CK(cudaStreamWaitEvent(dma_stream_, ev_pf_cpu_consumed_[pp], 0));
           else host_spin_wait_event(ev_pf_cpu_consumed_[pp]);
         }
@@ -1946,7 +2063,7 @@ class Fitq1EngineBackend final : public EngineBackend {
                                     cudaMemcpyHostToDevice, dma_stream_));
         }
         AXD_F1_CK(cudaEventRecord(ev_pf_cpu_ready_[pp], dma_stream_));
-        pf_slot_used[pp] = true;
+        pf_cpu_pp_in_use_[pp] = true;
       };
 
       enqueue_dma_l(0);
@@ -2143,10 +2260,15 @@ class Fitq1EngineBackend final : public EngineBackend {
 
   cudaStream_t compute_stream_ = nullptr;
   cudaStream_t dma_stream_ = nullptr;
+  cudaEvent_t ev_embd_copied_ = nullptr;
+  bool embd_pin_pending_ = false;
   cudaEvent_t ev_dma_ready_[2] = {nullptr, nullptr};
   cudaEvent_t ev_dma_consumed_[2] = {nullptr, nullptr};
+  bool dma_pp_in_use_[2] = {false, false};
   cudaEvent_t ev_pf_cpu_ready_[2] = {nullptr, nullptr};
   cudaEvent_t ev_pf_cpu_consumed_[2] = {nullptr, nullptr};
+  bool pf_cpu_pp_in_use_[2] = {false, false};
+  std::string dev_pci_bus_id_;
 
   float* d_output_norm_ = nullptr;
   DevFitq1Mat head_;

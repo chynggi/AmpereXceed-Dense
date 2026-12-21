@@ -150,7 +150,7 @@ axd::plan::SplitPlan build_companion_drafter_plan(const axd::model::DenseModelSp
 
 void print_usage() {
   std::printf(
-      "AmpereXceed-Dense (`axd` v0.5.1) - Ampere sm_86/sm_80 Extreme 3-Way Offload + FITQ 1.0/FITQ-128 + DFlash-2 + Vision Engine\n"
+      "AmpereXceed-Dense (`axd` v0.6.0) - Ampere sm_86/sm_80 Extreme 3-Way Offload + FITQ 1.0/FITQ-128 + DFlash-2 + Vision Engine\n"
       "\n"
       "Commands:\n"
       "  axd probe\n"

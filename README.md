@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="#quick-start"><img src="https://img.shields.io/badge/version-v0.5.1-2563EB.svg" alt="Version v0.5.1" /></a>
+  <a href="#quick-start"><img src="https://img.shields.io/badge/version-v0.6.0-2563EB.svg" alt="Version v0.6.0" /></a>
   <a href="#quick-start"><img src="https://img.shields.io/badge/CUDA-Ampere%20sm__86%20%7C%20sm__80-76B900.svg" alt="CUDA Ampere sm_86 | sm_80" /></a>
   <a href="#rtx-3090-24gb-sm_86-full-vram-standard-benchmarks"><img src="https://img.shields.io/badge/RTX%203090%2024GB-527.6%20tok%2Fs%20Lossless-059669.svg" alt="RTX 3090 24GB 527.6 tok/s" /></a>
   <a href="#rtx-3060-12gb-sm_86-standard-benchmarks"><img src="https://img.shields.io/badge/RTX%203060%2012GB-80.7%20tok%2Fs%20Lossless-0284C7.svg" alt="RTX 3060 12GB 80.7 tok/s" /></a>
@@ -167,6 +167,24 @@ Reaches **`85.9%` end-to-end effective DRAM roofline utilization** (`21.92 ms/to
 | `sparkDash-KO` — `json_c1` | Free JSON (KO) | **`238.43 tok/s`** | `7.97` | **`333.98 tok/s`** | `10.20` | 100% |
 | `sparkDash-KO` — `json_guided_c1` | JSON Schema (KO) | **`233.95 tok/s`** | `8.23` | **`326.76 tok/s`** | `10.20` | 100% |
 
+### 4. 24 GB Full-VRAM Layout & Maximum KV Cache Capacity (`Muse-Glimmer 30B 4.5bpw`)
+
+With **39/52 Sliding-Window Attention (`W=2048`) ring buffers** (`~52 MiB` fixed) and **13 Global layers in INT8 KV (`6.60 KiB/tok`)**, KV memory is reduced by up to **7.7×** vs naive FP16 (`52.00 GiB → 6.75 GiB` at 1M). Because all 5 layers of the `DFlash-2` drafter are also SWA (`W=2048`), `DFlash-2` occupies a **constant `1.57 GiB` (`1,605.7 MiB`)** regardless of context length.
+
+- **Fixed VRAM Base**: **`14.81 GiB`** Pure AR (Weights `14.45 GiB` + Workspace `0.36 GiB`) / **`16.38 GiB`** with `DFlash-2` ON
+- **Available KV Headroom**: **`8.24 GiB`** (Pure AR) / **`6.67 GiB`** (`DFlash-2` ON) on Linux (`23.05 GiB` usable) · **`7.29 GiB` / `5.72 GiB`** on Windows WDDM (`~22.1 GiB` usable)
+
+| Context (`ctx`) | INT8 KV (`axd` default) | FP16 SWA KV | Naive FP16 KV | Total VRAM (`DFlash-2` ON) | 24 GB Full-VRAM Fit |
+| :--- | ---: | ---: | ---: | ---: | :---: |
+| **`8K`** (`8,192`) | **`0.10 GiB`** | `0.20 GiB` | `0.41 GiB` | `16.48 GiB` | `+6.6 GiB` free |
+| **`32K`** (`32,768`) | **`0.26 GiB`** | `0.50 GiB` | `1.62 GiB` | `16.64 GiB` | `+6.4 GiB` free |
+| **`128K`** (`131,072`) | **`0.89 GiB`** | `1.72 GiB` | `6.50 GiB` | `17.27 GiB` | `+5.8 GiB` free |
+| **`256K`** (`262,144`) | **`1.73 GiB`** | `3.35 GiB` | `13.00 GiB` | `18.10 GiB` | `+5.0 GiB` free |
+| **`512K`** (`524,288`) | **`3.40 GiB`** | `6.60 GiB` | ~~`26.00 GiB`~~ | **`19.78 GiB`** | **Win & Linux OK** |
+| **`1M`** (`1,048,576`) | **`6.75 GiB`** | `13.10 GiB` | ~~`52.00 GiB`~~ | **AR `21.56 GiB`** | **AR 1M · DFlash-2 `~1,012K` (Lin) / `~867K` (Win)** |
+
+> Even with **FP16 KV (`--kv-f16`)**, 24 GB fits up to **`518K` (`DFlash-2` ON)** / **`641K` (Pure AR)** on Linux (`443K` / `567K` on Windows).
+
 ---
 
 ## RTX 3060 12GB (`sm_86`) Standard Benchmarks
@@ -249,12 +267,14 @@ Pure prefill separated from TTFT (`--prefill-only`, `sc_cap=4096, micro=256`, Be
 - **Pre-Unpacked Zero-Decode `u8` AVX2 Pools**: 22P convoy-free work-stealing pool (`1.0×` weight reads) for `.fitq`, and static 24P NUMA-striped pool for `.gguf`.
 - **Physical NVML WDDM Guard & Super-Chunk Prefill**: Reads true physical `nvml_free` (`320 MiB` margin) to prevent WDDM paging, and amortizes PCIe H2D transfers across `4,096`-token super-chunks (`micro=256`).
 
-### 3. Speculative Decoding, OpenAI Server & `v0.5.1` Hardening
+### 3. Universal Dense Support, Speculative Decoding, OpenAI Server & `v0.6.0` Hardening
+- **Universal Dense Architecture & Quantization Support (`v0.6.0`)**:
+  - Broad support for standard dense LLMs via GGML K-quant & legacy quant formats (`14` native formats incl. `Q2_K..Q6_K`, `Q4_1..Q5_1`, `IQ4_NL/XS`), LayerNorm + non-gated GELU + projection biases + flexible `head_dim` + YaRN RoPE, alongside native `FITQ 1.0` (`.fitq`) and `FITQ-128` / `VTQ-128` (`.gguf`).
 - **SpecDecode & Vision**: VRAM-resident `DFlash-2` (`B=16`), Wide SpecTree (`M=32`), unbiased `T>0` SpecInfer, Auto Domain Router (`to=user`/`to=self`), Byte-Trie JSON Schema Grammar (`$ref`/`$defs`/`enum`/`const`/`anyOf`/`oneOf`, 128B/UTF-8 keys), and 50L Auto-Tier Vision.
 - **OpenAI HTTP/SSE Server (`axd serve`)**:
   - Muse-Glimmer 1.5 `<atem:function_calls>` Tool Calling (`tools`, `tool_choice`, `parallel_tool_calls`, `role: "tool"`, SSE) and `0%`-leak multi-segment reasoning separation (`reasoning_content`).
   - Full OpenAI samplers, built-in Web UI, prefix KV cache, and hardened auth/socket/local-image security (`--allow-local-images` opt-in).
-- **`v0.5.1` Compatibility & Hardening**:
+- **Platform Compatibility & Hardening**:
   - CUDA 12.x/13.x (`cublasLt`/`cublas`, `cudaMemAdvise` v2 ABI), Windows UTF-8 CLI (`utf8.manifest` + `CommandLineToArgvW`), and WDDM single-deduction planner (`--vram-margin-mb`).
   - `AXD_MAX_BATCH` cap, `FITQ_T2/T3` AVX2 overflow guard, `O(N log N)` BPE + RFC 3629 `StreamDecoder`, and strict lossless default (`--relax 0.0`).
 

@@ -699,7 +699,7 @@ std::string format_split_plan(const model::DenseModelSpec& m, const SplitPlan& p
 
   std::string out;
   out += std::format("================================================================================\n");
-  out += std::format(" AmpereXceed-Dense v0.5 (`axd`) sm_86 / sm_80 Full-VRAM & 3-Way Offload Plan\n");
+  out += std::format(" AmpereXceed-Dense v0.6 (`axd`) sm_86 / sm_80 Full-VRAM & 3-Way Offload Plan\n");
   out += std::format("================================================================================\n");
   out += std::format(" Model          : {} ({}, {}, {:.2f}B params, {} layers)\n",
                      m.name, model::family_name(m.family), model::act_name(m.act),

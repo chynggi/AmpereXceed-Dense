@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="#빠른-시작"><img src="https://img.shields.io/badge/version-v0.5.1-2563EB.svg" alt="Version v0.5.1" /></a>
+  <a href="#빠른-시작"><img src="https://img.shields.io/badge/version-v0.6.0-2563EB.svg" alt="Version v0.6.0" /></a>
   <a href="#빠른-시작"><img src="https://img.shields.io/badge/CUDA-Ampere%20sm__86%20%7C%20sm__80-76B900.svg" alt="CUDA Ampere sm_86 | sm_80" /></a>
   <a href="#rtx-3090-24gb-sm_86-풀-vram-표준-벤치마크-결과"><img src="https://img.shields.io/badge/RTX%203090%2024GB-527.6%20tok%2Fs%20무손실-059669.svg" alt="RTX 3090 24GB 527.6 tok/s" /></a>
   <a href="#rtx-3060-12gb-sm_86-표준-벤치마크-결과"><img src="https://img.shields.io/badge/RTX%203060%2012GB-80.7%20tok%2Fs%20무손실-0284C7.svg" alt="RTX 3060 12GB 80.7 tok/s" /></a>
@@ -168,6 +168,24 @@ python3 tools/fitq128/convert_hf_dflash_fitq.py \
 | `sparkDash-KO` — `json_c1` | 자유 JSON (KO) | **`238.43 tok/s`** | `7.97` | **`333.98 tok/s`** | `10.20` | 100% |
 | `sparkDash-KO` — `json_guided_c1` | JSON 스키마 (KO) | **`233.95 tok/s`** | `8.23` | **`326.76 tok/s`** | `10.20` | 100% |
 
+### 4. 24GB 풀-VRAM 배치 및 최대 KV 캐시 용량 (`Muse-Glimmer 30B 4.5bpw`)
+
+52레이어 중 **39개 SWA 레이어(`W=2048`)를 링 버퍼(`~52 MiB` 고정)**로 묶고 **13개 Global 레이어만 INT8 KV(`6.60 KiB/tok`)**로 할당해 일반 FP16 대비 최대 **7.7배 절감**(`52.00 GiB → 6.75 GiB` @ 1M)합니다. `DFlash-2` 드래프터 5레이어도 전부 SWA(`W=2048`)이므로 문맥 길이가 늘어도 드래프터 VRAM은 **`1.57 GiB` (`1,605.7 MiB`) 고정**입니다.
+
+- **고정 VRAM 점유**: **`14.81 GiB`** (Pure AR: 가중치 `14.45 GiB` + 워크스페이스 `0.36 GiB`) / **`16.38 GiB`** (`DFlash-2` 포함)
+- **KV 캐시 여유 용량**: Linux (`23.05 GiB` 가용) **`8.24 GiB`** (Pure AR) / **`6.67 GiB`** (`DFlash-2` ON) · Windows WDDM (`~22.1 GiB` 가용) **`7.29 GiB` / `5.72 GiB`**
+
+| 문맥 길이 (`ctx`) | INT8 KV (`axd` 기본) | FP16 SWA KV | 일반 FP16 KV | `DFlash-2` 총합 | 24GB 풀-VRAM 여유 |
+| :--- | ---: | ---: | ---: | ---: | :---: |
+| **`8K`** (`8,192`) | **`0.10 GiB`** | `0.20 GiB` | `0.41 GiB` | `16.48 GiB` | 여유 `+6.6 GiB` |
+| **`32K`** (`32,768`) | **`0.26 GiB`** | `0.50 GiB` | `1.62 GiB` | `16.64 GiB` | 여유 `+6.4 GiB` |
+| **`128K`** (`131,072`) | **`0.89 GiB`** | `1.72 GiB` | `6.50 GiB` | `17.27 GiB` | 여유 `+5.8 GiB` |
+| **`256K`** (`262,144`) | **`1.73 GiB`** | `3.35 GiB` | `13.00 GiB` | `18.10 GiB` | 여유 `+5.0 GiB` |
+| **`512K`** (`524,288`) | **`3.40 GiB`** | `6.60 GiB` | ~~`26.00 GiB`~~ | **`19.78 GiB`** | **Win/Linux 여유** |
+| **`1M`** (`1,048,576`) | **`6.75 GiB`** | `13.10 GiB` | ~~`52.00 GiB`~~ | **AR `21.56 GiB`** | **AR 1M · DFlash-2 `~1,012K`(Lin) / `~867K`(Win)** |
+
+> **FP16 KV (`--kv-f16`)** 사용 시에도 24GB 풀-VRAM에서 **`DFlash-2` 최대 `518K` / Pure AR `641K`** (Windows `443K` / `567K`)까지 구동 가능합니다.
+
 ---
 
 ## RTX 3060 12GB (`sm_86`) 표준 벤치마크 결과
@@ -250,12 +268,14 @@ TTFT와 분리된 순수 프리필(`--prefill-only`, `sc_cap=4096, micro=256`, B
 - **사전 언팩 Zero-Decode `u8` AVX2 풀**: `.fitq` 전용 22P 워크스틸링 풀(`1.0×` 가중치 읽기)과 `.gguf` 전용 24P NUMA 스트라이프 풀.
 - **물리 NVML WDDM 가드 & Super-Chunk 프리필**: 실제 물리 `nvml_free`(`320 MiB` 마진) 직접 조회로 WDDM 페이징 방지, `4,096`토큰 슈퍼청크(`micro=256`)로 PCIe H2D 전송 상각.
 
-### 3. 투기 디코딩 · OpenAI 서버 · `v0.5.1` 안정화
+### 3. 범용 Dense 모델 지원 · 투기 디코딩 · OpenAI 서버 · `v0.6.0` 안정화
+- **범용 Dense 아키텍처 및 양자화 지원 (`v0.6.0`)**:
+  - 네이티브 `FITQ 1.0` (`.fitq`) 및 `FITQ-128` / `VTQ-128` (`.gguf`)에 더해 표준 GGML K-양자화 및 레거시 양자화 14종(`Q2_K..Q6_K`, `Q4_1..Q5_1`, `IQ4_NL/XS`), LayerNorm + 비게이트 GELU + 프로젝션 바이어스 + 가변 `head_dim` + YaRN RoPE까지 폭넓게 지원.
 - **투기 디코딩 & 비전**: VRAM 상주 `DFlash-2` (`B=16`), 와이드 SpecTree (`M=32`), 비편향 `T>0` SpecInfer, 자동 도메인 라우터(`to=user`/`to=self`), Byte-Trie JSON Schema Grammar(`$ref`/`$defs`/`enum`/`const`/`anyOf`/`oneOf`, 128B/UTF-8 키), 50L Auto-Tier 비전.
 - **OpenAI HTTP/SSE 서버 (`axd serve`)**:
   - Muse-Glimmer 1.5 `<atem:function_calls>` 툴콜(`tools`, `tool_choice`, `parallel_tool_calls`, `role: "tool"`, SSE) 및 `0%`-누출 멀티-세그먼트 추론 분리(`reasoning_content`).
   - 풀 OpenAI 샘플링, 내장 Web UI, 프리픽스 KV 캐시, 인증·소켓·로컬 이미지(`--allow-local-images` 옵트인) 보안 강화.
-- **`v0.5.1` 플랫폼 호환성 및 안정화**:
+- **플랫폼 호환성 및 안정화**:
   - CUDA 12.x/13.x(`cublasLt`/`cublas`, `cudaMemAdvise` v2 ABI), Windows UTF-8 경로/CLI(`utf8.manifest` + `CommandLineToArgvW`), WDDM 단일 차감 플래너(`--vram-margin-mb`).
   - `AXD_MAX_BATCH` 상한, `FITQ_T2/T3` AVX2 오버플로 방지, `O(N log N)` BPE + RFC 3629 `StreamDecoder`, 기본 100% 무손실(`--relax 0.0`).
 

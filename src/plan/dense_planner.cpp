@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <format>
+#include <numeric>
 #include <unordered_set>
 
 #if defined(_WIN32)
@@ -356,25 +357,53 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   }
 
   // 4. Hybrid FFN split across VRAM, Async PCIe DMA (GPU), and Dual-NUMA INT8-AVX2 (CPU, FITQ-128 & FITQ 1.0).
-  // Non-FITQ types (e.g. VTQ) lack pre-unpacked INT8 AVX2 CPU kernels and fall back to slow scalar dequant on CPU,
-  // so route 100% of spilled non-FITQ blocks through fast GPU PCIe DMA SP/QP slabs instead of scalar CPU offload!
-  const bool ffn_is_fitq = m.is_fitq1_container ||
-                           (m.ffn_type >= static_cast<uint32_t>(vx::GgmlType::FITQ_T2) &&
-                            m.ffn_type <= static_cast<uint32_t>(vx::GgmlType::FITQ_T5));
+  // Non-FITQ types (e.g. VTQ, K-quants) lack pre-unpacked INT8 AVX2 CPU kernels and fall back to scalar dequant on CPU,
+  // so route 100% of spilled non-FITQ blocks through fast GPU PCIe DMA slabs instead of scalar CPU offload!
+  bool all_layers_gated = true;
+  bool all_fitq1_packed = true;
+  for (int l = 0; l < m.n_layer; ++l) {
+    if (!m.layers[l].has_ffn_gate) all_layers_gated = false;
+    const uint32_t ft = m.layers[l].eff_ffn_down_type();
+    if (!(ft >= static_cast<uint32_t>(vx::GgmlType::FITQ_T2) &&
+          ft <= static_cast<uint32_t>(vx::GgmlType::FITQ_T5))) {
+      all_fitq1_packed = false;
+    }
+  }
+  const bool ffn_is_fitq = all_layers_gated &&
+                           ((m.is_fitq1_container && all_fitq1_packed) ||
+                            (!m.is_fitq1_container &&
+                             m.ffn_type >= static_cast<uint32_t>(vx::GgmlType::FITQ_T2) &&
+                             m.ffn_type <= static_cast<uint32_t>(vx::GgmlType::FITQ_T5)));
   const bool allow_cpu_ffn = opts.enable_cpu_avx2_overlap && (ffn_is_fitq || !opts.enable_pcie_dma_overlap);
   const double skip_r = (!m.is_fitq1_container && ffn_is_fitq && m.act == model::ActKind::GeGLU)
                             ? std::clamp(opts.cpu_geglu_skip_ratio, 0.0, 0.85)
                             : 0.0;
   const bool use_vram_gate_router = allow_cpu_ffn && (skip_r > 0.01);
 
+  std::vector<int> layer_eff_align(static_cast<size_t>(m.n_layer), 1);
+  std::vector<bool> layer_atomic_unsplit(static_cast<size_t>(m.n_layer), false);
   int64_t total_blocks_all = 0;
   for (int l = 0; l < m.n_layer; ++l) {
-    if (m.layers[l].n_ff % 128 != 0) {
-      vx::fail("dense_planner: layer {} n_ff={} must be divisible by 128", l, m.layers[l].n_ff);
-    }
+    const auto& ls = m.layers[l];
     p.layers[l].layer_idx = l;
-    p.layers[l].total_ffn_blocks128 = m.layers[l].n_ff / 128;
-    total_blocks_all += p.layers[l].total_ffn_blocks128;
+    int eff_align = std::max(1, ls.ffn_slice_align_blocks128);
+    if (!m.is_fitq1_container) {
+      const auto dinfo = vx::ggml_type_info(ls.eff_ffn_down_type());
+      if (dinfo && dinfo->block_elems == 256) {
+        eff_align = std::lcm(eff_align, 2);
+      }
+    }
+    const bool splittable = (ls.n_ff >= 128 * eff_align) && ((ls.n_ff % (128 * eff_align)) == 0) &&
+                            (!m.is_fitq1_container || all_fitq1_packed);
+    layer_eff_align[static_cast<size_t>(l)] = eff_align;
+    layer_atomic_unsplit[static_cast<size_t>(l)] = !splittable;
+    if (splittable) {
+      p.layers[l].total_ffn_blocks128 = ls.n_ff / 128;
+      total_blocks_all += p.layers[l].total_ffn_blocks128;
+    } else {
+      p.layers[l].total_ffn_blocks128 = std::max(1, (ls.n_ff + 127) / 128);
+      total_blocks_all += p.layers[l].total_ffn_blocks128;
+    }
   }
 
   // Effective CPU read throughput (accounting for pre-unpacked zero-decode INT8/uint8 weights in DDR4 vs compressed FITQ over PCIe!):
@@ -433,7 +462,37 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   for (int l = 0; l < m.n_layer; ++l) {
     auto& lp = p.layers[l];
     const int tot = lp.total_ffn_blocks128;
-    const int align = std::max(1, m.layers[l].ffn_slice_align_blocks128);
+    const int align = layer_eff_align[static_cast<size_t>(l)];
+    if (layer_atomic_unsplit[static_cast<size_t>(l)]) {
+      const uint64_t fbytes = m.layer_ffn_bytes[l];
+      const int nff = m.layers[l].n_ff;
+      if (fbytes <= rem_vram) {
+        rem_vram -= fbytes;
+        lp.vram_ffn_blocks128 = tot;
+        lp.vram_neurons_override = nff;
+        lp.dma_neurons_override = 0;
+        lp.cpu_neurons_override = 0;
+        p.static_ffn_vram_bytes += fbytes;
+        vram_blks_sum += tot;
+      } else if (opts.enable_pcie_dma_overlap && !m.is_fitq1_container) {
+        lp.dma_ffn_blocks128 = tot;
+        lp.vram_neurons_override = 0;
+        lp.dma_neurons_override = nff;
+        lp.cpu_neurons_override = 0;
+        p.host_pinned_dma_bytes += fbytes;
+        max_single_layer_dma = std::max(max_single_layer_dma, fbytes);
+        dma_blks_sum += tot;
+      } else {
+        lp.cpu_ffn_blocks128 = tot;
+        lp.vram_neurons_override = 0;
+        lp.dma_neurons_override = 0;
+        lp.cpu_neurons_override = nff;
+        p.host_avx2_ram_bytes += fbytes;
+        p.host_avx2_active_bytes += fbytes;
+        cpu_blks_sum += tot;
+      }
+      continue;
+    }
     const uint64_t b_per_blk = (tot > 0) ? (m.layer_ffn_bytes[l] / static_cast<uint64_t>(tot)) : 0;
     const uint64_t gate_b_per_blk = b_per_blk / 3;
 
@@ -517,9 +576,10 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
 
   for (int l : attn_order) {
     if (rem_vram == 0) break;
+    if (layer_atomic_unsplit[static_cast<size_t>(l)]) continue;
     auto& lp = p.layers[l];
     const int tot = lp.total_ffn_blocks128;
-    const int align = std::max(1, m.layers[l].ffn_slice_align_blocks128);
+    const int align = layer_eff_align[static_cast<size_t>(l)];
     const uint64_t b_per_blk = (tot > 0) ? (m.layer_ffn_bytes[l] / static_cast<uint64_t>(tot)) : 0;
     const uint64_t gate_b = b_per_blk / 3;
     if (b_per_blk == 0) continue;

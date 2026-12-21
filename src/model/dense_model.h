@@ -30,11 +30,46 @@ enum class Family : uint8_t {
   Mistral = 5,
   GenericDense = 6,
   MuseGlimmer = 7,
+  Phi = 8,
+  DeepSeek = 9,
 };
 
 enum class ActKind : uint8_t {
   GeGLU = 0,   // GELU_tanh(gate) * up  (Gemma 2 / 3 / 4)
-  SwiGLU = 1,  // SiLU(gate) * up       (Muse Glimmer / Llama / Qwen / Mistral)
+  SwiGLU = 1,  // SiLU(gate) * up       (Muse Glimmer / Llama / Qwen / Mistral / Phi-3/4)
+  GELU = 2,    // GELU_tanh(up)         (Non-gated 2-layer MLP: GPT-2 / Falcon / Phi-2)
+  SiLU = 3,    // SiLU(up)              (Non-gated SiLU MLP)
+  ReLU = 4,    // ReLU(up)              (Non-gated ReLU MLP: OPT)
+};
+
+inline constexpr bool is_gated_act(ActKind a) {
+  return a == ActKind::GeGLU || a == ActKind::SwiGLU;
+}
+
+enum class NormKind : uint8_t {
+  RMSNorm = 0,    // Standard / Centered RMSNorm
+  LayerNorm = 1,  // Mean-centered LayerNorm with optional affine bias (GPT-2 / Falcon / Phi-2 / OPT)
+};
+
+enum class RopeScalingKind : uint8_t {
+  None = 0,
+  Linear = 1,
+  Llama3 = 2,
+  YaRN = 3,
+  LongRoPE = 4,
+};
+
+enum class ChatTemplateKind : uint8_t {
+  Auto = 0,
+  MuseGlimmer = 1,
+  Gemma4 = 2,
+  Gemma23 = 3,
+  Llama3 = 4,
+  ChatML = 5,
+  MistralInst = 6,
+  Phi3 = 7,
+  DeepSeek = 8,
+  Exaone = 9,
 };
 
 struct LayerSpec {
@@ -49,6 +84,18 @@ struct LayerSpec {
   bool rope_proportional = false;
   float rope_base = 10000.0f;
   float rope_freq_scale = 1.0f;
+  RopeScalingKind rope_scaling_kind = RopeScalingKind::None;
+  float rope_llama3_factor = 1.0f;     // > 1.0 enables Linear/Llama3/YaRN scaling factor
+  float rope_llama3_low_freq = 1.0f;   // low_freq_factor (default 1.0)
+  float rope_llama3_high_freq = 4.0f;  // high_freq_factor (default 4.0)
+  int rope_llama3_orig_ctx = 8192;     // original_max_position_embeddings (default 8192)
+  float rope_yarn_beta_fast = 32.0f;
+  float rope_yarn_beta_slow = 1.0f;
+  float rope_yarn_mscale = 1.0f;
+  float rope_yarn_mscale_all_dim = 0.0f;
+  float rope_attn_factor = 0.0f;       // > 0 overrides YaRN/LongRoPE mscale directly
+  std::vector<float> rope_short_factor;
+  std::vector<float> rope_long_factor;
   float attn_scale = 0.0f;
   float attn_softcap = 0.0f;
   float qk_scale_factor = 1.0f;  // 3.87f on Muse Glimmer weightless Q-Norm
@@ -56,7 +103,20 @@ struct LayerSpec {
   int ffn_slice_align_blocks128 = 1;  // 1 for GGUF FITQ-128; lcm(rot_out, rot_in)/128 (e.g. 4 for 512) on FITQ 1.0 (.fitq)
   uint32_t layer_attn_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T4);
   uint32_t layer_ffn_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T3P5);
+  // Per-tensor quant types (populated on GGUF; equals layer_attn_type/layer_ffn_type when homogeneous).
+  uint32_t wq_type = 0;
+  uint32_t wk_type = 0;
+  uint32_t wv_type = 0;
+  uint32_t wgate_type = 0;
+  uint32_t wo_type = 0;
+  uint32_t ffn_gate_type = 0;
+  uint32_t ffn_up_type = 0;
+  uint32_t ffn_down_type = 0;
+  bool has_ffn_gate = true;   // false for non-gated 2-layer MLPs (GPT-2 / Falcon / Phi-2 / OPT)
   bool has_qkv_bias = false;
+  bool has_o_bias = false;
+  bool has_ffn_bias = false;
+  bool has_norm_bias = false;
   bool has_attn_gate = false; // true on Muse Glimmer (`attn_out *= sigmoid(gate_proj(x_norm))` before `o_proj`)
   bool has_qk_norm = false;
   bool has_v_norm = false;
@@ -66,25 +126,59 @@ struct LayerSpec {
 
   int q_dim() const { return n_head * head_dim; }
   int kv_dim() const { return n_head_kv * head_dim; }
+  uint32_t eff_wq_type() const { return wq_type ? wq_type : layer_attn_type; }
+  uint32_t eff_wk_type() const { return wk_type ? wk_type : layer_attn_type; }
+  uint32_t eff_wv_type() const { return wv_type ? wv_type : layer_attn_type; }
+  uint32_t eff_wgate_type() const { return wgate_type ? wgate_type : layer_attn_type; }
+  uint32_t eff_wo_type() const { return wo_type ? wo_type : layer_attn_type; }
+  uint32_t eff_ffn_gate_type() const { return ffn_gate_type ? ffn_gate_type : layer_ffn_type; }
+  uint32_t eff_ffn_up_type() const { return ffn_up_type ? ffn_up_type : layer_ffn_type; }
+  uint32_t eff_ffn_down_type() const { return ffn_down_type ? ffn_down_type : layer_ffn_type; }
+  bool attn_homogeneous() const {
+    const uint32_t t = eff_wq_type();
+    return eff_wk_type() == t && (k_eq_v || eff_wv_type() == t) &&
+           (!has_attn_gate || eff_wgate_type() == t) && eff_wo_type() == t;
+  }
+  bool ffn_homogeneous() const {
+    const uint32_t t = eff_ffn_up_type();
+    return (!has_ffn_gate || eff_ffn_gate_type() == t) && eff_ffn_down_type() == t;
+  }
+  bool needs_custom_rope_table() const {
+    return rope_dim > 0 && rope_base > 0.0f &&
+           (rope_scaling_kind == RopeScalingKind::Linear ||
+            rope_scaling_kind == RopeScalingKind::YaRN ||
+            rope_scaling_kind == RopeScalingKind::LongRoPE ||
+            (rope_freq_scale > 0.0f && rope_freq_scale != 1.0f));
+  }
 };
 
 struct LayerTensors {
   const vx::gguf::TensorInfo* attn_norm = nullptr;
+  const vx::gguf::TensorInfo* attn_norm_bias = nullptr;
   const vx::gguf::TensorInfo* wq = nullptr;
   const vx::gguf::TensorInfo* wk = nullptr;
   const vx::gguf::TensorInfo* wv = nullptr;
+  const vx::gguf::TensorInfo* wqkv = nullptr;   // Fused `blk.L.attn_qkv.weight` (Phi-3/4, GPT-NeoX, Falcon)
   const vx::gguf::TensorInfo* wgate = nullptr;  // Muse Glimmer `blk.L.attn_gate.weight` (`[n_embd, q_dim]`)
   const vx::gguf::TensorInfo* wo = nullptr;
   const vx::gguf::TensorInfo* bq = nullptr;
   const vx::gguf::TensorInfo* bk = nullptr;
   const vx::gguf::TensorInfo* bv = nullptr;
+  const vx::gguf::TensorInfo* bqkv = nullptr;
+  const vx::gguf::TensorInfo* bo = nullptr;
   const vx::gguf::TensorInfo* q_norm = nullptr;
   const vx::gguf::TensorInfo* k_norm = nullptr;
   const vx::gguf::TensorInfo* post_attn_norm = nullptr;
   const vx::gguf::TensorInfo* ffn_norm = nullptr;
+  const vx::gguf::TensorInfo* ffn_norm_bias = nullptr;
   const vx::gguf::TensorInfo* ffn_gate = nullptr;
   const vx::gguf::TensorInfo* ffn_up = nullptr;
+  const vx::gguf::TensorInfo* ffn_gate_up = nullptr;  // Fused `blk.L.ffn_gate_up.weight` (Phi-3/4)
   const vx::gguf::TensorInfo* ffn_down = nullptr;
+  const vx::gguf::TensorInfo* b_ffn_gate = nullptr;
+  const vx::gguf::TensorInfo* b_ffn_up = nullptr;
+  const vx::gguf::TensorInfo* b_ffn_gate_up = nullptr;
+  const vx::gguf::TensorInfo* b_ffn_down = nullptr;
   const vx::gguf::TensorInfo* post_ffn_norm = nullptr;
   const vx::gguf::TensorInfo* layer_scalar = nullptr;
   const vx::gguf::TensorInfo* ple_proj = nullptr;
@@ -95,6 +189,10 @@ struct DenseModelSpec {
   std::string arch_str;
   Family family = Family::MuseGlimmer;
   ActKind act = ActKind::SwiGLU;
+  NormKind norm_kind = NormKind::RMSNorm;
+  ChatTemplateKind chat_template_hint = ChatTemplateKind::Auto;
+  std::string extra_eos_token_str;
+  std::vector<int32_t> extra_eos_token_ids;
 
   int n_layer = 0;
   int n_embd = 0;
@@ -148,6 +246,7 @@ struct BoundDenseModel {
   DenseModelSpec spec;
   const vx::gguf::TensorInfo* token_embd = nullptr;
   const vx::gguf::TensorInfo* output_norm = nullptr;
+  const vx::gguf::TensorInfo* output_norm_bias = nullptr;
   const vx::gguf::TensorInfo* output_head = nullptr;
   const vx::gguf::TensorInfo* ple_table = nullptr;
   std::vector<LayerTensors> layers;
@@ -156,6 +255,15 @@ struct BoundDenseModel {
 
 const char* family_name(Family f);
 const char* act_name(ActKind a);
+const char* norm_name(NormKind n);
+ChatTemplateKind detect_chat_template_from_jinja(std::string_view tpl);
+
+// Computes exact FP64->FP32 per-pair inverse RoPE frequencies `out_inv_freq[rope_dim / 2]` and cosine/sine
+// magnitude multiplier `out_mscale` (exact HF parity for None, Linear, Llama3, YaRN, and LongRoPE).
+void compute_rope_inv_freq(const LayerSpec& ls,
+                           int effective_max_ctx,
+                           std::vector<float>& out_inv_freq,
+                           float& out_mscale);
 
 BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf);
 

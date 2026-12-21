@@ -120,6 +120,7 @@ struct ChatFormatOptions {
   std::string forced_tool_name;       // Used when `tool_choice == ToolChoiceMode::Named`
   bool parallel_tool_calls = true;
   std::string response_schema_json;   // Non-empty for `response_format.type == "json_schema"`
+  model::ChatTemplateKind template_hint = model::ChatTemplateKind::Auto;
 };
 
 enum class MuseInitialChannel : uint8_t {
@@ -211,6 +212,54 @@ class MuseOutputStreamParser {
   bool content_seg_started_ = false;
 };
 
+// Resolves effective chat template kind from model family + optional jinja-detected hint.
+model::ChatTemplateKind resolve_chat_template(model::Family family,
+                                              model::ChatTemplateKind hint = model::ChatTemplateKind::Auto);
+
+// Collects model-appropriate extra EOS/turn-stop token IDs (never registering intra-turn segment tokens like `<|eom|>`).
+std::vector<int32_t> collect_model_extra_eos(const model::DenseModelSpec& spec, const tok::Tokenizer& tok);
+
+struct ThinkSpecialIds {
+  int32_t think_open = -1;
+  int32_t think_close = -1;
+  int32_t thought_open = -1;
+  int32_t thought_close = -1;
+
+  static ThinkSpecialIds resolve(const tok::Tokenizer& tok) {
+    ThinkSpecialIds ids;
+    ids.think_open = tok.find_token_id("<think>");
+    ids.think_close = tok.find_token_id("</think>");
+    ids.thought_open = tok.find_token_id("<thought>");
+    ids.thought_close = tok.find_token_id("</thought>");
+    return ids;
+  }
+};
+
+// Streaming `<think>...</think>` and `<thought>...</thought>` tag separator for Qwen3 / DeepSeek-R1 / EXAONE-Deep / Phi-4.
+// Holds back only the shortest trailing partial-tag suffix (<= 9 bytes) so tags split across tokens never leak,
+// AND intercepts special/control `<think>` / `</think>` token IDs before `StreamDecoder(skip_special=true)` strips them.
+class ThinkTagStreamParser {
+ public:
+  explicit ThinkTagStreamParser(bool start_inside_think = false);
+
+  void push(std::string_view chunk, std::string& reasoning_out, std::string& content_out);
+  void push_token(int32_t tok_id, const ThinkSpecialIds& ids, tok::StreamDecoder& dec,
+                  std::string& reasoning_out, std::string& content_out);
+  void finish(std::string& reasoning_out, std::string& content_out);
+
+ private:
+  void append_content(std::string_view sv, std::string& content_out);
+  void append_reasoning(std::string_view sv, std::string& reasoning_out);
+
+  bool in_think_ = false;
+  std::string close_tag_ = "</think>";
+  std::string pending_;
+  bool strip_post_think_nl_ = false;
+  bool strip_open_think_nl_ = false;
+  bool has_emitted_reasoning_ = false;
+  bool reasoning_seg_started_ = false;
+};
+
 // Streaming string stop-sequence holdback filter:
 // Buffers only the shortest trailing suffix that is a proper prefix of any configured `stop` string,
 // flushing safe bytes immediately and returning `true` the instant any stop sequence matches.
@@ -294,6 +343,7 @@ class OpenAIServer {
   int32_t start_tok_id_ = -1;          // `<|start|>` on Muse Glimmer
   int32_t thought_end_tok_id_ = -1;    // `<channel|>` (Gemma 4) or `<|eom|>` (Muse Glimmer)
   int32_t content_start_tok_id_ = -1;  // `<|message|>` on Muse Glimmer
+  ThinkSpecialIds think_ids_;          // Special `<think>`/`</think>`/`<thought>`/`</thought>` IDs (Qwen3/DeepSeek/EXAONE)
   std::shared_ptr<const spec::VocabByteTrie> vocab_trie_;
 
   std::mutex engine_mu_;

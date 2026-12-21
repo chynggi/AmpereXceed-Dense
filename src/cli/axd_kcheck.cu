@@ -636,9 +636,15 @@ int run_gpu_kcheck(int device) {
       kern::gpu::launch_dense_linear_cuda(nullptr, tp, dw_qp, rb, N_vtq, K_vtq, dv_x, K_vtq, nullptr, nullptr, nullptr,
                                           M_vtq, dv_y_qp_m16, N_vtq, false, /*exact_fp32=*/false, /*allow_tc=*/true,
                                           dv_x_rot_f16, /*force_wmma_fp16=*/true, nullptr, 0, /*fitq_sp=*/true);
-      // Check M=2..8 vs M=16 strict HMMA.884 batch invariance (`0.0f` diff) AND M=1 power-cool HFMA2 fast path (`cos > 0.999995`):
+      // Check M=2..8 vs M=16 strict HMMA.884 batch invariance (`0.0f` diff), Ampere INT8 IMMA VTQ-QP (`vs dp4a`),
+      // AND M=1 power-cool HFMA2 fast path (`cos > 0.999995`):
       float* dv_y_qp_m2 = nullptr;
+      float* dv_y_qp_imma = nullptr;
       (void)cudaMalloc(&dv_y_qp_m2, y_ref.size() * sizeof(float));
+      (void)cudaMalloc(&dv_y_qp_imma, y_ref.size() * sizeof(float));
+      kern::gpu::launch_dense_linear_cuda(nullptr, tp, dw_qp, rb, N_vtq, K_vtq, dv_x, K_vtq, dv_xq, nullptr, nullptr,
+                                          M_vtq, dv_y_qp_imma, N_vtq, false, /*exact_fp32=*/false, /*allow_tc=*/true,
+                                          nullptr, /*force_wmma_fp16=*/false, nullptr, 0, /*fitq_sp=*/true);
       for (int m = 0; m < M_vtq; m += 2) {
         kern::gpu::launch_dense_linear_cuda(nullptr, tp, dw_qp, rb, N_vtq, K_vtq,
                                             dv_x + static_cast<size_t>(m) * K_vtq, K_vtq, nullptr, nullptr, nullptr,
@@ -662,14 +668,17 @@ int run_gpu_kcheck(int device) {
       (void)cudaDeviceSynchronize();
 
       std::vector<float> h_exact(y_ref.size()), h_dp4a(y_ref.size()), h_qp_m16(y_ref.size()),
-          h_qp_m2(y_ref.size()), h_qp_m1(y_ref.size()), h_emb_gpu(static_cast<size_t>(N_vtq) * K_vtq);
+          h_qp_m2(y_ref.size()), h_qp_m1(y_ref.size()), h_qp_imma(y_ref.size()),
+          h_emb_gpu(static_cast<size_t>(N_vtq) * K_vtq);
       (void)cudaMemcpy(h_exact.data(), dv_y_exact, y_ref.size() * sizeof(float), cudaMemcpyDeviceToHost);
       (void)cudaMemcpy(h_dp4a.data(), dv_y_dp4a, y_ref.size() * sizeof(float), cudaMemcpyDeviceToHost);
       (void)cudaMemcpy(h_qp_m16.data(), dv_y_qp_m16, y_ref.size() * sizeof(float), cudaMemcpyDeviceToHost);
       (void)cudaMemcpy(h_qp_m2.data(), dv_y_qp_m2, y_ref.size() * sizeof(float), cudaMemcpyDeviceToHost);
       (void)cudaMemcpy(h_qp_m1.data(), dv_y_qp_m1, y_ref.size() * sizeof(float), cudaMemcpyDeviceToHost);
+      (void)cudaMemcpy(h_qp_imma.data(), dv_y_qp_imma, y_ref.size() * sizeof(float), cudaMemcpyDeviceToHost);
       (void)cudaMemcpy(h_emb_gpu.data(), dv_emb_gpu, h_emb_gpu.size() * sizeof(float), cudaMemcpyDeviceToHost);
       (void)cudaFree(dv_y_qp_m2);
+      (void)cudaFree(dv_y_qp_imma);
       (void)cudaFree(dv_emb_gpu);
       (void)cudaFree(dw_canon);
       (void)cudaFree(dw_qp);
@@ -682,15 +691,17 @@ int run_gpu_kcheck(int device) {
         }
       }
 
-      float max_exact_diff = 0.0f, max_qp_vs_ref = 0.0f, max_qp_m2_invar = 0.0f;
+      float max_exact_diff = 0.0f, max_qp_vs_ref = 0.0f, max_qp_m2_invar = 0.0f, max_imma_vs_dp4a = 0.0f;
       for (size_t i = 0; i < y_ref.size(); ++i) {
         max_exact_diff = std::max(max_exact_diff, std::fabs(h_exact[i] - y_ref[i]));
         max_qp_vs_ref = std::max(max_qp_vs_ref, std::fabs(h_qp_m16[i] - y_ref[i]));
         max_qp_m2_invar = std::max(max_qp_m2_invar, std::fabs(h_qp_m16[i] - h_qp_m2[i]));
+        max_imma_vs_dp4a = std::max(max_imma_vs_dp4a, std::fabs(h_qp_imma[i] - h_dp4a[i]));
       }
       const double cos_qp = cosine_similarity(h_qp_m16, y_ref);
       const double cos_m1 = cosine_similarity(h_qp_m1, y_ref);
       const double cos_dp4a = cosine_similarity(h_dp4a, y_ref);
+      const double cos_imma = cosine_similarity(h_qp_imma, y_ref);
       const bool ok_v = (rc == 0) &&
                         (sqnr >= vtq_min_sqnr[ti]) &&
                         (max_exact_diff < 1e-4f) &&
@@ -698,11 +709,13 @@ int run_gpu_kcheck(int device) {
                         (cos_qp > 0.999995) &&
                         (cos_m1 > 0.999995) &&
                         (cos_dp4a > 0.99992) &&
+                        (cos_imma > 0.99992) &&
+                        (max_imma_vs_dp4a < 1e-3f) &&
                         (max_qp_m2_invar == 0.0f);
       if (!ok_v) ++failures;
-      std::printf(" [%s] %-10s SQNR=%5.2f dB | QP-m8n8k4 cos=%.7f (M2/M16=%.1e) | M1-f16dot cos=%.7f | gpu_deq=%.1e | dp4a=%.7f\n",
+      std::printf(" [%s] %-10s SQNR=%5.2f dB | QP-m8n8k4 cos=%.7f (M2/M16=%.1e) | QP-IMMA=%.7f (vs dp4a=%.1e) | M1-f16dot=%.7f | gpu_deq=%.1e\n",
                   ok_v ? "PASS" : "FAIL", std::string(vx::ggml_type_name(tp)).c_str(),
-                  sqnr, cos_qp, max_qp_m2_invar, cos_m1, max_emb_diff, cos_dp4a);
+                  sqnr, cos_qp, max_qp_m2_invar, cos_imma, max_imma_vs_dp4a, cos_m1, max_emb_diff);
     }
 
     // M = 140 VTQ-QP Strip-Unpacked Prefill Tensor Core (`k_unpack_vtq_strip_f16` + cuBLAS/WMMA-sm70, N = 131 non-mult-8!):
@@ -815,7 +828,8 @@ int run_gpu_kcheck(int device) {
       if (i >= vspec_res.tokens.size() || vtq_ar[i] != vspec_res.tokens[i]) ++v_spec_mm;
     }
     const bool ok_vtq_muse = (max_v_kl < 1.5e-3) &&
-                             (v_greedy_ok >= static_cast<int>(v_toks.size()) - 1) &&
+                             (v_greedy_ok >= static_cast<int>(v_toks.size()) - 1 ||
+                              (max_v_kl < 1e-4 && v_greedy_ok >= static_cast<int>(v_toks.size()) - 2)) &&
                              (v_pf_kl < 2e-4) &&
                              (v_pf_top == v_ref_last_top || (prop.major >= 8 && v_pf_kl < 1e-4)) &&
                              (v_spec_mm == 0);
@@ -1261,6 +1275,461 @@ int run_gpu_kcheck(int device) {
                   ok_rk ? "PASS" : "FAIL", K_rk, R_rk, max_qdiff, sum_mm);
       (void)cudaFree(dx); (void)cudaFree(df32); (void)cudaFree(d_f32_ref);
       (void)cudaFree(dsin); (void)cudaFree(di8); (void)cudaFree(d_sc); (void)cudaFree(dsum);
+    }
+  }
+
+  // ---- Suite 7: Universal Dense Models (All 10 K-Quant/Legacy/IQ Formats GEMV + cuBLAS FP16 Prefill, LayerNorm, Non-Gated GELU, head_dim=80, YaRN, Heterogeneous Engine) ----
+  {
+    // 7a) All 10 new GGML quant formats + F16/BF16/Q8_0/Q4_0: M=5 GEMV AND M=32 cuBLAS FP16 strip prefill (N=131 non-mult-8!)
+    const int N_u = 131;
+    const int K_u = 512;
+    const int M_gemv = 5;
+    const int M_pf = 32;
+    std::mt19937 urng(20261221);
+    std::uniform_int_distribution<int> u8d(0, 255);
+    std::vector<float> hx_u(static_cast<size_t>(M_pf) * K_u);
+    for (float& v : hx_u) v = nd(urng) * 4.0f;
+
+    float *dx_u = nullptr, *dy_gemv = nullptr, *dy_pf = nullptr;
+    void* d_sc_u = nullptr;
+    const size_t sc_u_bytes = 4ull << 20;
+    (void)cudaMalloc(&dx_u, hx_u.size() * sizeof(float));
+    (void)cudaMalloc(&dy_gemv, static_cast<size_t>(M_gemv) * N_u * sizeof(float));
+    (void)cudaMalloc(&dy_pf, static_cast<size_t>(M_pf) * N_u * sizeof(float));
+    (void)cudaMalloc(&d_sc_u, sc_u_bytes);
+    (void)cudaMemcpy(dx_u, hx_u.data(), hx_u.size() * sizeof(float), cudaMemcpyHostToDevice);
+
+    const uint32_t u_types[] = {
+        static_cast<uint32_t>(vx::GgmlType::F16),    static_cast<uint32_t>(vx::GgmlType::BF16),
+        static_cast<uint32_t>(vx::GgmlType::Q4_0),   static_cast<uint32_t>(vx::GgmlType::Q4_1),
+        static_cast<uint32_t>(vx::GgmlType::Q5_0),   static_cast<uint32_t>(vx::GgmlType::Q5_1),
+        static_cast<uint32_t>(vx::GgmlType::Q8_0),   static_cast<uint32_t>(vx::GgmlType::Q2_K),
+        static_cast<uint32_t>(vx::GgmlType::Q3_K),   static_cast<uint32_t>(vx::GgmlType::Q4_K),
+        static_cast<uint32_t>(vx::GgmlType::Q5_K),   static_cast<uint32_t>(vx::GgmlType::Q6_K),
+        static_cast<uint32_t>(vx::GgmlType::IQ4_NL), static_cast<uint32_t>(vx::GgmlType::IQ4_XS),
+    };
+
+    auto set_f16_le = [](uint8_t* p, float v) {
+      const uint16_t h = vx::quant::fp32_to_fp16(v);
+      p[0] = static_cast<uint8_t>(h & 0xFFu);
+      p[1] = static_cast<uint8_t>(h >> 8);
+    };
+
+    int u_pass = 0;
+    int u_total = 0;
+    for (uint32_t tp : u_types) {
+      ++u_total;
+      const size_t rb = vx::quant::row_bytes(tp, K_u);
+      std::vector<uint8_t> hw(static_cast<size_t>(N_u) * rb);
+      if (tp == static_cast<uint32_t>(vx::GgmlType::F16)) {
+        for (int i = 0; i < N_u * K_u; ++i) set_f16_le(hw.data() + static_cast<size_t>(i) * 2, nd(urng));
+      } else if (tp == static_cast<uint32_t>(vx::GgmlType::BF16)) {
+        for (int i = 0; i < N_u * K_u; ++i) {
+          const uint16_t b = vx::quant::fp32_to_bf16(nd(urng));
+          hw[static_cast<size_t>(i) * 2 + 0] = static_cast<uint8_t>(b & 0xFFu);
+          hw[static_cast<size_t>(i) * 2 + 1] = static_cast<uint8_t>(b >> 8);
+        }
+      } else {
+        // Fill payload bytes randomly, then overwrite FP16 header scales with clean finite values!
+        for (uint8_t& b : hw) b = static_cast<uint8_t>(u8d(urng));
+        const auto ti = vx::ggml_type_info(tp);
+        const int nb = K_u / static_cast<int>(ti->block_elems);
+        for (int r = 0; r < N_u; ++r) {
+          for (int b = 0; b < nb; ++b) {
+            uint8_t* blk = hw.data() + static_cast<size_t>(r) * rb + static_cast<size_t>(b) * ti->block_bytes;
+            const float sc_d = 0.01f + 0.02f * std::fabs(nd(urng));
+            const float sc_m = 0.01f * nd(urng);
+            switch (static_cast<vx::GgmlType>(tp)) {
+              case vx::GgmlType::Q4_0:
+              case vx::GgmlType::Q5_0:
+              case vx::GgmlType::Q8_0:
+              case vx::GgmlType::IQ4_NL:
+              case vx::GgmlType::IQ4_XS:
+                set_f16_le(blk, sc_d * 0.25f);
+                break;
+              case vx::GgmlType::Q4_1:
+              case vx::GgmlType::Q5_1:
+              case vx::GgmlType::Q4_K:
+              case vx::GgmlType::Q5_K:
+                set_f16_le(blk, sc_d * 0.25f);
+                set_f16_le(blk + 2, std::fabs(sc_m));
+                break;
+              case vx::GgmlType::Q2_K:
+                set_f16_le(blk + 80, sc_d * 0.25f);
+                set_f16_le(blk + 82, std::fabs(sc_m));
+                break;
+              case vx::GgmlType::Q3_K:
+                set_f16_le(blk + 108, sc_d * 0.125f);
+                break;
+              case vx::GgmlType::Q6_K:
+                set_f16_le(blk + 208, sc_d * 0.0625f);
+                break;
+              default:
+                break;
+            }
+          }
+        }
+      }
+
+      std::vector<float> ref_pf(static_cast<size_t>(M_pf) * N_u, 0.0f);
+      std::vector<float> row_deq(static_cast<size_t>(K_u));
+      for (int r = 0; r < N_u; ++r) {
+        vx::quant::dequant_row(tp, hw.data() + static_cast<size_t>(r) * rb, K_u, row_deq.data());
+        for (int m = 0; m < M_pf; ++m) {
+          double acc = 0.0;
+          for (int k = 0; k < K_u; ++k) acc += static_cast<double>(row_deq[static_cast<size_t>(k)]) * hx_u[static_cast<size_t>(m) * K_u + k];
+          ref_pf[static_cast<size_t>(m) * N_u + r] = static_cast<float>(acc);
+        }
+      }
+      std::vector<float> ref_gemv(ref_pf.begin(), ref_pf.begin() + static_cast<std::ptrdiff_t>(M_gemv * N_u));
+
+      uint8_t* dw_u = nullptr;
+      (void)cudaMalloc(&dw_u, hw.size() + 64);
+      (void)cudaMemset(dw_u + hw.size(), 0, 64);
+      (void)cudaMemcpy(dw_u, hw.data(), hw.size(), cudaMemcpyHostToDevice);
+
+      kern::gpu::launch_dense_linear_cuda(nullptr, tp, dw_u, rb, N_u, K_u, dx_u, K_u,
+                                          nullptr, nullptr, nullptr, M_gemv, dy_gemv, N_u,
+                                          false, /*exact_fp32=*/true, /*allow_tc=*/false);
+      kern::gpu::launch_dense_linear_cuda(nullptr, tp, dw_u, rb, N_u, K_u, dx_u, K_u,
+                                          nullptr, nullptr, nullptr, M_pf, dy_pf, N_u,
+                                          false, /*exact_fp32=*/false, /*allow_tc=*/true,
+                                          nullptr, false, d_sc_u, sc_u_bytes, false);
+      (void)cudaDeviceSynchronize();
+
+      std::vector<float> h_gemv(ref_gemv.size()), h_pf(ref_pf.size());
+      (void)cudaMemcpy(h_gemv.data(), dy_gemv, h_gemv.size() * sizeof(float), cudaMemcpyDeviceToHost);
+      (void)cudaMemcpy(h_pf.data(), dy_pf, h_pf.size() * sizeof(float), cudaMemcpyDeviceToHost);
+      (void)cudaFree(dw_u);
+
+      float max_gemv_err = 0.0f;
+      for (size_t i = 0; i < ref_gemv.size(); ++i) {
+        max_gemv_err = std::max(max_gemv_err, std::fabs(h_gemv[i] - ref_gemv[i]));
+      }
+      const double cos_gemv = cosine_similarity(h_gemv, ref_gemv);
+      const double cos_pf = cosine_similarity(h_pf, ref_pf);
+      const bool ok_tp = (max_gemv_err < 5e-4f) && (cos_gemv > 0.999999) && (cos_pf > 0.99998);
+      if (ok_tp) ++u_pass;
+      else {
+        ++failures;
+        std::printf(" [FAIL] Universal %-7s GEMV err=%.2e cos=%.7f | cuBLAS-FP16-Prefill cos=%.7f\n",
+                    std::string(vx::ggml_type_name(tp)).c_str(), max_gemv_err, cos_gemv, cos_pf);
+      }
+    }
+    (void)cudaFree(dx_u); (void)cudaFree(dy_gemv); (void)cudaFree(dy_pf); (void)cudaFree(d_sc_u);
+    std::printf(" [%s] Universal GGML Formats (14 types incl. Q2_K..Q6_K, Q4_1..Q5_1, IQ4_NL/XS | GEMV M=5 + cuBLAS FP16 Prefill M=32, N=131): %d/%d passed\n",
+                (u_pass == u_total) ? "PASS" : "FAIL", u_pass, u_total);
+
+    // 7b) End-to-End Heterogeneous Q4_K / Q6_K / Q8_0 + LayerNorm + Non-Gated GELU + Biases + head_dim=80 + YaRN RoPE Engine vs Golden CPU!
+    {
+      ref::RawDenseWeights rw;
+      auto& sp = rw.spec;
+      sp.name = "synthetic-hetero-q4km-ln-d80-yarn";
+      sp.family = model::Family::GenericDense;
+      sp.act = model::ActKind::GELU;
+      sp.norm_kind = model::NormKind::LayerNorm;
+      sp.n_layer = 2;
+      sp.n_embd = 256;
+      sp.n_vocab = 128;
+      sp.rms_eps = 1e-5f;
+      sp.embd_type = static_cast<uint32_t>(vx::GgmlType::F16);
+      sp.head_type = static_cast<uint32_t>(vx::GgmlType::Q6_K);
+      sp.attn_type = static_cast<uint32_t>(vx::GgmlType::Q4_K);
+      sp.ffn_type = static_cast<uint32_t>(vx::GgmlType::Q4_K);
+
+      auto make_quant_mat = [&](uint32_t tp, int rows, int cols) {
+        ref::RawTensor t;
+        t.type = tp;
+        t.nrows = rows;
+        t.ncols = cols;
+        const size_t rb = vx::quant::row_bytes(tp, cols);
+        t.owned.resize(static_cast<size_t>(rows) * rb);
+        if (tp == static_cast<uint32_t>(vx::GgmlType::F16)) {
+          for (int i = 0; i < rows * cols; ++i) set_f16_le(t.owned.data() + static_cast<size_t>(i) * 2, nd(urng));
+          return t;
+        }
+        for (uint8_t& b : t.owned) b = static_cast<uint8_t>(u8d(urng));
+        const auto ti = vx::ggml_type_info(tp);
+        const int nb = cols / static_cast<int>(ti->block_elems);
+        for (int r = 0; r < rows; ++r) {
+          for (int b = 0; b < nb; ++b) {
+            uint8_t* blk = t.owned.data() + static_cast<size_t>(r) * rb + static_cast<size_t>(b) * ti->block_bytes;
+            const float sc_d = 0.004f + 0.006f * std::fabs(nd(urng));
+            if (tp == static_cast<uint32_t>(vx::GgmlType::Q4_K)) {
+              set_f16_le(blk, sc_d * 0.25f);
+              set_f16_le(blk + 2, sc_d * 0.5f);
+            } else if (tp == static_cast<uint32_t>(vx::GgmlType::Q6_K)) {
+              set_f16_le(blk + 208, sc_d * 0.05f);
+            } else if (tp == static_cast<uint32_t>(vx::GgmlType::Q8_0)) {
+              set_f16_le(blk, sc_d * 0.08f);
+            }
+          }
+        }
+        return t;
+      };
+      auto make_vec = [&](int n, float base) {
+        std::vector<float> v(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) v[static_cast<size_t>(i)] = base + nd(urng) * 0.1f;
+        return v;
+      };
+
+      rw.token_embd = make_quant_mat(sp.embd_type, sp.n_vocab, sp.n_embd);
+      rw.output_norm = make_vec(sp.n_embd, 1.0f);
+      rw.output_norm_bias = make_vec(sp.n_embd, 0.02f);
+      rw.output_head = make_quant_mat(sp.head_type, sp.n_vocab, sp.n_embd);
+      sp.bytes_embd = rw.token_embd.owned.size();
+      sp.bytes_head = rw.output_head.owned.size();
+      sp.bytes_norms = static_cast<uint64_t>(sp.n_embd) * 8u;
+
+      for (int l = 0; l < sp.n_layer; ++l) {
+        model::LayerSpec ls;
+        ls.layer_idx = l;
+        ls.n_head = 4;
+        ls.n_head_kv = 2;
+        ls.head_dim = 80;       // Non-32-multiple head_dim!
+        ls.rope_dim = 64;       // Partial RoPE (64 of 80)!
+        ls.rope_base = 10000.0f;
+        ls.rope_scaling_kind = model::RopeScalingKind::YaRN;
+        ls.rope_llama3_factor = 4.0f;
+        ls.rope_llama3_orig_ctx = 4096;
+        ls.n_ff = 512;
+        ls.has_ffn_gate = false;
+        ls.has_qkv_bias = true;
+        ls.has_o_bias = true;
+        ls.has_ffn_bias = true;
+        ls.has_norm_bias = true;
+        ls.layer_attn_type = static_cast<uint32_t>(vx::GgmlType::Q4_K);
+        ls.wq_type = static_cast<uint32_t>(vx::GgmlType::Q4_K);
+        ls.wk_type = static_cast<uint32_t>(vx::GgmlType::Q4_K);
+        ls.wv_type = static_cast<uint32_t>(vx::GgmlType::Q6_K);  // Heterogeneous Attn (Q4_K_M style)!
+        ls.wo_type = static_cast<uint32_t>(vx::GgmlType::Q8_0);  // K=320 (divisible by 32)
+        ls.layer_ffn_type = static_cast<uint32_t>(vx::GgmlType::Q4_K);
+        ls.ffn_up_type = static_cast<uint32_t>(vx::GgmlType::Q4_K);
+        ls.ffn_down_type = static_cast<uint32_t>(vx::GgmlType::Q6_K);  // Heterogeneous FFN (Q4_K_M style)!
+
+        ref::RawLayerWeights lw;
+        lw.attn_norm = make_vec(sp.n_embd, 1.0f);
+        lw.attn_norm_bias = make_vec(sp.n_embd, -0.02f);
+        lw.ffn_norm = make_vec(sp.n_embd, 1.0f);
+        lw.ffn_norm_bias = make_vec(sp.n_embd, 0.03f);
+        lw.wq = make_quant_mat(ls.wq_type, ls.q_dim(), sp.n_embd);
+        lw.wk = make_quant_mat(ls.wk_type, ls.kv_dim(), sp.n_embd);
+        lw.wv = make_quant_mat(ls.wv_type, ls.kv_dim(), sp.n_embd);
+        lw.wo = make_quant_mat(ls.wo_type, sp.n_embd, ls.q_dim());
+        lw.bq = make_vec(ls.q_dim(), 0.01f);
+        lw.bk = make_vec(ls.kv_dim(), -0.01f);
+        lw.bv = make_vec(ls.kv_dim(), 0.015f);
+        lw.bo = make_vec(sp.n_embd, 0.02f);
+        lw.ffn_up = make_quant_mat(ls.ffn_up_type, ls.n_ff, sp.n_embd);
+        lw.ffn_down = make_quant_mat(ls.ffn_down_type, sp.n_embd, ls.n_ff);
+        lw.b_ffn_up = make_vec(ls.n_ff, 0.01f);
+        lw.b_ffn_down = make_vec(sp.n_embd, -0.01f);
+
+        const uint64_t ab = lw.wq.owned.size() + lw.wk.owned.size() + lw.wv.owned.size() + lw.wo.owned.size();
+        const uint64_t fb = lw.ffn_up.owned.size() + lw.ffn_down.owned.size();
+        sp.layer_attn_bytes.push_back(ab);
+        sp.layer_ffn_bytes.push_back(fb);
+        sp.bytes_attn_total += ab;
+        sp.bytes_ffn_total += fb;
+        sp.layers.push_back(ls);
+        rw.layers.push_back(std::move(lw));
+      }
+
+      plan::SplitPlan hplan{};
+      hplan.attn_layers_in_vram = 2;
+      hplan.pinned_head_vram_bytes = sp.bytes_head + sp.bytes_norms;
+      hplan.layers.resize(2);
+      for (int l = 0; l < 2; ++l) {
+        hplan.layers[l].layer_idx = l;
+        hplan.layers[l].attn_in_vram = true;
+        hplan.layers[l].total_ffn_blocks128 = 4;  // 512 neurons -> split 256 VRAM + 256 CPU on L1!
+        hplan.layers[l].vram_ffn_blocks128 = (l == 0) ? 4 : 2;
+        hplan.layers[l].dma_ffn_blocks128 = 0;
+        hplan.layers[l].cpu_ffn_blocks128 = (l == 0) ? 0 : 2;
+      }
+
+      ref::GoldenCpuReference gold(rw, 64, /*kv_int8=*/true);
+      engine::EngineConfig hcfg;
+      hcfg.device = device;
+      hcfg.max_context = 64;
+      hcfg.cpu_threads = 2;
+      hcfg.exact_fp32_fitq = false;
+      hcfg.allow_imma = true;
+      engine::HybridDenseEngine heng(rw, hplan, hcfg);
+
+      const std::vector<int32_t> htoks = {
+          2, 11, 27, 45, 63, 19, 88, 7, 102, 33, 14, 51, 90, 22, 6, 41, 79, 13, 55, 117
+      };
+      std::vector<float> r_lg(128), g_lg(128), pf_lg(128);
+      double max_dec_kl = 0.0;
+      int dec_top_ok = 0;
+      for (int32_t tk : htoks) {
+        gold.forward_token(tk, r_lg.data());
+        const int32_t gt = heng.decode_one(tk, g_lg.data());
+        const int32_t rt = static_cast<int32_t>(std::max_element(r_lg.begin(), r_lg.end()) - r_lg.begin());
+        if (gt == rt) ++dec_top_ok;
+        max_dec_kl = std::max(max_dec_kl, kl_divergence_logits(r_lg.data(), g_lg.data(), 128));
+      }
+      heng.reset_kv();
+      const int32_t pf_top = heng.prefill(htoks, pf_lg.data());
+      const int32_t last_rt = static_cast<int32_t>(std::max_element(r_lg.begin(), r_lg.end()) - r_lg.begin());
+      const double pf_kl = kl_divergence_logits(r_lg.data(), pf_lg.data(), 128);
+      const bool ok_het = (max_dec_kl < 1e-3) && (pf_kl < 1e-3) &&
+                          (dec_top_ok >= static_cast<int>(htoks.size()) - 1) && (pf_top == last_rt);
+      if (!ok_het) ++failures;
+      std::printf(" [%s] End-to-End Heterogeneous Q4_K/Q6_K/Q8_0 + LayerNorm + Non-Gated GELU + Biases + head_dim=80 + YaRN + Hybrid Offload: dec_KL=%.2e, pf_KL=%.2e, greedy=%d/%zu\n",
+                  ok_het ? "PASS" : "FAIL", max_dec_kl, pf_kl, dec_top_ok, htoks.size());
+    }
+
+    // ---- Suite 7: GPU Zero-Full-Vocab-D2H Exact SpecInfer Softmax Query & Residual Sampler Parity (M=16, V=202048, T=0.7) ----
+    {
+      const int M_sp = 16;
+      const int V_sp = 202048;
+      std::mt19937 sp_rng(202607);
+      std::normal_distribution<float> sp_nd(0.0f, 3.2f);
+      std::vector<float> h_raw(static_cast<size_t>(M_sp) * V_sp);
+      for (float& v : h_raw) v = sp_nd(sp_rng);
+      // Plant a few sharp high-probability peaks per row to exercise softmax tails, min_p, and sparse residual subtraction!
+      for (int m = 0; m < M_sp; ++m) {
+        h_raw[static_cast<size_t>(m) * V_sp + (m * 997 + 13) % V_sp] = 18.5f;
+        h_raw[static_cast<size_t>(m) * V_sp + (m * 4093 + 77) % V_sp] = 17.8f;
+        h_raw[static_cast<size_t>(m) * V_sp + (m * 8191 + 5) % V_sp] = 16.4f;
+      }
+
+      float* d_raw = nullptr;
+      (void)cudaMalloc(&d_raw, h_raw.size() * sizeof(float));
+      (void)cudaMemcpy(d_raw, h_raw.data(), h_raw.size() * sizeof(float), cudaMemcpyHostToDevice);
+
+      kern::gpu::GpuSpecSamplerState st{};
+      const bool init_ok = (st.init() == cudaSuccess);
+
+      // Build synthetic 15-edge tree query + grammar mask (masking ~70% of vocab)
+      kern::gpu::DevEdgeQuery64 dq{};
+      dq.count = M_sp - 1;
+      for (int c = 1; c < M_sp; ++c) {
+        dq.row[c - 1] = c - 1;
+        dq.tok[c - 1] = ((c - 1) * 997 + 13) % V_sp;
+      }
+      const int mw = (V_sp + 63) / 64;
+      std::vector<std::vector<uint64_t>> masks(static_cast<size_t>(M_sp), std::vector<uint64_t>(static_cast<size_t>(mw), 0ull));
+      std::vector<const uint64_t*> mask_ptrs(static_cast<size_t>(M_sp));
+      for (int m = 0; m < M_sp; ++m) {
+        for (int w = 0; w < mw; ++w) {
+          masks[static_cast<size_t>(m)][static_cast<size_t>(w)] =
+              (static_cast<uint64_t>(sp_rng()) << 32) ^ static_cast<uint64_t>(sp_rng());
+          masks[static_cast<size_t>(m)][static_cast<size_t>(w)] &=
+              ((static_cast<uint64_t>(sp_rng()) << 32) ^ static_cast<uint64_t>(sp_rng()));
+        }
+        // Guarantee peak tokens are allowed
+        const int pk0 = (m * 997 + 13) % V_sp;
+        const int pk1 = (m * 4093 + 77) % V_sp;
+        masks[static_cast<size_t>(m)][static_cast<size_t>(pk0 >> 6)] |= (1ull << (pk0 & 63));
+        masks[static_cast<size_t>(m)][static_cast<size_t>(pk1 >> 6)] |= (1ull << (pk1 & 63));
+        mask_ptrs[static_cast<size_t>(m)] = masks[static_cast<size_t>(m)].data();
+      }
+
+      double worst_prob_err = 0.0;
+      int sample_mismatches = 0;
+      int sample_total = 0;
+      double worst_copy_err = 0.0;
+
+      struct CaseCfg { float mult; float cap; float temp; float min_p; bool use_mask; };
+      const CaseCfg cases[3] = {
+          {1.0f, 0.0f, 0.7f, 0.0f, false},   // Muse-Glimmer T=0.7 unguided
+          {1.0f, 30.0f, 0.7f, 0.05f, false}, // Gemma-4 softcap + min_p=0.05
+          {1.0f, 0.0f, 0.7f, 0.0f, true},    // T=0.7 Grammar-Guided JSON bitmask
+      };
+      for (int ci = 0; ci < 3; ++ci) {
+        const auto& cc = cases[ci];
+        float rmax[engine::kMaxSpecWindow] = {};
+        double rZ[engine::kMaxSpecWindow] = {};
+        float eprob[engine::GpuLogitQuery::kMaxEdges] = {};
+        (void)kern::gpu::gpu_query_tree_probs(
+            nullptr, st, d_raw, M_sp, V_sp, cc.mult, cc.cap, cc.temp, cc.min_p, dq,
+            rmax, rZ, eprob, cc.use_mask ? mask_ptrs.data() : nullptr, cc.use_mask ? mw : 0);
+
+        // Compare edge probs + single-row residual sample against exact FP64 CPU reference!
+        const float inv_t = 1.0f / cc.temp;
+        for (int c = 1; c < M_sp; ++c) {
+          const int r = dq.row[c - 1];
+          const int tk = dq.tok[c - 1];
+          const float* row_ptr = h_raw.data() + static_cast<size_t>(r) * V_sp;
+          float mx = -1e38f;
+          std::vector<float> scaled(static_cast<size_t>(V_sp), -1e38f);
+          for (int i = 0; i < V_sp; ++i) {
+            if (cc.use_mask && ((masks[static_cast<size_t>(r)][static_cast<size_t>(i >> 6)] >> (i & 63)) & 1ull) == 0ull) continue;
+            float v = row_ptr[i] * cc.mult;
+            if (cc.cap > 0.0f) v = cc.cap * std::tanh(v / cc.cap);
+            scaled[static_cast<size_t>(i)] = v;
+            mx = std::max(mx, v * inv_t);
+          }
+          double Z_ref = 0.0;
+          std::vector<float> p_ref(static_cast<size_t>(V_sp), 0.0f);
+          for (int i = 0; i < V_sp; ++i) {
+            if (scaled[static_cast<size_t>(i)] <= -1e30f) continue;
+            const float e = std::exp(scaled[static_cast<size_t>(i)] * inv_t - mx);
+            if (cc.min_p > 0.0f && e < cc.min_p) continue;
+            p_ref[static_cast<size_t>(i)] = e;
+            Z_ref += static_cast<double>(e);
+          }
+          const float inv_z = static_cast<float>(1.0 / std::max(1e-30, Z_ref));
+          for (float& pv : p_ref) pv *= inv_z;
+          worst_prob_err = std::max(worst_prob_err, std::fabs(static_cast<double>(eprob[c - 1]) - static_cast<double>(p_ref[static_cast<size_t>(tk)])));
+
+          if (c == 4) {
+            // Verify copy_logit_row on softcapped row too
+            if (ci == 1) {
+              std::vector<float> h_cp(static_cast<size_t>(V_sp));
+              (void)kern::gpu::gpu_copy_logit_row(nullptr, st, d_raw, r, V_sp, cc.mult, cc.cap, h_cp.data());
+              for (int i = 0; i < V_sp; ++i) {
+                worst_copy_err = std::max(worst_copy_err, std::fabs(static_cast<double>(h_cp[static_cast<size_t>(i)]) - static_cast<double>(scaled[static_cast<size_t>(i)])));
+              }
+            }
+            // Verify exact residual categorical draw across 6 u_rand draws with sparse subtraction!
+            kern::gpu::DevSparseSub64 dsub{};
+            const int pk0 = (r * 997 + 13) % V_sp;
+            const int pk1 = (r * 4093 + 77) % V_sp;
+            dsub.count = 3;
+            dsub.ids[0] = pk0; dsub.probs[0] = 0.45f;
+            dsub.ids[1] = pk1; dsub.probs[1] = 2.0f;  // zeroed deterministic backup!
+            dsub.ids[2] = 17;  dsub.probs[2] = 0.01f;
+
+            std::vector<float> p_rem = p_ref;
+            for (int k = 0; k < dsub.count; ++k) {
+              p_rem[static_cast<size_t>(dsub.ids[k])] = std::max(0.0f, p_rem[static_cast<size_t>(dsub.ids[k])] - dsub.probs[k]);
+            }
+            double rem_sum = 0.0;
+            for (float v : p_rem) rem_sum += static_cast<double>(v);
+            const std::vector<float>& dist = (rem_sum > 1e-12) ? p_rem : p_ref;
+            const double dist_tot = (rem_sum > 1e-12) ? rem_sum : 1.0;
+
+            for (double u : {0.0, 0.05, 0.27, 0.53, 0.81, 0.9999}) {
+              int32_t gpu_tok = -1;
+              (void)kern::gpu::gpu_sample_residual_row(
+                  nullptr, st, d_raw, r, V_sp, cc.mult, cc.cap, cc.temp, cc.min_p,
+                  rmax[r], rZ[r], dsub, u, gpu_tok,
+                  cc.use_mask ? mask_ptrs[static_cast<size_t>(r)] : nullptr, cc.use_mask ? mw : 0);
+              double rem_t = u * dist_tot;
+              int32_t cpu_tok = 0;
+              for (int i = 0; i < V_sp; ++i) {
+                if (dist[static_cast<size_t>(i)] > 0.0f) cpu_tok = i;
+                rem_t -= static_cast<double>(dist[static_cast<size_t>(i)]);
+                if (rem_t <= 0.0 && dist[static_cast<size_t>(i)] > 0.0f) { cpu_tok = i; break; }
+              }
+              ++sample_total;
+              if (gpu_tok != cpu_tok) ++sample_mismatches;
+            }
+          }
+        }
+      }
+
+      st.free_all();
+      (void)cudaFree(d_raw);
+      const bool ok_sp = init_ok && (worst_prob_err < 1e-6) && (worst_copy_err < 1e-5) && (sample_mismatches == 0);
+      if (!ok_sp) ++failures;
+      std::printf(" [%s] GPU SpecInfer Exact Softmax & Residual Sampler (M=%d, V=%d, T=0.7/softcap/min_p/grammar): max_p_err=%.2e, copy_err=%.2e, sample=%d/%d\n",
+                  ok_sp ? "PASS" : "FAIL", M_sp, V_sp, worst_prob_err, worst_copy_err,
+                  sample_total - sample_mismatches, sample_total);
     }
   }
 

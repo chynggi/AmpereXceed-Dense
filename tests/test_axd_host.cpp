@@ -789,16 +789,16 @@ void test_v051_planner_wddm_and_ampere() {
              "Non-FITQ spill disables scalar CPU AVX2 offload & GeGLU gate router, routing offload to PCIe DMA only");
   AXD_EXPECT(sp_vtq_spill.host_pinned_dma_bytes > 0, "Non-FITQ spill routes overflow FFN slices to PCIe DMA");
 
-  // 4) Non-multiple-of-128 n_ff throws cleanly instead of silently mis-slicing
+  // 4) Non-multiple-of-128 n_ff is handled cleanly via atomic unsplit placement (never silently mis-slicing)
   auto bad_spec = muse_fitq;
   bad_spec.layers[0].n_ff = 1000;
-  bool threw_bad_nff = false;
-  try {
-    (void)axd::plan::build_split_plan(bad_spec, hw_3090, po);
-  } catch (const std::exception&) {
-    threw_bad_nff = true;
-  }
-  AXD_EXPECT(threw_bad_nff, "build_split_plan rejects n_ff % 128 != 0");
+  const auto pl_odd_nff = axd::plan::build_split_plan(bad_spec, hw_3090, po);
+  const auto& lp0 = pl_odd_nff.layers[0];
+  const int nz_parts = (lp0.vram_neurons() > 0 ? 1 : 0) + (lp0.dma_neurons() > 0 ? 1 : 0) + (lp0.cpu_neurons() > 0 ? 1 : 0);
+  AXD_EXPECT(pl_odd_nff.layers.size() == bad_spec.layers.size() &&
+                 lp0.vram_neurons_override >= 0 && nz_parts == 1 &&
+                 (lp0.vram_neurons() + lp0.dma_neurons() + lp0.cpu_neurons()) == 1000,
+             "build_split_plan handles non-128 n_ff atomically without mis-slicing");
 
   std::printf(" [PASS] v0.5.1 WDDM Single-Deduction Planner, Vision Reserve, Non-FITQ Spill & Alignment Guard\n");
 }
@@ -1407,6 +1407,472 @@ void test_v051_platform_utf8_and_mapped_file() {
   std::printf(" [PASS] v0.5.1 Platform UTF-8 Paths, MappedFile tiny-file advise_willneed & env_utf8\n");
 }
 
+void test_dense_multimodel_rope_and_presets() {
+  // 1) Gemma 4 12B preset matches live google/gemma-4-12B-it config (num_global_key_value_heads=1, ctx=262144)
+  const auto g12 = axd::model::make_preset_spec("gemma4-12b");
+  AXD_EXPECT(g12.ctx_train == 262144, "gemma4-12b preset ctx_train == 262144");
+  AXD_EXPECT(g12.layers.size() == 48 && g12.layers[0].n_head_kv == 8 && g12.layers[5].n_head_kv == 1,
+             "gemma4-12b preset uses 8 SWA KV heads and 1 Global KV head");
+
+  // 2) Llama-3.3-70B preset populates Llama-3 smoothstep RoPE scaling (factor=8.0, low=1, high=4, orig=8192)
+  const auto l70 = axd::model::make_preset_spec("llama3-70b");
+  AXD_EXPECT(l70.layers.size() == 80 && std::fabs(l70.layers[0].rope_llama3_factor - 8.0f) < 1e-6f &&
+                 l70.layers[0].rope_llama3_orig_ctx == 8192,
+             "llama3-70b preset configures Llama-3 smoothstep RoPE scaling");
+
+  // 3) GoldenCpuReference applies Llama-3 smoothstep RoPE scaling (strictly diverges from unscaled factor=1.0)
+  auto syn_unscaled = axd::ref::make_synthetic_gemma4_fitq(
+      2, 128, 256, 64, static_cast<uint32_t>(vx::GgmlType::FITQ_T4), 4, /*use_gpu_encoder=*/false);
+  for (auto& ls : syn_unscaled.spec.layers) {
+    ls.rope_base = 500000.0f;
+    ls.rope_proportional = false;
+    ls.rope_dim = ls.head_dim;
+    ls.rope_llama3_factor = 1.0f;
+  }
+  auto syn_scaled = syn_unscaled;
+  for (auto& ls : syn_scaled.spec.layers) {
+    ls.rope_llama3_factor = 8.0f;
+    ls.rope_llama3_low_freq = 1.0f;
+    ls.rope_llama3_high_freq = 4.0f;
+    ls.rope_llama3_orig_ctx = 8192;
+  }
+  axd::ref::GoldenCpuReference ref_unscaled(syn_unscaled, 32, false);
+  axd::ref::GoldenCpuReference ref_scaled(syn_scaled, 32, false);
+  std::vector<float> lg_u(64, 0.0f), lg_s(64, 0.0f);
+  for (int32_t tok : {1, 7, 13, 21}) {
+    ref_unscaled.forward_token(tok, lg_u.data());
+    ref_scaled.forward_token(tok, lg_s.data());
+  }
+  float max_diff = 0.0f;
+  for (int i = 0; i < 64; ++i) {
+    AXD_EXPECT(std::isfinite(lg_s[static_cast<size_t>(i)]), "Llama-3 RoPE scaled logits are finite");
+    max_diff = std::max(max_diff, std::fabs(lg_u[static_cast<size_t>(i)] - lg_s[static_cast<size_t>(i)]));
+  }
+  AXD_EXPECT(max_diff > 1e-4f, "Llama-3 smoothstep RoPE scaling alters attention logits vs unscaled RoPE");
+
+  // 4) Qwen3 non-thinking vs thinking chat format & Llama-3 chat format
+  axd::server::ChatMessage um;
+  um.role = "user";
+  um.content = "Hello";
+  const std::string q_nothink = axd::server::format_chat_messages(axd::model::Family::Qwen, {um}, false);
+  const std::string q_think = axd::server::format_chat_messages(axd::model::Family::Qwen, {um}, true);
+  AXD_EXPECT(q_nothink.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"),
+             "Qwen3 non-thinking template emits empty <think> block");
+  AXD_EXPECT(q_think.ends_with("<|im_start|>assistant\n"),
+             "Qwen3 thinking template ends with <|im_start|>assistant\\n");
+  const std::string l_fmt = axd::server::format_chat_messages(axd::model::Family::Llama, {um}, false);
+  AXD_EXPECT(l_fmt.find("<|start_header_id|>user<|end_header_id|>\n\nHello<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n") != std::string::npos,
+             "Llama-3.3 chat template matches official header/eot_id format");
+
+  std::printf(" [PASS] Multi-Model Dense Presets (Gemma4-12B, Llama-3.3-70B), Llama-3 RoPE Scaling & Qwen3/Llama3 Chat Templates\n");
+}
+
+void test_universal_ggml_kquant_dequant() {
+  using vx::GgmlType;
+  const uint32_t new_types[] = {
+      static_cast<uint32_t>(GgmlType::Q4_1),   static_cast<uint32_t>(GgmlType::Q5_0),
+      static_cast<uint32_t>(GgmlType::Q5_1),   static_cast<uint32_t>(GgmlType::Q2_K),
+      static_cast<uint32_t>(GgmlType::Q3_K),   static_cast<uint32_t>(GgmlType::Q4_K),
+      static_cast<uint32_t>(GgmlType::Q5_K),   static_cast<uint32_t>(GgmlType::Q6_K),
+      static_cast<uint32_t>(GgmlType::IQ4_NL), static_cast<uint32_t>(GgmlType::IQ4_XS),
+  };
+  for (uint32_t tp : new_types) {
+    AXD_EXPECT(vx::quant::can_dequant_type(tp), "can_dequant_type supports all 10 new GGML formats");
+  }
+
+  auto put_f16 = [](uint8_t* p, float v) {
+    const uint16_t h = vx::quant::fp32_to_fp16(v);
+    p[0] = static_cast<uint8_t>(h & 0xFFu);
+    p[1] = static_cast<uint8_t>(h >> 8);
+  };
+
+  // 1) Q4_1: d=0.5, m=-1.0, qs[j] = (lo=3, hi=10) -> lo: 3*0.5-1 = 0.5, hi: 10*0.5-1 = 4.0
+  {
+    uint8_t blk[20] = {};
+    put_f16(blk, 0.5f);
+    put_f16(blk + 2, -1.0f);
+    for (int j = 0; j < 16; ++j) blk[4 + j] = static_cast<uint8_t>(3u | (10u << 4));
+    float y[32] = {};
+    vx::quant::dequant_row(static_cast<uint32_t>(GgmlType::Q4_1), blk, 32, y);
+    AXD_EXPECT(std::fabs(y[0] - 0.5f) < 1e-5f && std::fabs(y[16] - 4.0f) < 1e-5f, "Q4_1 golden vector exact");
+  }
+
+  // 2) Q5_0: d=0.25, qh=0x00010001 (bit 0 and bit 16 set), qs[0] = (lo=5, hi=2) -> lo=(5+16-16)*0.25=1.25, hi=(2+16-16)*0.25=0.5
+  {
+    uint8_t blk[22] = {};
+    put_f16(blk, 0.25f);
+    blk[2] = 0x01u; blk[4] = 0x01u;
+    blk[6] = static_cast<uint8_t>(5u | (2u << 4));
+    blk[7] = static_cast<uint8_t>(4u | (1u << 4));  // high bit 0 -> (4-16)*0.25=-3.0, (1-16)*0.25=-3.75
+    float y[32] = {};
+    vx::quant::dequant_row(static_cast<uint32_t>(GgmlType::Q5_0), blk, 32, y);
+    AXD_EXPECT(std::fabs(y[0] - 1.25f) < 1e-5f && std::fabs(y[16] - 0.5f) < 1e-5f &&
+                   std::fabs(y[1] - (-3.0f)) < 1e-5f && std::fabs(y[17] - (-3.75f)) < 1e-5f,
+               "Q5_0 golden vector exact");
+  }
+
+  // 3) Q5_1: d=0.5, m=2.0, qh=0x00010001, qs[0]=(lo=1, hi=3) -> lo=17*0.5+2=10.5, hi=19*0.5+2=11.5
+  {
+    uint8_t blk[24] = {};
+    put_f16(blk, 0.5f);
+    put_f16(blk + 2, 2.0f);
+    blk[4] = 0x01u; blk[6] = 0x01u;
+    blk[8] = static_cast<uint8_t>(1u | (3u << 4));
+    float y[32] = {};
+    vx::quant::dequant_row(static_cast<uint32_t>(GgmlType::Q5_1), blk, 32, y);
+    AXD_EXPECT(std::fabs(y[0] - 10.5f) < 1e-5f && std::fabs(y[16] - 11.5f) < 1e-5f, "Q5_1 golden vector exact");
+  }
+
+  // 4) Q2_K: d=0.5, dmin=0.25, scales[0]=(sc=3, m=2), qs[0]=0b11_10_01_00
+  //    e=0: (0.5*3)*0 - (0.25*2) = -0.5; e=32 (j=1, shift=2, scales[2]=(sc=4, m=1)): (0.5*4)*1 - 0.25 = 1.75
+  {
+    uint8_t blk[84] = {};
+    blk[0] = static_cast<uint8_t>(3u | (2u << 4));
+    blk[2] = static_cast<uint8_t>(4u | (1u << 4));
+    blk[16] = 0xE4u;  // bits: 00, 01, 10, 11
+    put_f16(blk + 80, 0.5f);
+    put_f16(blk + 82, 0.25f);
+    float y[256] = {};
+    vx::quant::dequant_row(static_cast<uint32_t>(GgmlType::Q2_K), blk, 256, y);
+    AXD_EXPECT(std::fabs(y[0] - (-0.5f)) < 1e-5f && std::fabs(y[32] - 1.75f) < 1e-5f, "Q2_K golden vector exact");
+  }
+
+  // 5) Q3_K: d=0.25, is=0 -> sc=34 (+2), is=8 -> sc=30 (-2), hm[0]=0x01 (sub=0 bit set -> +0; sub=4 bit 0 -> -4)
+  //    qs[0] & 3 = 3 -> e=0: 0.25 * 2 * 3 = 1.5; qs[32] & 3 = 1 -> e=128: 0.25 * (-2) * (1 - 4) = +1.5
+  {
+    uint8_t blk[110] = {};
+    blk[0] = 0x01u;
+    blk[32] = 0x03u;
+    blk[64] = 0x01u;
+    // is=0: low4=2, hi2=2 (34 = 0b10_0010); is=8: low4=14, hi2=1 (30 = 0b01_1110)
+    blk[96] = static_cast<uint8_t>(2u | (14u << 4));
+    blk[104] = static_cast<uint8_t>(2u | (1u << 4));
+    put_f16(blk + 108, 0.25f);
+    float y[256] = {};
+    vx::quant::dequant_row(static_cast<uint32_t>(GgmlType::Q3_K), blk, 256, y);
+    AXD_EXPECT(std::fabs(y[0] - 1.5f) < 1e-5f && std::fabs(y[128] - 1.5f) < 1e-5f, "Q3_K golden vector exact");
+  }
+
+  // 6) Q4_K: d=0.5, dmin=0.25, sc[0]=4, sc[4]=2 (is=0: s=4, m=2), sc[1]=6, sc[5]=1 (is=1: s=6, m=1)
+  //    qs[0] = (lo=5, hi=3) -> e=0: 0.5*4*5 - 0.25*2 = 9.5; e=32: 0.5*6*3 - 0.25*1 = 8.75
+  {
+    uint8_t blk[144] = {};
+    put_f16(blk, 0.5f);
+    put_f16(blk + 2, 0.25f);
+    blk[4] = 4u; blk[8] = 2u;
+    blk[5] = 6u; blk[9] = 1u;
+    blk[16] = static_cast<uint8_t>(5u | (3u << 4));
+    float y[256] = {};
+    vx::quant::dequant_row(static_cast<uint32_t>(GgmlType::Q4_K), blk, 256, y);
+    AXD_EXPECT(std::fabs(y[0] - 9.5f) < 1e-5f && std::fabs(y[32] - 8.75f) < 1e-5f, "Q4_K golden vector exact");
+  }
+
+  // 7) Q5_K: d=0.5, dmin=0.25, is=0 (s=2, m=4), qh[0]=0x03 (bits 0 and 1 set), ql[0]=(lo=1, hi=2)
+  //    is=1 (s=3, m=0) -> e=0: 0.5*2*(1+16) - 0.25*4 = 16.0; e=32: 0.5*3*(2+16) - 0 = 27.0
+  {
+    uint8_t blk[176] = {};
+    put_f16(blk, 0.5f);
+    put_f16(blk + 2, 0.25f);
+    blk[4] = 2u; blk[8] = 4u;
+    blk[5] = 3u; blk[9] = 0u;
+    blk[16] = 0x03u;
+    blk[48] = static_cast<uint8_t>(1u | (2u << 4));
+    float y[256] = {};
+    vx::quant::dequant_row(static_cast<uint32_t>(GgmlType::Q5_K), blk, 256, y);
+    AXD_EXPECT(std::fabs(y[0] - 16.0f) < 1e-5f && std::fabs(y[32] - 27.0f) < 1e-5f, "Q5_K golden vector exact");
+  }
+
+  // 8) Q6_K: d=0.5, sc[0]=3, sc[4]=-2, ql[0]=(lo=4, hi=2), qh[0]=(q1_hi=2 -> 36-32=+4; q3_hi=1 -> 18-32=-14)
+  //    e=0: 0.5 * 3 * 4 = 6.0; e=64: 0.5 * (-2) * (-14) = 14.0
+  {
+    uint8_t blk[210] = {};
+    blk[0] = static_cast<uint8_t>(4u | (2u << 4));
+    blk[128] = static_cast<uint8_t>(2u | (1u << 4));
+    blk[192] = static_cast<uint8_t>(3);
+    blk[196] = static_cast<uint8_t>(static_cast<int8_t>(-2));
+    put_f16(blk + 208, 0.5f);
+    float y[256] = {};
+    vx::quant::dequant_row(static_cast<uint32_t>(GgmlType::Q6_K), blk, 256, y);
+    AXD_EXPECT(std::fabs(y[0] - 6.0f) < 1e-5f && std::fabs(y[64] - 14.0f) < 1e-5f, "Q6_K golden vector exact");
+  }
+
+  // 9) IQ4_NL: d=0.25, qs[0]=(lo=0 -> -127, hi=15 -> +113)
+  {
+    uint8_t blk[18] = {};
+    put_f16(blk, 0.25f);
+    blk[2] = static_cast<uint8_t>(0u | (15u << 4));
+    float y[32] = {};
+    vx::quant::dequant_row(static_cast<uint32_t>(GgmlType::IQ4_NL), blk, 32, y);
+    AXD_EXPECT(std::fabs(y[0] - (-127.0f * 0.25f)) < 1e-4f && std::fabs(y[16] - (113.0f * 0.25f)) < 1e-4f,
+               "IQ4_NL golden vector exact");
+  }
+
+  // 10) IQ4_XS: d=0.125, ib=0 ls=34 (dl=+0.25), qs[0]=(lo=8 -> +1, hi=7 -> -10)
+  {
+    uint8_t blk[136] = {};
+    put_f16(blk, 0.125f);
+    blk[2] = 0x02u;  // sh bits 0..1 = 2 -> 32
+    blk[4] = 0x02u;  // sl low4 = 2 -> ls = 34
+    blk[8] = static_cast<uint8_t>(8u | (7u << 4));
+    float y[256] = {};
+    vx::quant::dequant_row(static_cast<uint32_t>(GgmlType::IQ4_XS), blk, 256, y);
+    AXD_EXPECT(std::fabs(y[0] - 0.25f) < 1e-5f && std::fabs(y[16] - (-2.5f)) < 1e-5f, "IQ4_XS golden vector exact");
+  }
+
+  std::printf(" [PASS] Universal GGML K-Quant / Legacy / IQ4 Host Dequant Golden Vectors (10 formats)\n");
+}
+
+void test_universal_rope_templates_and_think_parser() {
+  // 1) RoPE scaling variants: Linear, YaRN, LongRoPE
+  {
+    axd::model::LayerSpec ls;
+    ls.head_dim = 64;
+    ls.rope_dim = 64;
+    ls.rope_base = 10000.0f;
+    ls.rope_scaling_kind = axd::model::RopeScalingKind::Linear;
+    ls.rope_llama3_factor = 4.0f;
+    std::vector<float> inv;
+    float mscale = 0.0f;
+    axd::model::compute_rope_inv_freq(ls, 2048, inv, mscale);
+    AXD_EXPECT(inv.size() == 32 && std::fabs(inv[0] - 0.25f) < 1e-6f && std::fabs(mscale - 1.0f) < 1e-6f,
+               "Linear RoPE divides base inv_freq by factor");
+
+    ls.rope_scaling_kind = axd::model::RopeScalingKind::YaRN;
+    ls.rope_llama3_factor = 4.0f;
+    ls.rope_llama3_orig_ctx = 8192;
+    ls.rope_yarn_beta_fast = 32.0f;
+    ls.rope_yarn_beta_slow = 1.0f;
+    axd::model::compute_rope_inv_freq(ls, 16384, inv, mscale);
+    const float exp_ms = 0.1f * std::log(4.0f) + 1.0f;
+    AXD_EXPECT(inv.size() == 32 && std::fabs(mscale - exp_ms) < 1e-5f &&
+                   std::fabs(inv[0] - 1.0f) < 1e-5f && inv[31] < 0.0005f,
+               "YaRN RoPE preserves high freq, scales low freq, and computes exact mscale");
+
+    ls.rope_scaling_kind = axd::model::RopeScalingKind::LongRoPE;
+    ls.rope_llama3_factor = 32.0f;
+    ls.rope_llama3_orig_ctx = 4096;
+    ls.rope_short_factor.assign(32, 1.5f);
+    ls.rope_long_factor.assign(32, 8.0f);
+    std::vector<float> inv_s, inv_l;
+    float ms_s = 0.0f, ms_l = 0.0f;
+    axd::model::compute_rope_inv_freq(ls, 2048, inv_s, ms_s);
+    axd::model::compute_rope_inv_freq(ls, 16384, inv_l, ms_l);
+    AXD_EXPECT(std::fabs(inv_s[0] - (1.0f / 1.5f)) < 1e-5f && std::fabs(inv_l[0] - 0.125f) < 1e-5f && ms_l > 1.1f,
+               "LongRoPE applies short_factor/long_factor and attention scaling factor");
+  }
+
+  // 2) Jinja chat template auto-detection + rendering for Mistral / Phi3 / DeepSeek / Exaone
+  {
+    using axd::model::ChatTemplateKind;
+    AXD_EXPECT(axd::model::detect_chat_template_from_jinja("{% for m in messages %}[INST] {{ m.content }} [/INST]{% endfor %}") ==
+                   ChatTemplateKind::MistralInst,
+               "detect_chat_template_from_jinja detects Mistral [INST]");
+    AXD_EXPECT(axd::model::detect_chat_template_from_jinja("<|user|>\n{{ m.content }}<|end|>\n<|assistant|>\n") ==
+                   ChatTemplateKind::Phi3,
+               "detect_chat_template_from_jinja detects Phi-3");
+    AXD_EXPECT(axd::model::detect_chat_template_from_jinja("[|user|]{{ m.content }}[|endofturn|][|assistant|]") ==
+                   ChatTemplateKind::Exaone,
+               "detect_chat_template_from_jinja detects EXAONE");
+
+    axd::server::ChatMessage sys{"system", "Be brief.", "", "", "", {}, {}};
+    axd::server::ChatMessage usr{"user", "Hi", "", "", "", {}, {}};
+    axd::server::ChatFormatOptions opts;
+    opts.template_hint = ChatTemplateKind::MistralInst;
+    const std::string m_out = axd::server::format_chat_messages(axd::model::Family::GenericDense, {sys, usr}, opts);
+    AXD_EXPECT(m_out == "[INST] Be brief.\n\nHi [/INST]", "MistralInst template formats system+user cleanly");
+
+    opts.template_hint = ChatTemplateKind::Phi3;
+    const std::string p_out = axd::server::format_chat_messages(axd::model::Family::GenericDense, {usr}, opts);
+    AXD_EXPECT(p_out == "<|user|>\nHi<|end|>\n<|assistant|>\n", "Phi3 template matches official format");
+
+    opts.template_hint = ChatTemplateKind::Exaone;
+    const std::string e_out = axd::server::format_chat_messages(axd::model::Family::GenericDense, {usr}, opts);
+    AXD_EXPECT(e_out == "[|user|]Hi[|endofturn|]\n[|assistant|]", "EXAONE template matches official format");
+  }
+
+  // 3) ThinkTagStreamParser: partial tag boundaries, <thought> support, and non-think HTML passthrough
+  {
+    axd::server::ThinkTagStreamParser tp(false);
+    std::string reas, cont, r, c;
+    const std::vector<std::string> chunks = {"<thi", "nk>\nstep ", "1</th", "ink>\n\nAnswer: <th>ok</th>"};
+    for (const auto& ch : chunks) {
+      tp.push(ch, r, c);
+      reas += r;
+      cont += c;
+    }
+    tp.finish(r, c);
+    reas += r;
+    cont += c;
+    AXD_EXPECT(reas == "step 1" && cont == "Answer: <th>ok</th>",
+               "ThinkTagStreamParser splits <think> across partial token chunks without mangling HTML <th>");
+
+    axd::server::ThinkTagStreamParser tp2(false);
+    reas.clear(); cont.clear();
+    tp2.push("<thou", r, c); reas += r; cont += c;
+    tp2.push("ght>plan</thou", r, c); reas += r; cont += c;
+    tp2.push("ght>\nDone", r, c); reas += r; cont += c;
+    tp2.finish(r, c); reas += r; cont += c;
+    AXD_EXPECT(reas == "plan" && cont == "Done", "ThinkTagStreamParser handles <thought>...</thought>");
+
+    // Special-token `<think>` / `</think>` (CONTROL type, as in Qwen3/DeepSeek) must NOT be stripped by skip_special!
+    axd::tok::VocabConfig tvc;
+    tvc.model = "gpt2";
+    tvc.tokens = {"<think>", "</think>", "step", "42"};
+    tvc.types = {3, 3, 1, 1};  // 3 = CONTROL (special)
+    axd::tok::Tokenizer ttok(tvc);
+    const auto tids = axd::server::ThinkSpecialIds::resolve(ttok);
+    AXD_EXPECT(tids.think_open == 0 && tids.think_close == 1, "ThinkSpecialIds resolves special <think> / </think>");
+    axd::server::ThinkTagStreamParser tp3(false);
+    axd::tok::StreamDecoder tdec(ttok);
+    reas.clear(); cont.clear();
+    for (int32_t id : {0, 2, 1, 3}) {
+      tp3.push_token(id, tids, tdec, r, c);
+      reas += r; cont += c;
+    }
+    const std::string rem3 = tdec.flush();
+    if (!rem3.empty()) { tp3.push(rem3, r, c); reas += r; cont += c; }
+    tp3.finish(r, c); reas += r; cont += c;
+    AXD_EXPECT(reas == "step" && cont == "42",
+               "ThinkTagStreamParser intercepts special/control <think> & </think> tokens");
+  }
+
+  // 4) LayerNorm + non-gated GELU + biases + head_dim=80 + non-128 n_ff=200 GoldenCpuReference & Planner
+  {
+    axd::ref::RawDenseWeights rw;
+    auto& sp = rw.spec;
+    sp.name = "synthetic-layernorm-d80";
+    sp.family = axd::model::Family::GenericDense;
+    sp.act = axd::model::ActKind::GELU;
+    sp.norm_kind = axd::model::NormKind::LayerNorm;
+    sp.n_layer = 1;
+    sp.n_embd = 160;
+    sp.n_vocab = 64;
+    sp.rms_eps = 1e-5f;
+    sp.embd_type = static_cast<uint32_t>(vx::GgmlType::F32);
+    sp.head_type = static_cast<uint32_t>(vx::GgmlType::F32);
+    sp.attn_type = static_cast<uint32_t>(vx::GgmlType::F32);
+    sp.ffn_type = static_cast<uint32_t>(vx::GgmlType::F32);
+
+    axd::model::LayerSpec ls;
+    ls.layer_idx = 0;
+    ls.n_head = 2;
+    ls.n_head_kv = 2;
+    ls.head_dim = 80;
+    ls.rope_dim = 80;
+    ls.rope_base = 10000.0f;
+    ls.rope_scaling_kind = axd::model::RopeScalingKind::YaRN;
+    ls.rope_llama3_factor = 2.0f;
+    ls.rope_llama3_orig_ctx = 4096;
+    ls.n_ff = 200;  // non-128 multiple!
+    ls.has_ffn_gate = false;
+    ls.has_qkv_bias = true;
+    ls.has_o_bias = true;
+    ls.has_ffn_bias = true;
+    ls.has_norm_bias = true;
+    ls.layer_attn_type = sp.attn_type;
+    ls.layer_ffn_type = sp.ffn_type;
+    sp.layers.push_back(ls);
+
+    std::mt19937 rng(9911);
+    std::normal_distribution<float> nd(0.0f, 0.08f);
+    auto fill_f32_bytes = [&](int rows, int cols) {
+      axd::ref::RawTensor t;
+      t.type = static_cast<uint32_t>(vx::GgmlType::F32);
+      t.nrows = rows;
+      t.ncols = cols;
+      t.owned.resize(static_cast<size_t>(rows) * cols * sizeof(float));
+      auto* fp = reinterpret_cast<float*>(t.owned.data());
+      for (int i = 0; i < rows * cols; ++i) fp[i] = nd(rng);
+      return t;
+    };
+    auto fill_vec = [&](int n, float bias_val) {
+      std::vector<float> v(static_cast<size_t>(n));
+      for (int i = 0; i < n; ++i) v[static_cast<size_t>(i)] = bias_val + nd(rng) * 0.1f;
+      return v;
+    };
+
+    rw.token_embd = fill_f32_bytes(sp.n_vocab, sp.n_embd);
+    rw.output_norm = fill_vec(sp.n_embd, 1.0f);
+    rw.output_norm_bias = fill_vec(sp.n_embd, 0.05f);
+    rw.output_head = fill_f32_bytes(sp.n_vocab, sp.n_embd);
+
+    axd::ref::RawLayerWeights lw;
+    lw.attn_norm = fill_vec(sp.n_embd, 1.0f);
+    lw.attn_norm_bias = fill_vec(sp.n_embd, -0.03f);
+    lw.ffn_norm = fill_vec(sp.n_embd, 1.0f);
+    lw.ffn_norm_bias = fill_vec(sp.n_embd, 0.04f);
+    lw.wq = fill_f32_bytes(ls.q_dim(), sp.n_embd);
+    lw.wk = fill_f32_bytes(ls.kv_dim(), sp.n_embd);
+    lw.wv = fill_f32_bytes(ls.kv_dim(), sp.n_embd);
+    lw.wo = fill_f32_bytes(sp.n_embd, ls.q_dim());
+    lw.bq = fill_vec(ls.q_dim(), 0.01f);
+    lw.bk = fill_vec(ls.kv_dim(), -0.01f);
+    lw.bv = fill_vec(ls.kv_dim(), 0.02f);
+    lw.bo = fill_vec(sp.n_embd, 0.03f);
+    lw.ffn_up = fill_f32_bytes(ls.n_ff, sp.n_embd);
+    lw.ffn_down = fill_f32_bytes(sp.n_embd, ls.n_ff);
+    lw.b_ffn_up = fill_vec(ls.n_ff, 0.02f);
+    lw.b_ffn_down = fill_vec(sp.n_embd, -0.02f);
+    rw.layers.push_back(std::move(lw));
+
+    axd::ref::GoldenCpuReference ref(rw, 16, false);
+    std::vector<float> logits(static_cast<size_t>(sp.n_vocab), 0.0f);
+    ref.forward_token(5, logits.data());
+    ref.forward_token(12, logits.data());
+    bool all_fin = true;
+    float spread = 0.0f;
+    for (float v : logits) {
+      if (!std::isfinite(v)) all_fin = false;
+      spread = std::max(spread, std::fabs(v - logits[0]));
+    }
+    AXD_EXPECT(all_fin && spread > 1e-4f, "LayerNorm + non-gated GELU + biases + head_dim=80 GoldenCpuReference valid");
+
+    // Planner must cleanly handle non-128 n_ff=200 (atomic VRAM override) and K-quant 256-neuron split alignment!
+    sp.bytes_embd = rw.token_embd.owned.size();
+    sp.bytes_head = rw.output_head.owned.size();
+    sp.bytes_norms = static_cast<uint64_t>(sp.n_embd) * 8u;
+    const auto& l0 = rw.layers[0];
+    const uint64_t a0 = l0.wq.owned.size() + l0.wk.owned.size() + l0.wv.owned.size() + l0.wo.owned.size();
+    const uint64_t f0 = l0.ffn_up.owned.size() + l0.ffn_down.owned.size();
+    sp.layer_attn_bytes = {a0};
+    sp.layer_ffn_bytes = {f0};
+    sp.bytes_attn_total = a0;
+    sp.bytes_ffn_total = f0;
+
+    axd::plan::HardwareEnvelope hw;
+    hw.vram_total_bytes = 12ull << 30;
+    hw.vram_free_bytes = 8ull << 30;
+    hw.host_ram_avail_bytes = 32ull << 30;
+    hw.pcie_h2d_bw_gbs = 12.0;
+    hw.cpu_avx2_bw_gbs = 25.0;
+    axd::plan::PlanOptions popts;
+    popts.max_context = 256;
+    const auto pl_atomic = axd::plan::build_split_plan(sp, hw, popts);
+    AXD_EXPECT(pl_atomic.layers.size() == 1 && pl_atomic.layers[0].vram_neurons() == 200 &&
+                   pl_atomic.vram_cpu_gate_router_bytes == 0,
+               "Planner handles non-128 n_ff=200 cleanly via atomic override");
+
+    axd::model::DenseModelSpec kq_spec = axd::model::make_preset_spec(
+        "llama3-70b", static_cast<uint32_t>(vx::GgmlType::Q4_K), static_cast<uint32_t>(vx::GgmlType::Q4_K));
+    for (auto& kls : kq_spec.layers) {
+      kls.ffn_down_type = static_cast<uint32_t>(vx::GgmlType::Q6_K);
+      kls.ffn_gate_type = static_cast<uint32_t>(vx::GgmlType::Q4_K);
+      kls.ffn_up_type = static_cast<uint32_t>(vx::GgmlType::Q4_K);
+    }
+    hw.vram_free_bytes = 3ull << 30;  // Force hybrid split across VRAM / DMA / CPU
+    const auto pl_kq = axd::plan::build_split_plan(kq_spec, hw, popts);
+    bool aligned256 = true;
+    for (const auto& lp : pl_kq.layers) {
+      if ((lp.vram_neurons() % 256) != 0 || (lp.dma_neurons() % 256) != 0 || (lp.cpu_neurons() % 256) != 0) {
+        aligned256 = false;
+      }
+    }
+    AXD_EXPECT(aligned256, "Planner enforces 256-neuron split alignment for K-quant Q6_K ffn_down");
+  }
+
+  std::printf(" [PASS] Universal RoPE (Linear/YaRN/LongRoPE), Multi-Family Templates, ThinkTagStreamParser, LayerNorm & Planner\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1426,6 +1892,9 @@ int main() {
     test_v051_quant_and_ref_regression();
     test_v051_tokenizer_and_json_schema_regression();
     test_v051_platform_utf8_and_mapped_file();
+    test_dense_multimodel_rope_and_presets();
+    test_universal_ggml_kquant_dequant();
+    test_universal_rope_templates_and_think_parser();
 #if defined(AXD_HAVE_CUDA)
     test_specinfer_multibranch_unbiasedness();
     test_adaptive_relax_recycling_and_grammar_jump();

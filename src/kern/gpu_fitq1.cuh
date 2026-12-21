@@ -49,6 +49,15 @@ struct Fitq1ActScratch {
   float* y_tmp = nullptr;       // [max_rows, max_M] (used when rot_out > 1 && add_to_y, or split staging)
 };
 
+// Multi-segment row-partitioned output descriptor for fused projections (e.g. [wq; wk; wv; wgate] or [gate; up]).
+// Segment s owns output rows [start_s, end_row[s]) where start_s = (s == 0 ? 0 : end_row[s-1]), written to y[s] with stride ldy[s].
+struct Fitq1OutSeg4 {
+  float* y[4] = {nullptr, nullptr, nullptr, nullptr};
+  int end_row[4] = {0, 0, 0, 0};
+  int ldy[4] = {0, 0, 0, 0};
+  int nseg = 0;
+};
+
 // ---- Input Rotation + A8 Quantization / Exact FP32 Rotation ----
 
 // Computes x_rot = R_in(x) (with optional fused clamped_relu2), then A8-quantizes into (x_i8, x_scale, x_sum).
@@ -57,6 +66,49 @@ void launch_m5_fitq1_rot_a8(const float* x, const uint32_t* sign_in, int R, int 
                             bool apply_relu2, float clamp_c,
                             int8_t* x_i8_out, float* x_scale_out, int32_t* x_sum_out,
                             float* f32_tmp, cudaStream_t s);
+
+// Fused SwiGLU / GeGLU activation + Input Rotation R_in(act(gate) * up) + A8 quantization in ONE launch!
+// Eliminates intermediate global GLU buffer write/read; supports `f32_tmp == gate` or `f32_tmp == up` safely.
+void launch_m5_fitq1_glu_rot_a8(const float* gate, const float* up, const uint32_t* sign_in,
+                                int R, int K, int rot_in, bool is_geglu,
+                                int8_t* x_i8_out, float* x_scale_out, int32_t* x_sum_out,
+                                float* f32_tmp, cudaStream_t s);
+
+// Fused RMSNorm + Input Rotation R_in(rmsnorm(x)) + A8 quantization in ONE 0-SMEM register-resident launch!
+// Eliminates global `x_norm` write/read + 26 KiB SMEM staging for `rot_in == 512 && K <= 8192 && (K & 511) == 0`.
+// Optional `x_norm_out` writes normalized floats if non-null; returns true if fused natively.
+bool launch_m5_fitq1_rmsnorm_rot_a8(const float* x, const float* norm_w, float rms_eps, bool add_unit_offset,
+                                    const uint32_t* sign_in, int R, int K, int rot_in,
+                                    int8_t* x_i8_out, float* x_scale_out, int32_t* x_sum_out,
+                                    float* x_norm_out, cudaStream_t s);
+
+// Fused Sigmoid Attention Gate `x * sigmoid(gate)` + Input Rotation R_in + A8 quantization in ONE launch!
+// Supports `rot_in == 4096 (K == 4096)` and `rot_in == 512 (K <= 8192, K % 512 == 0)`; returns true if fused natively.
+bool launch_m5_fitq1_sigmoid_gate_rot_a8(const float* x, const float* gate, const uint32_t* sign_in,
+                                         int R, int K, int rot_in,
+                                         int8_t* x_i8_out, float* x_scale_out, int32_t* x_sum_out,
+                                         cudaStream_t s);
+
+// Fused 4-Norm Post-Sublayer RMSNorm + Residual Update (`x_res = (x_res + norm(proj_a [+ proj_b])) * layer_scalar`)
+// + Next Sublayer Pre-RMSNorm + FWHT-512 + A8 Quantization in ONE 0-SMEM launch!
+// Eliminates 103 kernel launches and 103 full `x_res` DRAM reads per step across 52-layer 4-Norm models.
+bool launch_m5_fitq1_postnorm_res_rmsnorm_rot_a8(
+    float* x_res, const float* proj_a, const float* proj_b,
+    const float* post_norm_w, const float* layer_scalar_ptr, float post_eps,
+    const float* next_norm_w, float next_eps, bool add_unit_offset,
+    const uint32_t* sign_in, int R, int K, int rot_in,
+    int8_t* x_i8_out, float* x_scale_out, int32_t* x_sum_out,
+    cudaStream_t s);
+
+// Fused Split-KV FlashAttention Combine (`n_splits <= 16`, `head_dim == 128`, `n_head == 32`, `K == 4096`)
+// + Sigmoid Attention Gate + FWHT-4096 + A8 Quantization in ONE launch!
+// Eliminates `k_flash_spec_combine_d128` + intermediate `d_attn_out_` global write/read across all 52 layers.
+bool launch_m5_fitq1_flash_combine_sigmoid_rot4096_a8(
+    const float* part_o, const float* part_m, const float* part_l, int n_splits,
+    const float* gate, const uint32_t* sign_in,
+    int R, int K, int rot_in,
+    int8_t* x_i8_out, float* x_scale_out, int32_t* x_sum_out,
+    cudaStream_t s);
 
 // Exact FP32 input rotation x_rot = R_in(x) (with optional fused clamped_relu2) for --mode exact.
 void launch_m5_fitq1_rot_f32(const float* x, const uint32_t* sign_in, int R, int K, int rot_in,
@@ -103,6 +155,15 @@ void launch_m5_fitq1_packed_linear_split2(uint8_t code, const uint32_t* streams,
                                           int R, int split_m, int M, int K,
                                           float* y1, int ld_y1, float* y2, int ld_y2,
                                           bool exact_mode, bool det_mode, cudaStream_t s);
+
+// Fused multi-segment (1..4 outputs) packed matrix: writes directly to each segment in `segs` (zero copy!).
+// All segment boundaries must be aligned to 16 rows (and aligned to `rot_out` when `rot_out > 1`).
+void launch_m5_fitq1_packed_linear_segs(uint8_t code, const uint32_t* streams, const uint16_t* s_row,
+                                        const uint32_t* out_signs, float unit, int32_t c256, int rot_out,
+                                        const int8_t* x_i8, const float* x_scale, const int32_t* x_sum,
+                                        const float* x_rot_f32,
+                                        int R, int M, int K, const Fitq1OutSeg4& segs,
+                                        bool add_to_y, bool exact_mode, bool det_mode, cudaStream_t s);
 
 // Plain8 matrix Y [R, M] = R_out^-1(W~ * R_in(X)) using pre-rotated activations.
 void launch_m5_fitq1_plain8_linear(const uint8_t* u8_w, const uint16_t* s_row,

@@ -22,12 +22,15 @@ struct RawTensor {
 
 struct RawLayerWeights {
   std::vector<float> attn_norm;
+  std::vector<float> attn_norm_bias;
   RawTensor wq, wk, wv, wgate, wo;
-  std::vector<float> bq, bk, bv;
+  std::vector<float> bq, bk, bv, bo;
   std::vector<float> q_norm, k_norm;
   std::vector<float> post_attn_norm;
   std::vector<float> ffn_norm;
+  std::vector<float> ffn_norm_bias;
   RawTensor ffn_gate, ffn_up, ffn_down;
+  std::vector<float> b_ffn_gate, b_ffn_up, b_ffn_down;
   std::vector<float> post_ffn_norm;
   float layer_scalar = 1.0f;
   bool has_layer_scalar = false;
@@ -37,6 +40,7 @@ struct RawDenseWeights {
   model::DenseModelSpec spec;
   RawTensor token_embd;
   std::vector<float> output_norm;
+  std::vector<float> output_norm_bias;
   RawTensor output_head;
   std::vector<RawLayerWeights> layers;
 };

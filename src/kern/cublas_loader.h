@@ -208,6 +208,11 @@ struct DynamicCublas {
     return handles[dev];
   }
 
+  bool available() {
+    std::lock_guard<std::mutex> lk(mu);
+    return ensure_loaded_locked();
+  }
+
   // Row-major: Y[M, N] (ldy) = alpha * X[M, K] (ldx) * W[N, K]^T (ldw) + beta * Y[M, N]
   bool gemm_f16_tn_f32(cudaStream_t stream,
                        int N, int M, int K,

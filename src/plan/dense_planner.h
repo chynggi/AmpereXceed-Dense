@@ -59,10 +59,13 @@ struct LayerSlicePlan {
   int vram_ffn_blocks128 = 0;
   int dma_ffn_blocks128 = 0;
   int cpu_ffn_blocks128 = 0;
+  int vram_neurons_override = -1;  // Used for unsplit non-128-multiple or K-quant odd n_ff layers
+  int dma_neurons_override = -1;
+  int cpu_neurons_override = -1;
 
-  int vram_neurons() const { return vram_ffn_blocks128 * 128; }
-  int dma_neurons() const { return dma_ffn_blocks128 * 128; }
-  int cpu_neurons() const { return cpu_ffn_blocks128 * 128; }
+  int vram_neurons() const { return (vram_neurons_override >= 0) ? vram_neurons_override : (vram_ffn_blocks128 * 128); }
+  int dma_neurons() const { return (dma_neurons_override >= 0) ? dma_neurons_override : (dma_ffn_blocks128 * 128); }
+  int cpu_neurons() const { return (cpu_neurons_override >= 0) ? cpu_neurons_override : (cpu_ffn_blocks128 * 128); }
 };
 
 struct SplitPlan {

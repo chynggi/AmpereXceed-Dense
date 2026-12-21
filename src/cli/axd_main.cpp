@@ -1081,7 +1081,15 @@ int cmd_run(int argc, char** argv) {
 
   const bool use_chat = (chat_mode == 1) ||
                         (chat_mode == -1 && (model_spec.family == axd::model::Family::Gemma4 ||
-                                             model_spec.family == axd::model::Family::MuseGlimmer));
+                                             model_spec.family == axd::model::Family::Gemma3 ||
+                                             model_spec.family == axd::model::Family::Gemma2 ||
+                                             model_spec.family == axd::model::Family::MuseGlimmer ||
+                                             model_spec.family == axd::model::Family::Qwen ||
+                                             model_spec.family == axd::model::Family::Llama ||
+                                             model_spec.family == axd::model::Family::Mistral ||
+                                             model_spec.family == axd::model::Family::Phi ||
+                                             model_spec.family == axd::model::Family::DeepSeek ||
+                                             model_spec.chat_template_hint != axd::model::ChatTemplateKind::Auto));
 
   std::unique_ptr<vx::gguf::ModelFiles> draft_mf;
   std::unique_ptr<axd::ref::RawDenseWeights> draft_rw;
@@ -1247,31 +1255,17 @@ int cmd_run(int argc, char** argv) {
     }
   }
 
-  std::vector<int32_t> extra_eos;
-  auto add_eos_tok = [&](std::string_view s) {
-    // Only register exact special/control tokens; NEVER split unrecognized strings into ordinary pieces!
-    const int32_t exact = tok.find_token_id(s);
-    if (exact >= 0 && std::find(extra_eos.begin(), extra_eos.end(), exact) == extra_eos.end()) {
-      extra_eos.push_back(exact);
-    }
-  };
   int32_t muse_start_id = -1, muse_eom_id = -1, muse_msg_id = -1;
   if (model_spec.family == axd::model::Family::MuseGlimmer) {
-    add_eos_tok("<|eot|>");
     muse_start_id = tok.find_token_id("<|start|>");
     muse_eom_id = tok.find_token_id("<|eom|>");
     muse_msg_id = tok.find_token_id("<|message|>");
-  } else if (model_spec.family == axd::model::Family::Gemma4) {
-    add_eos_tok("<turn|>");
-  } else if (model_spec.family == axd::model::Family::Gemma2 || model_spec.family == axd::model::Family::Gemma3) {
-    add_eos_tok("<end_of_turn>");
-  } else if (model_spec.family == axd::model::Family::Qwen) {
-    add_eos_tok("<|im_end|>");
-  } else if (model_spec.family == axd::model::Family::Llama) {
-    add_eos_tok("<|eot_id|>");
   }
+  std::vector<int32_t> extra_eos = axd::server::collect_model_extra_eos(model_spec, tok);
   std::vector<int32_t> all_end_toks = extra_eos;
-  if (tok.eos_id() >= 0) all_end_toks.push_back(tok.eos_id());
+  if (tok.eos_id() >= 0 && std::find(all_end_toks.begin(), all_end_toks.end(), tok.eos_id()) == all_end_toks.end()) {
+    all_end_toks.push_back(tok.eos_id());
+  }
 
   std::shared_ptr<const axd::spec::VocabByteTrie> vocab_trie;
 
@@ -1282,8 +1276,15 @@ int cmd_run(int argc, char** argv) {
       axd::server::MuseInitialChannel muse_init_chan = axd::server::MuseInitialChannel::User;
       if (use_chat) {
         const bool already_wrapped =
-            (model_spec.family == axd::model::Family::MuseGlimmer && formatted.find("<|start|>") != std::string::npos) ||
-            (model_spec.family == axd::model::Family::Gemma4 && formatted.find("<|turn>") != std::string::npos);
+            (formatted.find("<|start|>") != std::string::npos) ||
+            (formatted.find("<|turn>") != std::string::npos) ||
+            (formatted.find("<start_of_turn>") != std::string::npos) ||
+            (formatted.find("<|im_start|>") != std::string::npos) ||
+            (formatted.find("<|start_header_id|>") != std::string::npos) ||
+            (formatted.find("[INST]") != std::string::npos) ||
+            (formatted.find("<|user|>") != std::string::npos) ||
+            (formatted.find("<\xef\xbd\x9c" "User\xef\xbd\x9c>") != std::string::npos) ||
+            (formatted.find("[|user|]") != std::string::npos);
         if (!already_wrapped) {
           std::string user_body = formatted;
           if (!cli_encoded_images.empty()) {
@@ -1318,6 +1319,7 @@ int cmd_run(int argc, char** argv) {
           fopts.enable_thinking = think_on;
           fopts.reasoning_effort = reasoning_effort;
           fopts.response_schema_json = c.json_schema;
+          fopts.template_hint = model_spec.chat_template_hint;
           formatted = axd::server::format_chat_messages(model_spec.family, msgs, fopts, &muse_init_chan);
         }
       } else if (!cli_encoded_images.empty() && formatted.find("<|patch|>") == std::string::npos) {
@@ -1392,6 +1394,26 @@ int cmd_run(int argc, char** argv) {
         mp.finish(ch);
         decoded_thinking += ch.reasoning_delta;
         decoded += ch.content_delta;
+      } else if (use_chat && !grammar && model_spec.family != axd::model::Family::Gemma4) {
+        const auto think_ids = axd::server::ThinkSpecialIds::resolve(tok);
+        axd::server::ThinkTagStreamParser tp(false);
+        axd::tok::StreamDecoder sdec(tok);
+        std::string r_d, c_d;
+        for (int32_t tid : best_res.tokens) {
+          if (std::find(all_end_toks.begin(), all_end_toks.end(), tid) != all_end_toks.end()) break;
+          tp.push_token(tid, think_ids, sdec, r_d, c_d);
+          decoded_thinking += r_d;
+          decoded += c_d;
+        }
+        const std::string rem = sdec.flush();
+        if (!rem.empty()) {
+          tp.push(rem, r_d, c_d);
+          decoded_thinking += r_d;
+          decoded += c_d;
+        }
+        tp.finish(r_d, c_d);
+        decoded_thinking += r_d;
+        decoded += c_d;
       } else {
         decoded = tok.decode(best_res.tokens, true);
       }

@@ -55,6 +55,26 @@ struct Top20Row {
   int32_t ids[kK] = {};
 };
 
+struct GpuLogitQuery {
+  static constexpr int kMaxEdges = 64;
+  int count = 0;
+  int32_t row[kMaxEdges] = {};
+  int32_t tok[kMaxEdges] = {};
+};
+
+struct GpuRowProbStats {
+  float row_max[kMaxSpecWindow] = {};
+  double row_Z[kMaxSpecWindow] = {};
+  float edge_prob[GpuLogitQuery::kMaxEdges] = {};
+};
+
+struct GpuSparseSub {
+  static constexpr int kMaxEntries = 64;
+  int count = 0;
+  int32_t ids[kMaxEntries] = {};
+  float probs[kMaxEntries] = {};
+};
+
 struct EngineStats {
   uint64_t prefill_tokens = 0;
   double prefill_ms = 0.0;
@@ -127,18 +147,41 @@ class HybridDenseEngine {
   // Optional `mm_spans` inject pre-encoded multimodal embeddings directly into `inputs_embeds` after text embedding.
   int32_t prefill(std::span<const int32_t> prompt_tokens,
                   float* last_logits_out = nullptr,
-                  std::span<const MultimodalEmbedSpan> mm_spans = {});
+                  std::span<const MultimodalEmbedSpan> mm_spans = {},
+                  bool keep_device_logits = false);
 
   // Single-token decode step (`M = 1`): commits `token_id` at `seq_len()`, returns greedy argmax next token,
   // and optionally copies `[n_vocab]` logits to `logits_out`.
-  int32_t decode_one(int32_t token_id, float* logits_out = nullptr);
+  int32_t decode_one(int32_t token_id, float* logits_out = nullptr, bool keep_device_logits = false);
 
   // Speculative Tree Window Verification (`M = 1..32`):
   // When `top20_out != nullptr`, computes exact GPU Top-20 `(val, id)` per node (`2.5 KB` D2H, zero full-vocab D2H!).
   void evaluate_tree(const TreeWindow& tree,
                      int32_t* argmax_per_node,
                      float* logits_out = nullptr,
-                     Top20Row* top20_out = nullptr);
+                     Top20Row* top20_out = nullptr,
+                     bool keep_device_logits = false);
+
+  // Copies a single post-multiplier/post-softcap logit row (`n_vocab` floats) from resident GPU `d_logits_` via pinned staging.
+  void copy_logit_row(int row, float* dst_host);
+
+  // Exact GPU-side softmax normalization & edge probability lookup on resident `d_logits_` (`~384 B` D2H, zero full-vocab copy!).
+  // Optional `row_masks[m]` points to `mask_words` uint64 bitset words of grammar-allowed tokens for node `m`.
+  void query_gpu_tree_probs(int M, float temperature, float min_p,
+                            const GpuLogitQuery& q, GpuRowProbStats& out,
+                            const uint64_t* const* row_masks = nullptr, int mask_words = 0);
+
+  // Exact GPU-side probability lookup for up to 64 arbitrary token IDs on a single row (for SpecInfer multi-branch backup residual Z).
+  void query_gpu_row_tok_probs(int row, float temperature, float min_p,
+                               float row_max, double row_Z,
+                               const int32_t* tok_ids, int n_toks, float* probs_out,
+                               const uint64_t* row_mask = nullptr, int mask_words = 0);
+
+  // Exact GPU-side SpecInfer residual categorical sampler (`max(0, p(v) - sub(v))`, fallback to `p(v)` if residual <= 1e-12; `4 B` D2H!).
+  int32_t sample_gpu_residual_row(int row, float temperature, float min_p,
+                                  float row_max, double row_Z,
+                                  const GpuSparseSub& sub, double u_rand,
+                                  const uint64_t* row_mask = nullptr, int mask_words = 0);
 
   // Commits the accepted chain `accepted_nodes[0 .. K-1]` from the most recent `evaluate_tree()` call into canonical KV slots.
   void commit_tree_path(std::span<const int32_t> accepted_nodes);

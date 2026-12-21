@@ -86,22 +86,61 @@ void ref_rmsnorm(const float* x, const std::vector<float>& w, int D, float eps, 
   }
 }
 
-void ref_rope_inplace(float* vec, int head_dim, int rope_dim, int pos, float base, bool neox, bool proportional) {
-  if (rope_dim <= 0) return;
-  const int half = rope_dim / 2;
-  const float denom = static_cast<float>(proportional ? head_dim : rope_dim);
-  const int neox_stride = proportional ? (head_dim / 2) : half;
+void ref_layernorm(const float* x, const std::vector<float>& w, const std::vector<float>& b,
+                   int D, float eps, float* y) {
+  double mean = 0.0;
+  for (int i = 0; i < D; ++i) mean += static_cast<double>(x[i]);
+  mean /= static_cast<double>(D);
+  double var = 0.0;
+  for (int i = 0; i < D; ++i) {
+    const double d = static_cast<double>(x[i]) - mean;
+    var += d * d;
+  }
+  const float inv = 1.0f / std::sqrt(static_cast<float>(var / static_cast<double>(D)) + eps);
+  const float mean_f = static_cast<float>(mean);
+  for (int i = 0; i < D; ++i) {
+    float v = (x[i] - mean_f) * inv;
+    if (!w.empty()) v *= w[i];
+    if (!b.empty()) v += b[i];
+    y[i] = v;
+  }
+}
+
+void ref_norm(model::NormKind nk, const float* x, const std::vector<float>& w, const std::vector<float>& b,
+              int D, float eps, bool add_unit, float* y) {
+  if (nk == model::NormKind::LayerNorm) {
+    ref_layernorm(x, w, b, D, eps, y);
+  } else {
+    ref_rmsnorm(x, w, D, eps, add_unit, y);
+  }
+}
+
+void ref_rope_inplace(float* vec, const model::LayerSpec& ls, int pos, bool neox, int seq_len) {
+  if (ls.rope_dim <= 0 || ls.rope_base <= 0.0f) return;
+  const int half = ls.rope_dim / 2;
+  const int neox_stride = ls.rope_proportional ? (ls.head_dim / 2) : half;
+  std::vector<float> inv_freq;
+  float mscale = 1.0f;
+  model::compute_rope_inv_freq(ls, seq_len, inv_freq, mscale);
   for (int p = 0; p < half; ++p) {
-    const float freq = std::pow(base, -static_cast<float>(2 * p) / denom);
-    const float ang = static_cast<float>(pos) * freq;
-    const float c = std::cos(ang);
-    const float s = std::sin(ang);
+    const float ang = static_cast<float>(pos) * inv_freq[static_cast<size_t>(p)];
+    const float c = std::cos(ang) * mscale;
+    const float s = std::sin(ang) * mscale;
     const int i0 = neox ? p : (2 * p);
     const int i1 = neox ? (p + neox_stride) : (2 * p + 1);
     const float x0 = vec[i0], x1 = vec[i1];
     vec[i0] = x0 * c - x1 * s;
     vec[i1] = x1 * c + x0 * s;
   }
+}
+
+RawTensor slice_raw_rows(const RawTensor& src, int r0, int nrows) {
+  RawTensor dst;
+  dst.type = src.type;
+  dst.nrows = nrows;
+  dst.ncols = src.ncols;
+  dst.data = src.ptr() + static_cast<size_t>(r0) * src.row_bytes();
+  return dst;
 }
 
 void ref_matvec(const RawTensor& W, const float* x, float* y) {
@@ -122,6 +161,7 @@ RawDenseWeights load_raw_weights_from_gguf(const vx::gguf::ModelFiles& mf, const
   rw.spec = bm.spec;
   rw.token_embd = bind_raw_tensor(mf, bm.token_embd);
   rw.output_norm = read_norm_fp32(mf, bm.output_norm);
+  rw.output_norm_bias = read_norm_fp32(mf, bm.output_norm_bias);
   rw.output_head = bind_raw_tensor(mf, bm.output_head);
 
   rw.layers.resize(bm.spec.n_layer);
@@ -130,14 +170,31 @@ RawDenseWeights load_raw_weights_from_gguf(const vx::gguf::ModelFiles& mf, const
     const auto& ls = bm.spec.layers[l];
     auto& dst = rw.layers[l];
     dst.attn_norm = read_norm_fp32(mf, lt.attn_norm);
-    dst.wq = bind_raw_tensor(mf, lt.wq);
-    dst.wk = bind_raw_tensor(mf, lt.wk);
-    if (lt.wv) dst.wv = bind_raw_tensor(mf, lt.wv);
+    dst.attn_norm_bias = read_norm_fp32(mf, lt.attn_norm_bias);
+    if (lt.wqkv && !lt.wq) {
+      const RawTensor qkv = bind_raw_tensor(mf, lt.wqkv);
+      dst.wq = slice_raw_rows(qkv, 0, ls.q_dim());
+      dst.wk = slice_raw_rows(qkv, ls.q_dim(), ls.kv_dim());
+      dst.wv = slice_raw_rows(qkv, ls.q_dim() + ls.kv_dim(), ls.kv_dim());
+      if (lt.bqkv) {
+        auto bqkv = read_norm_fp32(mf, lt.bqkv);
+        if (static_cast<int>(bqkv.size()) == ls.q_dim() + 2 * ls.kv_dim()) {
+          dst.bq.assign(bqkv.begin(), bqkv.begin() + ls.q_dim());
+          dst.bk.assign(bqkv.begin() + ls.q_dim(), bqkv.begin() + ls.q_dim() + ls.kv_dim());
+          dst.bv.assign(bqkv.begin() + ls.q_dim() + ls.kv_dim(), bqkv.end());
+        }
+      }
+    } else {
+      dst.wq = bind_raw_tensor(mf, lt.wq);
+      dst.wk = bind_raw_tensor(mf, lt.wk);
+      if (lt.wv) dst.wv = bind_raw_tensor(mf, lt.wv);
+      dst.bq = read_norm_fp32(mf, lt.bq);
+      dst.bk = read_norm_fp32(mf, lt.bk);
+      dst.bv = read_norm_fp32(mf, lt.bv);
+    }
     if (lt.wgate) dst.wgate = bind_raw_tensor(mf, lt.wgate);
     dst.wo = bind_raw_tensor(mf, lt.wo);
-    dst.bq = read_norm_fp32(mf, lt.bq);
-    dst.bk = read_norm_fp32(mf, lt.bk);
-    dst.bv = read_norm_fp32(mf, lt.bv);
+    dst.bo = read_norm_fp32(mf, lt.bo);
     dst.q_norm = read_norm_fp32(mf, lt.q_norm);
     dst.k_norm = read_norm_fp32(mf, lt.k_norm);
     if (ls.has_qk_norm && dst.q_norm.empty()) {
@@ -148,9 +205,26 @@ RawDenseWeights load_raw_weights_from_gguf(const vx::gguf::ModelFiles& mf, const
     }
     dst.post_attn_norm = read_norm_fp32(mf, lt.post_attn_norm);
     dst.ffn_norm = read_norm_fp32(mf, lt.ffn_norm);
-    dst.ffn_gate = bind_raw_tensor(mf, lt.ffn_gate);
-    dst.ffn_up = bind_raw_tensor(mf, lt.ffn_up);
+    dst.ffn_norm_bias = read_norm_fp32(mf, lt.ffn_norm_bias);
+    if (lt.ffn_gate_up && !lt.ffn_gate) {
+      const RawTensor gu = bind_raw_tensor(mf, lt.ffn_gate_up);
+      dst.ffn_gate = slice_raw_rows(gu, 0, ls.n_ff);
+      dst.ffn_up = slice_raw_rows(gu, ls.n_ff, ls.n_ff);
+      if (lt.b_ffn_gate_up) {
+        auto bgu = read_norm_fp32(mf, lt.b_ffn_gate_up);
+        if (static_cast<int>(bgu.size()) == 2 * ls.n_ff) {
+          dst.b_ffn_gate.assign(bgu.begin(), bgu.begin() + ls.n_ff);
+          dst.b_ffn_up.assign(bgu.begin() + ls.n_ff, bgu.end());
+        }
+      }
+    } else {
+      if (lt.ffn_gate) dst.ffn_gate = bind_raw_tensor(mf, lt.ffn_gate);
+      dst.ffn_up = bind_raw_tensor(mf, lt.ffn_up);
+      dst.b_ffn_gate = read_norm_fp32(mf, lt.b_ffn_gate);
+      dst.b_ffn_up = read_norm_fp32(mf, lt.b_ffn_up);
+    }
     dst.ffn_down = bind_raw_tensor(mf, lt.ffn_down);
+    dst.b_ffn_down = read_norm_fp32(mf, lt.b_ffn_down);
     dst.post_ffn_norm = read_norm_fp32(mf, lt.post_ffn_norm);
     if (lt.layer_scalar) {
       auto sc = read_norm_fp32(mf, lt.layer_scalar);
@@ -441,7 +515,7 @@ void GoldenCpuReference::forward_token(int32_t token_id, float* logits_out) {
     const auto& ls = s.layers[l];
     const auto& lw = w_.layers[l];
 
-    ref_rmsnorm(x.data(), lw.attn_norm, s.n_embd, s.rms_eps, s.norm_add_unit_offset, x_norm.data());
+    ref_norm(s.norm_kind, x.data(), lw.attn_norm, lw.attn_norm_bias, s.n_embd, s.rms_eps, s.norm_add_unit_offset, x_norm.data());
 
     std::vector<float> q(static_cast<size_t>(ls.q_dim()));
     std::vector<float> k_raw(static_cast<size_t>(ls.kv_dim()));
@@ -464,7 +538,7 @@ void GoldenCpuReference::forward_token(int32_t token_id, float* logits_out) {
       if (!lw.q_norm.empty()) {
         ref_rmsnorm(qh, lw.q_norm, ls.head_dim, s.rms_eps, s.norm_add_unit_offset, qh);
       }
-      ref_rope_inplace(qh, ls.head_dim, ls.rope_dim, pos, ls.rope_base, s.rope_neox, ls.rope_proportional);
+      ref_rope_inplace(qh, ls, pos, s.rope_neox, pos + 1);
     }
 
     float* k_dst = k_hist_[l].data() + static_cast<size_t>(pos) * ls.kv_dim();
@@ -485,7 +559,7 @@ void GoldenCpuReference::forward_token(int32_t token_id, float* logits_out) {
       } else {
         std::memcpy(kh_out, kh_in, static_cast<size_t>(ls.head_dim) * sizeof(float));
       }
-      ref_rope_inplace(kh_out, ls.head_dim, ls.rope_dim, pos, ls.rope_base, s.rope_neox, ls.rope_proportional);
+      ref_rope_inplace(kh_out, ls, pos, s.rope_neox, pos + 1);
       if (kv_int8_) {
         auto quant_deq_head = [&](float* vec) {
           float amax = 0.0f;
@@ -544,22 +618,40 @@ void GoldenCpuReference::forward_token(int32_t token_id, float* logits_out) {
 
     std::vector<float> attn_proj(static_cast<size_t>(s.n_embd));
     ref_matvec(lw.wo, attn_cat.data(), attn_proj.data());
+    if (!lw.bo.empty()) {
+      for (int i = 0; i < s.n_embd; ++i) attn_proj[i] += lw.bo[i];
+    }
     if (ls.has_post_attn_norm && !lw.post_attn_norm.empty()) {
       ref_rmsnorm(attn_proj.data(), lw.post_attn_norm, s.n_embd, post_eps, s.norm_add_unit_offset, attn_proj.data());
     }
     for (int i = 0; i < s.n_embd; ++i) x[i] += attn_proj[i];
 
-    ref_rmsnorm(x.data(), lw.ffn_norm, s.n_embd, s.rms_eps, s.norm_add_unit_offset, x_norm.data());
-    std::vector<float> gate(static_cast<size_t>(ls.n_ff));
+    ref_norm(s.norm_kind, x.data(), lw.ffn_norm, lw.ffn_norm_bias, s.n_embd, s.rms_eps, s.norm_add_unit_offset, x_norm.data());
     std::vector<float> up(static_cast<size_t>(ls.n_ff));
     std::vector<float> h_ff(static_cast<size_t>(ls.n_ff));
-    ref_matvec(lw.ffn_gate, x_norm.data(), gate.data());
     ref_matvec(lw.ffn_up, x_norm.data(), up.data());
-    for (int i = 0; i < ls.n_ff; ++i) {
-      h_ff[i] = kern::cpu::apply_glu_gate(s.act, gate[i], up[i]);
+    if (!lw.b_ffn_up.empty()) {
+      for (int i = 0; i < ls.n_ff; ++i) up[i] += lw.b_ffn_up[i];
+    }
+    if (ls.has_ffn_gate) {
+      std::vector<float> gate(static_cast<size_t>(ls.n_ff));
+      ref_matvec(lw.ffn_gate, x_norm.data(), gate.data());
+      if (!lw.b_ffn_gate.empty()) {
+        for (int i = 0; i < ls.n_ff; ++i) gate[i] += lw.b_ffn_gate[i];
+      }
+      for (int i = 0; i < ls.n_ff; ++i) {
+        h_ff[i] = kern::cpu::apply_glu_gate(s.act, gate[i], up[i]);
+      }
+    } else {
+      for (int i = 0; i < ls.n_ff; ++i) {
+        h_ff[i] = kern::cpu::apply_act(s.act, up[i]);
+      }
     }
     std::vector<float> ffn_out(static_cast<size_t>(s.n_embd));
     ref_matvec(lw.ffn_down, h_ff.data(), ffn_out.data());
+    if (!lw.b_ffn_down.empty()) {
+      for (int i = 0; i < s.n_embd; ++i) ffn_out[i] += lw.b_ffn_down[i];
+    }
     if (ls.has_post_ffn_norm && !lw.post_ffn_norm.empty()) {
       ref_rmsnorm(ffn_out.data(), lw.post_ffn_norm, s.n_embd, post_eps, s.norm_add_unit_offset, ffn_out.data());
     }
@@ -567,7 +659,7 @@ void GoldenCpuReference::forward_token(int32_t token_id, float* logits_out) {
     for (int i = 0; i < s.n_embd; ++i) x[i] = (x[i] + ffn_out[i]) * l_sc;
   }
 
-  ref_rmsnorm(x.data(), w_.output_norm, s.n_embd, s.rms_eps, s.norm_add_unit_offset, x_norm.data());
+  ref_norm(s.norm_kind, x.data(), w_.output_norm, w_.output_norm_bias, s.n_embd, s.rms_eps, s.norm_add_unit_offset, x_norm.data());
   ref_matvec(w_.output_head, x_norm.data(), logits_out);
   for (int i = 0; i < s.n_vocab; ++i) {
     float v = logits_out[i] * s.output_multiplier;

@@ -26,14 +26,32 @@ class EngineBackend {
 
   virtual int32_t prefill(std::span<const int32_t> prompt_tokens,
                           float* last_logits_out,
-                          std::span<const MultimodalEmbedSpan> mm_spans) = 0;
+                          std::span<const MultimodalEmbedSpan> mm_spans,
+                          bool keep_device_logits) = 0;
 
-  virtual int32_t decode_one(int32_t token_id, float* logits_out) = 0;
+  virtual int32_t decode_one(int32_t token_id, float* logits_out, bool keep_device_logits) = 0;
 
   virtual void evaluate_tree(const TreeWindow& tree,
                              int32_t* argmax_per_node,
                              float* logits_out,
-                             Top20Row* top20_out) = 0;
+                             Top20Row* top20_out,
+                             bool keep_device_logits) = 0;
+
+  virtual void copy_logit_row(int row, float* dst_host) = 0;
+
+  virtual void query_gpu_tree_probs(int M, float temperature, float min_p,
+                                    const GpuLogitQuery& q, GpuRowProbStats& out,
+                                    const uint64_t* const* row_masks, int mask_words) = 0;
+
+  virtual void query_gpu_row_tok_probs(int row, float temperature, float min_p,
+                                       float row_max, double row_Z,
+                                       const int32_t* tok_ids, int n_toks, float* probs_out,
+                                       const uint64_t* row_mask, int mask_words) = 0;
+
+  virtual int32_t sample_gpu_residual_row(int row, float temperature, float min_p,
+                                          float row_max, double row_Z,
+                                          const GpuSparseSub& sub, double u_rand,
+                                          const uint64_t* row_mask, int mask_words) = 0;
 
   virtual void commit_tree_path(std::span<const int32_t> accepted_nodes) = 0;
 

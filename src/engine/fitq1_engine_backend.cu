@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 #if defined(_MSC_VER) || defined(__x86_64__) || defined(_M_X64)
@@ -86,6 +87,44 @@ inline void host_spin_wait_flag(volatile uint32_t* flag, uint32_t expected, cuda
   }
   AXD_F1_CK(cudaStreamSynchronize(fallback_stream));
 }
+
+struct Fitq1StepMeta {
+  int32_t prefix_len = 0;
+};
+
+struct Fitq1GraphKey {
+  int M = 0;
+  uint8_t has_slots_swa = 0;
+  uint8_t has_slots_glob = 0;
+  uint8_t has_tree_mask = 0;
+  uint8_t last_token_logits_only = 0;
+  uint8_t need_host_logits = 0;
+  uint8_t want_top20 = 0;
+  uint8_t skip_lm_head = 0;
+  uint8_t has_taps = 0;
+  uint8_t keep_dev_logits = 0;
+  uint64_t long_rope_mask = 0;
+
+  bool operator==(const Fitq1GraphKey& o) const {
+    return M == o.M &&
+           has_slots_swa == o.has_slots_swa &&
+           has_slots_glob == o.has_slots_glob &&
+           has_tree_mask == o.has_tree_mask &&
+           last_token_logits_only == o.last_token_logits_only &&
+           need_host_logits == o.need_host_logits &&
+           want_top20 == o.want_top20 &&
+           skip_lm_head == o.skip_lm_head &&
+           has_taps == o.has_taps &&
+           keep_dev_logits == o.keep_dev_logits &&
+           long_rope_mask == o.long_rope_mask;
+  }
+};
+
+struct Fitq1GraphEntry {
+  Fitq1GraphKey key{};
+  int seen = 0;
+  cudaGraphExec_t exec = nullptr;
+};
 
 // Single-CTA zero-WDDM-flush copy of pre-rotated A8 activations to mapped host RAM + system-fence spin-doorbell.
 static __global__ void __launch_bounds__(256) k_copy_a8_to_mapped_and_ring(
@@ -211,6 +250,8 @@ static __global__ void __launch_bounds__(256) k_fitq1_pack_single_tap_bf16(
 struct DevFitq1Mat {
   bool valid = false;
   bool is_plain8 = false;
+  bool is_exact = false;
+  vx::fitq::ExactDtype exact_dtype = vx::fitq::ExactDtype::Unknown;
   uint8_t code = 0;
   int nrows = 0;
   int ncols = 0;
@@ -221,17 +262,56 @@ struct DevFitq1Mat {
 
   uint32_t* d_streams = nullptr;
   uint8_t* d_u8 = nullptr;
+  uint8_t* d_exact_data = nullptr;
   uint16_t* d_s_row = nullptr;
   uint32_t* d_out_signs = nullptr;
   uint32_t* d_sign_in = nullptr;
   bool owns_sign_in = false;
 };
 
+// Warp-per-row FP32-accumulated linear projection for `.fitq` Exact (F16 / BF16 / F32) 2D weight matrices.
+static __global__ void __launch_bounds__(256, 4) k_fitq1_exact_linear(
+    int dtype_code, const uint8_t* __restrict__ w_raw, int N, int K,
+    const float* __restrict__ x, int ldx, int M,
+    float* __restrict__ y, int ldy, bool add_to_y) {
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int row = static_cast<int>(blockIdx.x) * 8 + warp;
+  if (row >= N) return;
+
+  for (int m = 0; m < M; ++m) {
+    const float* xm = x + static_cast<size_t>(m) * ldx;
+    float acc = 0.0f;
+    if (dtype_code == 0) {  // F16
+      const __half* wh = reinterpret_cast<const __half*>(w_raw) + static_cast<size_t>(row) * K;
+      for (int k = lane; k < K; k += 32) acc = __fmaf_rn(__half2float(wh[k]), xm[k], acc);
+    } else if (dtype_code == 1) {  // BF16
+      const uint16_t* wb = reinterpret_cast<const uint16_t*>(w_raw) + static_cast<size_t>(row) * K;
+      for (int k = lane; k < K; k += 32) {
+        const float wf = __uint_as_float(static_cast<uint32_t>(wb[k]) << 16);
+        acc = __fmaf_rn(wf, xm[k], acc);
+      }
+    } else {  // F32
+      const float* wf = reinterpret_cast<const float*>(w_raw) + static_cast<size_t>(row) * K;
+      for (int k = lane; k < K; k += 32) acc = __fmaf_rn(wf[k], xm[k], acc);
+    }
+#pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, mask);
+    if (lane == 0) {
+      float* dst = y + static_cast<size_t>(m) * ldy + row;
+      *dst = add_to_y ? (*dst + acc) : acc;
+    }
+  }
+}
+
 DevFitq1Mat upload_fitq1_mat(const fitq::Fitq1MatrixView& mv, uint32_t* shared_sign_in = nullptr) {
   DevFitq1Mat d;
   if (!mv.valid()) return d;
   d.valid = true;
   d.is_plain8 = mv.is_plain8();
+  d.is_exact = mv.is_exact();
+  d.exact_dtype = mv.exact_dtype;
   d.code = mv.code;
   d.nrows = mv.nrows;
   d.ncols = mv.ncols;
@@ -239,14 +319,18 @@ DevFitq1Mat upload_fitq1_mat(const fitq::Fitq1MatrixView& mv, uint32_t* shared_s
   d.rot_out = mv.rot_out;
   d.unit = mv.unit;
   d.c256 = mv.c256;
+  if (d.is_exact) {
+    d.d_exact_data = upload_dev_array(mv.exact_data, mv.streams_bytes);
+    return d;
+  }
   if (d.is_plain8) {
     d.d_u8 = upload_dev_array(mv.u8, mv.streams_bytes);
   } else {
     d.d_streams = upload_dev_array(mv.streams, mv.streams_bytes / sizeof(uint32_t));
   }
   d.d_s_row = upload_dev_array(mv.s_row, static_cast<size_t>(mv.nrows));
-  if (mv.out_signs && mv.rot_out > 1) {
-    d.d_out_signs = upload_dev_array(mv.out_signs, static_cast<size_t>((mv.nrows + 31) / 32));
+  if (mv.eff_out_signs() && mv.rot_out > 1) {
+    d.d_out_signs = upload_dev_array(mv.eff_out_signs(), static_cast<size_t>((mv.nrows + 31) / 32));
   }
   if (mv.sign_in && mv.rot_in > 1) {
     if (shared_sign_in) {
@@ -260,17 +344,77 @@ DevFitq1Mat upload_fitq1_mat(const fitq::Fitq1MatrixView& mv, uint32_t* shared_s
   return d;
 }
 
+DevFitq1Mat upload_fused_packed_mats(const fitq::Fitq1MatrixView* const* mats, int nmats,
+                                     uint32_t* shared_sign_in) {
+  DevFitq1Mat d;
+  if (nmats <= 0) return d;
+  const auto& m0 = *mats[0];
+  int total_rows = 0;
+  size_t total_stream_words = 0;
+  size_t total_osign_words = 0;
+  const bool has_os = (m0.rot_out > 1 && m0.eff_out_signs() != nullptr);
+  for (int i = 0; i < nmats; ++i) {
+    total_rows += mats[i]->nrows;
+    total_stream_words += static_cast<size_t>(mats[i]->streams_bytes / sizeof(uint32_t));
+    if (has_os) total_osign_words += static_cast<size_t>(mats[i]->nrows / 32);
+  }
+  std::vector<uint32_t> h_streams(total_stream_words);
+  std::vector<uint16_t> h_srow(static_cast<size_t>(total_rows));
+  std::vector<uint32_t> h_osigns(total_osign_words);
+  size_t sw_off = 0, sr_off = 0, os_off = 0;
+  for (int i = 0; i < nmats; ++i) {
+    const auto& mi = *mats[i];
+    const size_t nw = static_cast<size_t>(mi.streams_bytes / sizeof(uint32_t));
+    std::memcpy(h_streams.data() + sw_off, mi.streams, nw * sizeof(uint32_t));
+    sw_off += nw;
+    std::memcpy(h_srow.data() + sr_off, mi.s_row, static_cast<size_t>(mi.nrows) * sizeof(uint16_t));
+    sr_off += static_cast<size_t>(mi.nrows);
+    if (has_os) {
+      const size_t nos = static_cast<size_t>(mi.nrows / 32);
+      std::memcpy(h_osigns.data() + os_off, mi.eff_out_signs(), nos * sizeof(uint32_t));
+      os_off += nos;
+    }
+  }
+  d.valid = true;
+  d.is_plain8 = false;
+  d.is_exact = false;
+  d.code = m0.code;
+  d.nrows = total_rows;
+  d.ncols = m0.ncols;
+  d.rot_in = m0.rot_in;
+  d.rot_out = m0.rot_out;
+  d.unit = m0.unit;
+  d.c256 = m0.c256;
+  d.d_streams = upload_dev_array(h_streams.data(), h_streams.size());
+  d.d_s_row = upload_dev_array(h_srow.data(), h_srow.size());
+  if (has_os) {
+    d.d_out_signs = upload_dev_array(h_osigns.data(), h_osigns.size());
+  }
+  if (m0.sign_in && m0.rot_in > 1) {
+    if (shared_sign_in) {
+      d.d_sign_in = shared_sign_in;
+      d.owns_sign_in = false;
+    } else {
+      d.d_sign_in = upload_dev_array(m0.sign_in, static_cast<size_t>((m0.ncols + 31) / 32));
+      d.owns_sign_in = true;
+    }
+  }
+  return d;
+}
+
 void free_dev_mat(DevFitq1Mat& d) {
   if (d.d_streams) (void)cudaFree(d.d_streams);
   if (d.d_u8) (void)cudaFree(d.d_u8);
+  if (d.d_exact_data) (void)cudaFree(d.d_exact_data);
   if (d.d_s_row) (void)cudaFree(d.d_s_row);
   if (d.d_out_signs) (void)cudaFree(d.d_out_signs);
   if (d.owns_sign_in && d.d_sign_in) (void)cudaFree(d.d_sign_in);
   d = DevFitq1Mat{};
 }
 
-// Contiguous 64B-aligned byte offsets for one horizontal FFN slice (`gate + up + down`) inside a DMA or CPU slab.
+// Contiguous 64B-aligned byte offsets for one horizontal FFN slice (`[gate] + up + down`) inside a DMA or CPU slab.
 struct FfnSlabLayout {
+  bool gu_fused_ok = false;
   size_t off_gate_streams = 0;
   size_t off_gate_srow = 0;
   size_t off_gate_osigns = 0;
@@ -284,28 +428,50 @@ struct FfnSlabLayout {
   static FfnSlabLayout compute(const fitq::Fitq1LayerWeights& lw, int n_slice) {
     FfnSlabLayout lo;
     if (n_slice <= 0) return lo;
-    const size_t g_st = fitq::packed_row_slice_streams_bytes(lw.ffn_gate, n_slice);
-    const size_t g_sr = static_cast<size_t>(n_slice) * sizeof(uint16_t);
-    const size_t g_os = (lw.ffn_gate.rot_out > 1 && lw.ffn_gate.out_signs)
-                            ? static_cast<size_t>((n_slice + 31) / 32) * sizeof(uint32_t)
-                            : 0;
+    const bool has_g = lw.ffn_gate.is_packed();
+    const bool has_g_os = (has_g && lw.ffn_gate.rot_out > 1 && lw.ffn_gate.eff_out_signs() != nullptr);
+    const bool has_u_os = (lw.ffn_up.rot_out > 1 && lw.ffn_up.eff_out_signs() != nullptr);
+    const size_t g_st = has_g ? fitq::packed_row_slice_streams_bytes(lw.ffn_gate, n_slice) : 0;
+    const size_t g_sr = has_g ? (static_cast<size_t>(n_slice) * sizeof(uint16_t)) : 0;
+    const size_t g_os = has_g_os ? static_cast<size_t>((n_slice + 31) / 32) * sizeof(uint32_t) : 0;
     const size_t u_st = fitq::packed_row_slice_streams_bytes(lw.ffn_up, n_slice);
     const size_t u_sr = static_cast<size_t>(n_slice) * sizeof(uint16_t);
-    const size_t u_os = (lw.ffn_up.rot_out > 1 && lw.ffn_up.out_signs)
-                            ? static_cast<size_t>((n_slice + 31) / 32) * sizeof(uint32_t)
-                            : 0;
+    const size_t u_os = has_u_os ? static_cast<size_t>((n_slice + 31) / 32) * sizeof(uint32_t) : 0;
     const size_t d_st = fitq::packed_col_slice_streams_bytes(lw.ffn_down, n_slice);
     const size_t d_si = (lw.ffn_down.rot_in > 1 && lw.ffn_down.sign_in)
                             ? static_cast<size_t>((n_slice + 31) / 32) * sizeof(uint32_t)
                             : 0;
 
+    lo.gu_fused_ok =
+        has_g && lw.ffn_up.is_packed() &&
+        lw.ffn_gate.code == lw.ffn_up.code &&
+        lw.ffn_gate.ncols == lw.ffn_up.ncols &&
+        lw.ffn_gate.unit == lw.ffn_up.unit &&
+        lw.ffn_gate.c256 == lw.ffn_up.c256 &&
+        lw.ffn_gate.rot_in == lw.ffn_up.rot_in &&
+        lw.ffn_gate.sign_in_name == lw.ffn_up.sign_in_name &&
+        lw.ffn_gate.rot_out == lw.ffn_up.rot_out &&
+        ((n_slice & 127) == 0) &&
+        (lw.ffn_gate.rot_out <= 1 || (n_slice % lw.ffn_gate.rot_out) == 0) &&
+        (has_g_os == has_u_os);
+
     size_t cur = 0;
-    lo.off_gate_streams = cur; cur = align64(cur + g_st);
-    lo.off_gate_srow    = cur; cur = align64(cur + g_sr);
-    lo.off_gate_osigns  = cur; cur = align64(cur + g_os);
-    lo.off_up_streams   = cur; cur = align64(cur + u_st);
-    lo.off_up_srow      = cur; cur = align64(cur + u_sr);
-    lo.off_up_osigns    = cur; cur = align64(cur + u_os);
+    if (lo.gu_fused_ok) {
+      // Pack [gate; up] contiguously per array so GPU executes 1 fused linear launch with 0 extra VRAM!
+      lo.off_gate_streams = cur; cur += g_st;
+      lo.off_up_streams   = cur; cur = align64(cur + u_st);
+      lo.off_gate_srow    = cur; cur += g_sr;
+      lo.off_up_srow      = cur; cur = align64(cur + u_sr);
+      lo.off_gate_osigns  = cur; cur += g_os;
+      lo.off_up_osigns    = cur; cur = align64(cur + u_os);
+    } else {
+      lo.off_gate_streams = cur; cur = align64(cur + g_st);
+      lo.off_gate_srow    = cur; cur = align64(cur + g_sr);
+      lo.off_gate_osigns  = cur; cur = align64(cur + g_os);
+      lo.off_up_streams   = cur; cur = align64(cur + u_st);
+      lo.off_up_srow      = cur; cur = align64(cur + u_sr);
+      lo.off_up_osigns    = cur; cur = align64(cur + u_os);
+    }
     lo.off_dn_streams   = cur; cur = align64(cur + d_st);
     lo.off_dn_signin    = cur; cur = align64(cur + d_si);
     lo.total_bytes = cur;
@@ -314,18 +480,20 @@ struct FfnSlabLayout {
 
   void pack_from_layer(const fitq::Fitq1LayerWeights& lw, int r0, int n_slice, uint8_t* dst) const {
     if (n_slice <= 0) return;
-    fitq::copy_packed_row_slice(
-        lw.ffn_gate, r0, n_slice,
-        reinterpret_cast<uint32_t*>(dst + off_gate_streams),
-        reinterpret_cast<uint16_t*>(dst + off_gate_srow),
-        (lw.ffn_gate.rot_out > 1 && lw.ffn_gate.out_signs)
-            ? reinterpret_cast<uint32_t*>(dst + off_gate_osigns)
-            : nullptr);
+    if (lw.ffn_gate.is_packed()) {
+      fitq::copy_packed_row_slice(
+          lw.ffn_gate, r0, n_slice,
+          reinterpret_cast<uint32_t*>(dst + off_gate_streams),
+          reinterpret_cast<uint16_t*>(dst + off_gate_srow),
+          (lw.ffn_gate.rot_out > 1 && lw.ffn_gate.eff_out_signs())
+              ? reinterpret_cast<uint32_t*>(dst + off_gate_osigns)
+              : nullptr);
+    }
     fitq::copy_packed_row_slice(
         lw.ffn_up, r0, n_slice,
         reinterpret_cast<uint32_t*>(dst + off_up_streams),
         reinterpret_cast<uint16_t*>(dst + off_up_srow),
-        (lw.ffn_up.rot_out > 1 && lw.ffn_up.out_signs)
+        (lw.ffn_up.rot_out > 1 && lw.ffn_up.eff_out_signs())
             ? reinterpret_cast<uint32_t*>(dst + off_up_osigns)
             : nullptr);
     fitq::copy_packed_col_slice(
@@ -340,20 +508,36 @@ struct FfnSlabLayout {
 struct Fitq1LayerRuntime {
   // Norms & biases (VRAM)
   float* d_attn_norm = nullptr;
+  float* d_attn_norm_bias = nullptr;
   float* d_q_norm = nullptr;
   float* d_k_norm = nullptr;
   float* d_post_attn_norm = nullptr;
   float* d_ffn_norm = nullptr;
+  float* d_ffn_norm_bias = nullptr;
   float* d_post_ffn_norm = nullptr;
   float* d_layer_scalar = nullptr;
   float* d_bq = nullptr;
   float* d_bk = nullptr;
   float* d_bv = nullptr;
+  float* d_bo = nullptr;
+  float* d_b_ffn_gate = nullptr;
+  float* d_b_ffn_up = nullptr;
+  float* d_b_ffn_down = nullptr;
+
+  // Optional custom RoPE inv_freq tables (`Linear`, `YaRN`, `LongRoPE` short/long)
+  float* d_rope_inv_freq_short = nullptr;
+  float* d_rope_inv_freq_long = nullptr;
+  float rope_mscale_short = 1.0f;
+  float rope_mscale_long = 1.0f;
 
   // Attention weights (VRAM)
   uint32_t* d_sign_in_qkv = nullptr;
   bool qkvg_share_rot = false;
-  DevFitq1Mat wq, wk, wv, wgate, wo;
+  DevFitq1Mat wq, wk, wv, wqkv, wqkvg, wgate, wo;
+  int qkvg_nseg = 0;
+  int qkvg_end_row[4] = {0, 0, 0, 0};
+  int qkvg_ldy[4] = {0, 0, 0, 0};
+  uint8_t qkvg_seg_kind[4] = {0, 0, 0, 0};
 
   // KV Cache (VRAM)
   int swa_ring_cap = 0;
@@ -367,6 +551,8 @@ struct Fitq1LayerRuntime {
   int n_vram = 0;
   int n_dma = 0;
   int n_cpu = 0;
+  bool ffn_uses_dev_mats = false;  // Full-VRAM non-packed Plain8 / Exact FFN fallback
+  DevFitq1Mat ffn_gate_mat, ffn_up_mat, ffn_down_mat;
   bool gu_share_rot = false;
   uint32_t* d_ffn_gate_sign_in = nullptr;
   uint32_t* d_ffn_up_sign_in = nullptr;
@@ -480,6 +666,7 @@ class Fitq1EngineBackend final : public EngineBackend {
     }
 
     d_output_norm_ = upload_fp32_vec(fw.output_norm);
+    d_output_norm_bias_ = upload_fp32_vec(fw.output_norm_bias);
     head_ = upload_fitq1_mat(fw.head);
 
     int pci_bus_id = 0;
@@ -527,10 +714,12 @@ class Fitq1EngineBackend final : public EngineBackend {
       max_n_ff_ = std::max(max_n_ff_, ls.n_ff);
 
       rt.d_attn_norm = upload_fp32_vec(lw.attn_norm);
+      rt.d_attn_norm_bias = upload_fp32_vec(lw.attn_norm_bias);
       rt.d_q_norm = upload_fp32_vec(lw.q_norm);
       rt.d_k_norm = upload_fp32_vec(lw.k_norm);
       rt.d_post_attn_norm = upload_fp32_vec(lw.post_attn_norm);
       rt.d_ffn_norm = upload_fp32_vec(lw.ffn_norm);
+      rt.d_ffn_norm_bias = upload_fp32_vec(lw.ffn_norm_bias);
       rt.d_post_ffn_norm = upload_fp32_vec(lw.post_ffn_norm);
       if (lw.has_layer_scalar) {
         std::vector<float> sv(1, lw.layer_scalar);
@@ -539,20 +728,87 @@ class Fitq1EngineBackend final : public EngineBackend {
       rt.d_bq = upload_fp32_vec(lw.bq);
       rt.d_bk = upload_fp32_vec(lw.bk);
       rt.d_bv = upload_fp32_vec(lw.bv);
+      rt.d_bo = upload_fp32_vec(lw.bo);
+      rt.d_b_ffn_gate = upload_fp32_vec(lw.b_ffn_gate);
+      rt.d_b_ffn_up = upload_fp32_vec(lw.b_ffn_up);
+      rt.d_b_ffn_down = upload_fp32_vec(lw.b_ffn_down);
 
-      // Attention projections (share `d_sign_in_qkv` across Q/K/V/Gate when identical -> 1 input rotation!).
-      if (lw.wq.sign_in && lw.wq.rot_in > 1) {
-        rt.d_sign_in_qkv = upload_dev_array(lw.wq.sign_in, static_cast<size_t>((lw.wq.ncols + 31) / 32));
+      if (ls.needs_custom_rope_table() && ls.rope_dim > 0 && ls.rope_base > 0.0f) {
+        std::vector<float> inv_s;
+        model::compute_rope_inv_freq(ls, 1, inv_s, rt.rope_mscale_short);
+        rt.d_rope_inv_freq_short = upload_fp32_vec(inv_s);
+        if (ls.rope_scaling_kind == model::RopeScalingKind::LongRoPE && !ls.rope_long_factor.empty()) {
+          std::vector<float> inv_l;
+          model::compute_rope_inv_freq(ls, ls.rope_llama3_orig_ctx + 1, inv_l, rt.rope_mscale_long);
+          rt.d_rope_inv_freq_long = upload_fp32_vec(inv_l);
+        } else {
+          rt.rope_mscale_long = rt.rope_mscale_short;
+        }
       }
-      auto same_q_rot = [&](const fitq::Fitq1MatrixView& m) {
-        if (!m.valid()) return true;
-        return (m.rot_in == lw.wq.rot_in) && (m.sign_in_name == lw.wq.sign_in_name);
-      };
-      rt.qkvg_share_rot = same_q_rot(lw.wk) && same_q_rot(lw.wv) && same_q_rot(lw.wgate);
-      rt.wq = upload_fitq1_mat(lw.wq, rt.d_sign_in_qkv);
-      rt.wk = upload_fitq1_mat(lw.wk, same_q_rot(lw.wk) ? rt.d_sign_in_qkv : nullptr);
-      if (lw.wv.valid()) rt.wv = upload_fitq1_mat(lw.wv, same_q_rot(lw.wv) ? rt.d_sign_in_qkv : nullptr);
-      if (lw.wgate.valid()) rt.wgate = upload_fitq1_mat(lw.wgate, same_q_rot(lw.wgate) ? rt.d_sign_in_qkv : nullptr);
+
+      // Attention projections (fused `wqkv` OR separate `wq/wk/wv/wgate` sharing `d_sign_in_qkv` when identical)
+      if (lw.wqkv.valid()) {
+        any_fused_qkv_ = true;
+        max_qkv_dim_ = std::max(max_qkv_dim_, lw.wqkv.nrows);
+        if (lw.wqkv.sign_in && lw.wqkv.rot_in > 1) {
+          rt.d_sign_in_qkv = upload_dev_array(lw.wqkv.sign_in, static_cast<size_t>((lw.wqkv.ncols + 31) / 32));
+        }
+        rt.wqkv = upload_fitq1_mat(lw.wqkv, rt.d_sign_in_qkv);
+        rt.qkvg_share_rot = (!lw.wgate.valid()) ||
+                            (lw.wgate.rot_in == lw.wqkv.rot_in && lw.wgate.sign_in_name == lw.wqkv.sign_in_name);
+        if (lw.wgate.valid()) rt.wgate = upload_fitq1_mat(lw.wgate, rt.qkvg_share_rot ? rt.d_sign_in_qkv : nullptr);
+      } else {
+        if (lw.wq.sign_in && lw.wq.rot_in > 1) {
+          rt.d_sign_in_qkv = upload_dev_array(lw.wq.sign_in, static_cast<size_t>((lw.wq.ncols + 31) / 32));
+        }
+        auto same_q_rot = [&](const fitq::Fitq1MatrixView& m) {
+          if (!m.valid()) return true;
+          return (m.rot_in == lw.wq.rot_in) && (m.sign_in_name == lw.wq.sign_in_name);
+        };
+        rt.qkvg_share_rot = same_q_rot(lw.wk) && same_q_rot(lw.wv) && same_q_rot(lw.wgate);
+
+        const fitq::Fitq1MatrixView* qkvg_mats[4] = {};
+        uint8_t qkvg_kinds[4] = {};
+        int qkvg_cnt = 0;
+        if (lw.wq.valid()) { qkvg_mats[qkvg_cnt] = &lw.wq; qkvg_kinds[qkvg_cnt++] = 0; }
+        if (lw.wk.valid()) { qkvg_mats[qkvg_cnt] = &lw.wk; qkvg_kinds[qkvg_cnt++] = 1; }
+        if (!ls.k_eq_v && lw.wv.valid()) { qkvg_mats[qkvg_cnt] = &lw.wv; qkvg_kinds[qkvg_cnt++] = 2; }
+        if (ls.has_attn_gate && lw.wgate.valid()) { qkvg_mats[qkvg_cnt] = &lw.wgate; qkvg_kinds[qkvg_cnt++] = 3; }
+
+        bool can_fuse_qkvg = (qkvg_cnt >= 2) && rt.qkvg_share_rot && qkvg_mats[0]->is_packed();
+        if (can_fuse_qkvg) {
+          const auto& m0 = *qkvg_mats[0];
+          const bool os0 = (m0.rot_out > 1 && m0.eff_out_signs() != nullptr);
+          for (int i = 0; i < qkvg_cnt; ++i) {
+            const auto& mi = *qkvg_mats[i];
+            const bool osi = (mi.rot_out > 1 && mi.eff_out_signs() != nullptr);
+            if (!mi.is_packed() || mi.code != m0.code || mi.ncols != m0.ncols ||
+                mi.unit != m0.unit || mi.c256 != m0.c256 || mi.rot_out != m0.rot_out ||
+                ((mi.nrows & 127) != 0) ||
+                (mi.rot_out > 1 && (mi.nrows % mi.rot_out) != 0) ||
+                (osi != os0)) {
+              can_fuse_qkvg = false;
+              break;
+            }
+          }
+        }
+        if (can_fuse_qkvg) {
+          rt.wqkvg = upload_fused_packed_mats(qkvg_mats, qkvg_cnt, rt.d_sign_in_qkv);
+          rt.qkvg_nseg = qkvg_cnt;
+          int cum_rows = 0;
+          for (int i = 0; i < qkvg_cnt; ++i) {
+            cum_rows += qkvg_mats[i]->nrows;
+            rt.qkvg_end_row[i] = cum_rows;
+            rt.qkvg_ldy[i] = qkvg_mats[i]->nrows;
+            rt.qkvg_seg_kind[i] = qkvg_kinds[i];
+          }
+        } else {
+          rt.wq = upload_fitq1_mat(lw.wq, rt.d_sign_in_qkv);
+          rt.wk = upload_fitq1_mat(lw.wk, same_q_rot(lw.wk) ? rt.d_sign_in_qkv : nullptr);
+          if (lw.wv.valid()) rt.wv = upload_fitq1_mat(lw.wv, same_q_rot(lw.wv) ? rt.d_sign_in_qkv : nullptr);
+          if (lw.wgate.valid()) rt.wgate = upload_fitq1_mat(lw.wgate, same_q_rot(lw.wgate) ? rt.d_sign_in_qkv : nullptr);
+        }
+      }
       rt.wo = upload_fitq1_mat(lw.wo);
 
       // KV Cache allocation (INT8 + FP16 scales OR FP16)
@@ -589,6 +845,19 @@ class Fitq1EngineBackend final : public EngineBackend {
         vx::fail("Fitq1EngineBackend: layer {} split sum ({}+{}+{}) != n_ff={}",
                  l, rt.n_vram, rt.n_dma, rt.n_cpu, ls.n_ff);
       }
+      const bool ffn_all_packed = lw.ffn_up.is_packed() && lw.ffn_down.is_packed() &&
+                                  (!ls.has_ffn_gate || lw.ffn_gate.is_packed());
+      if (!ffn_all_packed) {
+        if (rt.n_dma > 0 || rt.n_cpu > 0) {
+          vx::fail("Fitq1EngineBackend: layer {} has non-packed FFN (Plain8/Exact) which requires Full-VRAM", l);
+        }
+        rt.ffn_uses_dev_mats = true;
+        max_ffn_slice = std::max(max_ffn_slice, ls.n_ff);
+        if (ls.has_ffn_gate) rt.ffn_gate_mat = upload_fitq1_mat(lw.ffn_gate);
+        rt.ffn_up_mat = upload_fitq1_mat(lw.ffn_up);
+        rt.ffn_down_mat = upload_fitq1_mat(lw.ffn_down);
+        continue;
+      }
       if ((rt.n_vram % lw.ffn_rot_align) != 0 || (rt.n_dma % lw.ffn_rot_align) != 0 ||
           (rt.n_cpu % lw.ffn_rot_align) != 0) {
         vx::fail("Fitq1EngineBackend: layer {} split ({}/{}/{}) not aligned to ffn_rot_align={}",
@@ -597,29 +866,31 @@ class Fitq1EngineBackend final : public EngineBackend {
       if (rt.n_dma > 0 || rt.n_cpu > 0) any_offload_ = true;
       max_ffn_slice = std::max({max_ffn_slice, rt.n_vram, rt.n_dma, rt.n_cpu});
 
-      rt.gate_code = lw.ffn_gate.code;
+      const fitq::Fitq1MatrixView& ffn_in_ref = ls.has_ffn_gate ? lw.ffn_gate : lw.ffn_up;
+      rt.gate_code = ls.has_ffn_gate ? lw.ffn_gate.code : 0;
       rt.up_code = lw.ffn_up.code;
       rt.dn_code = lw.ffn_down.code;
-      rt.gate_unit = lw.ffn_gate.unit;
+      rt.gate_unit = ls.has_ffn_gate ? lw.ffn_gate.unit : 0.0f;
       rt.up_unit = lw.ffn_up.unit;
       rt.dn_unit = lw.ffn_down.unit;
-      rt.gate_c256 = lw.ffn_gate.c256;
+      rt.gate_c256 = ls.has_ffn_gate ? lw.ffn_gate.c256 : 0;
       rt.up_c256 = lw.ffn_up.c256;
       rt.dn_c256 = lw.ffn_down.c256;
-      rt.gate_rot_out = lw.ffn_gate.rot_out;
+      rt.gate_rot_out = ls.has_ffn_gate ? lw.ffn_gate.rot_out : 1;
       rt.up_rot_out = lw.ffn_up.rot_out;
       rt.dn_rot_in = lw.ffn_down.rot_in;
       rt.dn_rot_out = lw.ffn_down.rot_out;
-      rt.gate_has_osigns = (lw.ffn_gate.rot_out > 1 && lw.ffn_gate.out_signs != nullptr);
-      rt.up_has_osigns = (lw.ffn_up.rot_out > 1 && lw.ffn_up.out_signs != nullptr);
+      rt.gate_has_osigns = (ls.has_ffn_gate && lw.ffn_gate.rot_out > 1 && lw.ffn_gate.eff_out_signs() != nullptr);
+      rt.up_has_osigns = (lw.ffn_up.rot_out > 1 && lw.ffn_up.eff_out_signs() != nullptr);
       rt.dn_has_signin = (lw.ffn_down.rot_in > 1 && lw.ffn_down.sign_in != nullptr);
 
-      rt.ffn_gate_rot_in = lw.ffn_gate.rot_in;
+      rt.ffn_gate_rot_in = ffn_in_ref.rot_in;
       rt.ffn_up_rot_in = lw.ffn_up.rot_in;
-      rt.gu_share_rot = (lw.ffn_gate.rot_in == lw.ffn_up.rot_in) &&
-                        (lw.ffn_gate.sign_in_name == lw.ffn_up.sign_in_name);
-      if (lw.ffn_gate.sign_in && lw.ffn_gate.rot_in > 1) {
-        rt.d_ffn_gate_sign_in = upload_dev_array(lw.ffn_gate.sign_in, static_cast<size_t>((spec_.n_embd + 31) / 32));
+      rt.gu_share_rot = (!ls.has_ffn_gate) ||
+                        ((lw.ffn_gate.rot_in == lw.ffn_up.rot_in) &&
+                         (lw.ffn_gate.sign_in_name == lw.ffn_up.sign_in_name));
+      if (ffn_in_ref.sign_in && ffn_in_ref.rot_in > 1) {
+        rt.d_ffn_gate_sign_in = upload_dev_array(ffn_in_ref.sign_in, static_cast<size_t>((spec_.n_embd + 31) / 32));
       }
       if (!rt.gu_share_rot && lw.ffn_up.sign_in && lw.ffn_up.rot_in > 1) {
         rt.d_ffn_up_sign_in = upload_dev_array(lw.ffn_up.sign_in, static_cast<size_t>((spec_.n_embd + 31) / 32));
@@ -627,10 +898,10 @@ class Fitq1EngineBackend final : public EngineBackend {
 
       rt.d_dn_s_row = upload_dev_array(lw.ffn_down.s_row, static_cast<size_t>(spec_.n_embd));
       rt.h_dn_s_row.assign(lw.ffn_down.s_row, lw.ffn_down.s_row + spec_.n_embd);
-      if (lw.ffn_down.out_signs && lw.ffn_down.rot_out > 1) {
+      if (lw.ffn_down.eff_out_signs() && lw.ffn_down.rot_out > 1) {
         const size_t n_os = static_cast<size_t>((spec_.n_embd + 31) / 32);
-        rt.d_dn_out_signs = upload_dev_array(lw.ffn_down.out_signs, n_os);
-        rt.h_dn_out_signs.assign(lw.ffn_down.out_signs, lw.ffn_down.out_signs + n_os);
+        rt.d_dn_out_signs = upload_dev_array(lw.ffn_down.eff_out_signs(), n_os);
+        rt.h_dn_out_signs.assign(lw.ffn_down.eff_out_signs(), lw.ffn_down.eff_out_signs() + n_os);
       }
 
       // 1) Static VRAM FFN slice [0 .. n_vram)
@@ -789,6 +1060,9 @@ class Fitq1EngineBackend final : public EngineBackend {
     if (any_attn_gate) {
       AXD_F1_CK(cudaMalloc(&d_attn_gate_, mb * max_q_dim_ * sizeof(float)));
     }
+    if (any_fused_qkv_ && max_qkv_dim_ > 0) {
+      AXD_F1_CK(cudaMalloc(&d_qkv_tmp_, mb * max_qkv_dim_ * sizeof(float)));
+    }
     AXD_F1_CK(cudaMalloc(&d_proj_tmp_, mb * spec_.n_embd * sizeof(float)));
     AXD_F1_CK(cudaMalloc(&d_gate_buf_, mb * max_ffn_buf * sizeof(float)));
     AXD_F1_CK(cudaMalloc(&d_up_buf_, mb * max_ffn_buf * sizeof(float)));
@@ -822,6 +1096,7 @@ class Fitq1EngineBackend final : public EngineBackend {
     AXD_F1_CK(cudaMallocHost(&h_top20_val_pin_, static_cast<size_t>(kMaxSpecWindow) * kern::gpu::kTopK20 * sizeof(float)));
     AXD_F1_CK(cudaMallocHost(&h_top20_idx_pin_, static_cast<size_t>(kMaxSpecWindow) * kern::gpu::kTopK20 * sizeof(int32_t)));
     AXD_F1_CK(cudaMallocHost(&h_argmax_pin_, static_cast<size_t>(kMaxSpecWindow) * sizeof(int32_t)));
+    AXD_F1_CK(gpu_sampler_.init());
 
     // KV commit descriptors
     {
@@ -840,10 +1115,32 @@ class Fitq1EngineBackend final : public EngineBackend {
     AXD_F1_CK(cudaMalloc(&d_slots_swa_, static_cast<size_t>(kMaxSpecWindow) * sizeof(int32_t)));
     AXD_F1_CK(cudaMalloc(&d_slots_glob_, static_cast<size_t>(kMaxSpecWindow) * sizeof(int32_t)));
     AXD_F1_CK(cudaMalloc(&d_tree_mask_, static_cast<size_t>(kMaxSpecWindow) * sizeof(uint32_t)));
+    AXD_F1_CK(cudaMalloc(&d_step_meta_, sizeof(Fitq1StepMeta)));
+    h_positions_pin_cap_ = std::max(kMaxSpecWindow, max_batch_);
+    AXD_F1_CK(cudaMallocHost(&h_positions_pin_, static_cast<size_t>(h_positions_pin_cap_) * sizeof(int32_t)));
+    AXD_F1_CK(cudaMallocHost(&h_slots_swa_pin_, static_cast<size_t>(kMaxSpecWindow) * sizeof(int32_t)));
+    AXD_F1_CK(cudaMallocHost(&h_slots_glob_pin_, static_cast<size_t>(kMaxSpecWindow) * sizeof(int32_t)));
+    AXD_F1_CK(cudaMallocHost(&h_tree_mask_pin_, static_cast<size_t>(kMaxSpecWindow) * sizeof(uint32_t)));
+    AXD_F1_CK(cudaMallocHost(&h_step_meta_pin_, sizeof(Fitq1StepMeta)));
 
-    // Zero-copy mapped pinned host buffers for CPU AVX2 spin-doorbell & FFN output join!
-    AXD_F1_CK(cudaHostAlloc(&h_embd_stage_pin_, static_cast<size_t>(kMaxSpecWindow) * spec_.n_embd * sizeof(float),
-                            cudaHostAllocDefault));
+    if (const char* cg = std::getenv("VXD_DISABLE_CUDA_GRAPH"); cg && cg[0] == '1') {
+      cuda_graph_disabled_ = true;
+    }
+    if (const char* cg2 = std::getenv("AXD_DISABLE_CUDA_GRAPH"); cg2 && cg2[0] == '1') {
+      cuda_graph_disabled_ = true;
+    }
+
+    // Pinned host staging buffer for both Decode (M<=32) and Prefill chunks (M<=max_batch_, zero pageable sync bounce!).
+    const int req_embd_cap = std::max(kMaxSpecWindow, max_batch_);
+    if (cudaHostAlloc(&h_embd_stage_pin_, static_cast<size_t>(req_embd_cap) * spec_.n_embd * sizeof(float),
+                      cudaHostAllocDefault) == cudaSuccess) {
+      h_embd_stage_cap_ = req_embd_cap;
+    } else {
+      (void)cudaGetLastError();
+      AXD_F1_CK(cudaHostAlloc(&h_embd_stage_pin_, static_cast<size_t>(kMaxSpecWindow) * spec_.n_embd * sizeof(float),
+                              cudaHostAllocDefault));
+      h_embd_stage_cap_ = kMaxSpecWindow;
+    }
     if (any_cpu_slice) {
       AXD_F1_CK(cudaHostAlloc(&h_cpu_i8_pin_, static_cast<size_t>(kMaxSpecWindow) * spec_.n_embd * sizeof(int8_t),
                               cudaHostAllocMapped));
@@ -878,6 +1175,7 @@ class Fitq1EngineBackend final : public EngineBackend {
     (void)cudaSetDevice(cfg_.device);
     if (compute_stream_) (void)cudaStreamSynchronize(compute_stream_);
     if (dma_stream_) (void)cudaStreamSynchronize(dma_stream_);
+    invalidate_cuda_graphs();
     if (cpu_pool_) {
       (void)cpu_pool_->wait();
       cpu_pool_.reset();
@@ -888,11 +1186,14 @@ class Fitq1EngineBackend final : public EngineBackend {
     auto cst = [](cudaStream_t& st) { if (st) { (void)cudaStreamDestroy(st); st = nullptr; } };
 
     for (auto& rt : layers_) {
-      cf(rt.d_attn_norm); cf(rt.d_q_norm); cf(rt.d_k_norm);
-      cf(rt.d_post_attn_norm); cf(rt.d_ffn_norm); cf(rt.d_post_ffn_norm);
-      cf(rt.d_layer_scalar); cf(rt.d_bq); cf(rt.d_bk); cf(rt.d_bv);
-      free_dev_mat(rt.wq); free_dev_mat(rt.wk); free_dev_mat(rt.wv);
-      free_dev_mat(rt.wgate); free_dev_mat(rt.wo);
+      cf(rt.d_attn_norm); cf(rt.d_attn_norm_bias); cf(rt.d_q_norm); cf(rt.d_k_norm);
+      cf(rt.d_post_attn_norm); cf(rt.d_ffn_norm); cf(rt.d_ffn_norm_bias); cf(rt.d_post_ffn_norm);
+      cf(rt.d_layer_scalar); cf(rt.d_bq); cf(rt.d_bk); cf(rt.d_bv); cf(rt.d_bo);
+      cf(rt.d_b_ffn_gate); cf(rt.d_b_ffn_up); cf(rt.d_b_ffn_down);
+      cf(rt.d_rope_inv_freq_short); cf(rt.d_rope_inv_freq_long);
+      free_dev_mat(rt.wq); free_dev_mat(rt.wk); free_dev_mat(rt.wv); free_dev_mat(rt.wqkv);
+      free_dev_mat(rt.wqkvg); free_dev_mat(rt.wgate); free_dev_mat(rt.wo);
+      free_dev_mat(rt.ffn_gate_mat); free_dev_mat(rt.ffn_up_mat); free_dev_mat(rt.ffn_down_mat);
       cf(rt.d_sign_in_qkv);
       if (rt.d_v_cache && rt.d_v_cache != rt.d_k_cache) { cf(rt.d_v_cache); } else { rt.d_v_cache = nullptr; }
       cf(rt.d_k_cache);
@@ -922,6 +1223,7 @@ class Fitq1EngineBackend final : public EngineBackend {
     }
     layers_.clear();
     cf(d_output_norm_);
+    cf(d_output_norm_bias_);
     free_dev_mat(head_);
     for (int i = 0; i < 2; ++i) {
       cf(d_dma_pingpong_[i]);
@@ -941,7 +1243,7 @@ class Fitq1EngineBackend final : public EngineBackend {
     cev(ev_embd_copied_);
     embd_pin_pending_ = false;
     cf(d_x_); cf(d_x_norm_); cf(d_q_); cf(d_attn_out_); cf(d_k_raw_); cf(d_v_raw_);
-    cf(d_attn_gate_); cf(d_proj_tmp_); cf(d_gate_buf_); cf(d_up_buf_); cf(d_ffn_accum_);
+    cf(d_attn_gate_); cf(d_qkv_tmp_); cf(d_proj_tmp_); cf(d_gate_buf_); cf(d_up_buf_); cf(d_ffn_accum_);
     cf(d_act_i8_); cf(d_act_scale_); cf(d_act_sum_);
     cf(d_ffn_in_i8_); cf(d_ffn_in_scale_); cf(d_ffn_in_sum_);
     cf(d_rot_f32_tmp_); cf(d_ffn_in_rot_f32_);
@@ -949,8 +1251,12 @@ class Fitq1EngineBackend final : public EngineBackend {
     cf(d_argmax_pval_); cf(d_argmax_pidx_);
     cf(d_top20_s1_val_); cf(d_top20_s1_idx_); cf(d_top20_val_); cf(d_top20_idx_);
     chf(h_top20_val_pin_); chf(h_top20_idx_pin_); chf(h_argmax_pin_);
+    gpu_sampler_.free_all();
     cf(d_kv_commit_descs_);
     cf(d_positions_); cf(d_slots_swa_); cf(d_slots_glob_); cf(d_tree_mask_);
+    cf(d_step_meta_);
+    chf(h_positions_pin_); chf(h_slots_swa_pin_); chf(h_slots_glob_pin_);
+    chf(h_tree_mask_pin_); chf(h_step_meta_pin_);
     cf(d_tap_bf16_); d_tap_alloc_bytes_ = 0;
     chf(h_embd_stage_pin_);
     chf(h_cpu_i8_pin_); chf(h_cpu_scale_pin_); chf(h_cpu_sum_pin_);
@@ -1022,6 +1328,7 @@ class Fitq1EngineBackend final : public EngineBackend {
                       std::equal(layer_ids.begin(), layer_ids.end(), tap_layer_ids_.begin());
     on_prefill_tap_chunk_ = std::move(on_prefill_chunk);
     if (same && (layer_ids.empty() || d_tap_bf16_ != nullptr)) return;
+    invalidate_cuda_graphs();
     tap_layer_ids_.assign(layer_ids.begin(), layer_ids.end());
     if (tap_layer_ids_.empty()) return;
     for (int32_t lid : tap_layer_ids_) {
@@ -1090,7 +1397,8 @@ class Fitq1EngineBackend final : public EngineBackend {
 
   int32_t prefill(std::span<const int32_t> prompt_tokens,
                   float* last_logits_out,
-                  std::span<const MultimodalEmbedSpan> mm_spans) override {
+                  std::span<const MultimodalEmbedSpan> mm_spans,
+                  bool keep_device_logits) override {
     AXD_F1_CK(cudaSetDevice(cfg_.device));
     if (prompt_tokens.empty()) vx::fail("Fitq1EngineBackend::prefill: empty prompt");
     if (static_cast<int64_t>(seq_len_) + static_cast<int64_t>(prompt_tokens.size()) >
@@ -1128,7 +1436,8 @@ class Fitq1EngineBackend final : public EngineBackend {
     }();
     bool used_sc = false;
     if (!sc_disabled && any_offload_ && total > static_cast<size_t>(micro_tile)) {
-      used_sc = try_prefill_layer_first_superchunk(prompt_tokens, last_logits_out, mm_spans, micro_tile, next_tok);
+      used_sc = try_prefill_layer_first_superchunk(prompt_tokens, last_logits_out, mm_spans,
+                                                   micro_tile, next_tok, keep_device_logits);
     }
 
     const size_t pf_cap = static_cast<size_t>(max_batch_);
@@ -1164,7 +1473,8 @@ class Fitq1EngineBackend final : public EngineBackend {
                    /*need_host_logits=*/(is_last && last_logits_out != nullptr),
                    /*want_top20=*/false,
                    /*skip_lm_head=*/(!is_last),
-                   chunk_spans);
+                   chunk_spans,
+                   /*keep_device_logits=*/(is_last && keep_device_logits));
       seq_len_ += chunk;
       max_seq_since_reset_ = std::max(max_seq_since_reset_, seq_len_);
       if (on_prefill_tap_chunk_ && d_tap_bf16_ != nullptr) {
@@ -1193,7 +1503,7 @@ class Fitq1EngineBackend final : public EngineBackend {
     return next_tok;
   }
 
-  int32_t decode_one(int32_t token_id, float* logits_out) override {
+  int32_t decode_one(int32_t token_id, float* logits_out, bool keep_device_logits) override {
     AXD_F1_CK(cudaSetDevice(cfg_.device));
     if (seq_len_ >= cfg_.max_context) {
       vx::fail("Fitq1EngineBackend::decode_one: seq_len {} reached max_context {}",
@@ -1204,7 +1514,8 @@ class Fitq1EngineBackend final : public EngineBackend {
     forward_body(&token_id, 1, seq_len_, &pos, nullptr, nullptr, nullptr,
                  /*is_prefill_chunk=*/false, /*last_token_logits_only=*/false,
                  /*need_host_logits=*/(logits_out != nullptr),
-                 /*want_top20=*/false, /*skip_lm_head=*/false, {});
+                 /*want_top20=*/false, /*skip_lm_head=*/false, {},
+                 keep_device_logits);
     AXD_F1_CK(cudaMemcpyAsync(h_argmax_pin_, d_argmax_, sizeof(int32_t),
                               cudaMemcpyDeviceToHost, compute_stream_));
     if (logits_out) {
@@ -1226,7 +1537,8 @@ class Fitq1EngineBackend final : public EngineBackend {
   void evaluate_tree(const TreeWindow& tree,
                      int32_t* argmax_per_node,
                      float* logits_out,
-                     Top20Row* top20_out) override {
+                     Top20Row* top20_out,
+                     bool keep_device_logits) override {
     AXD_F1_CK(cudaSetDevice(cfg_.device));
     const int M = static_cast<int>(tree.tokens.size());
     if (M <= 0 || M > kMaxSpecWindow) {
@@ -1279,7 +1591,7 @@ class Fitq1EngineBackend final : public EngineBackend {
                  pos.data(), last_slots_swa_.data(), last_slots_glob_.data(),
                  mask.data(), /*is_prefill_chunk=*/false, /*last_token_logits_only=*/false,
                  /*need_host_logits=*/(logits_out != nullptr), want_top20,
-                 /*skip_lm_head=*/false, {});
+                 /*skip_lm_head=*/false, {}, keep_device_logits);
 
     if (argmax_per_node) {
       AXD_F1_CK(cudaMemcpyAsync(h_argmax_pin_, d_argmax_,
@@ -1313,6 +1625,81 @@ class Fitq1EngineBackend final : public EngineBackend {
     const auto t1 = std::chrono::steady_clock::now();
     stats_.decode_steps += 1;
     stats_.decode_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+  }
+
+  void copy_logit_row(int row, float* dst_host) override {
+    AXD_F1_CK(cudaSetDevice(cfg_.device));
+    if (row < 0 || row >= kMaxSpecWindow || !dst_host) {
+      vx::fail("Fitq1EngineBackend::copy_logit_row: invalid row {}", row);
+    }
+    const float eff_mult = last_logits_scaled_ ? 1.0f : spec_.output_multiplier;
+    const float eff_cap = last_logits_scaled_ ? 0.0f : spec_.final_logit_softcap;
+    AXD_F1_CK(kern::gpu::gpu_copy_logit_row(
+        compute_stream_, gpu_sampler_, d_logits_, row, spec_.n_vocab, eff_mult, eff_cap, dst_host));
+  }
+
+  void query_gpu_tree_probs(int M, float temperature, float min_p,
+                            const GpuLogitQuery& q, GpuRowProbStats& out,
+                            const uint64_t* const* row_masks, int mask_words) override {
+    AXD_F1_CK(cudaSetDevice(cfg_.device));
+    if (M <= 0 || M > kMaxSpecWindow || q.count < 0 || q.count > GpuLogitQuery::kMaxEdges) {
+      vx::fail("Fitq1EngineBackend::query_gpu_tree_probs: invalid M={} or q.count={}", M, q.count);
+    }
+    kern::gpu::DevEdgeQuery64 dq{};
+    dq.count = q.count;
+    for (int i = 0; i < q.count; ++i) {
+      dq.row[i] = q.row[i];
+      dq.tok[i] = q.tok[i];
+    }
+    const float eff_mult = last_logits_scaled_ ? 1.0f : spec_.output_multiplier;
+    const float eff_cap = last_logits_scaled_ ? 0.0f : spec_.final_logit_softcap;
+    AXD_F1_CK(kern::gpu::gpu_query_tree_probs(
+        compute_stream_, gpu_sampler_, d_logits_, M, spec_.n_vocab,
+        eff_mult, eff_cap, temperature, min_p, dq,
+        out.row_max, out.row_Z, out.edge_prob, row_masks, mask_words));
+  }
+
+  void query_gpu_row_tok_probs(int row, float temperature, float min_p,
+                               float row_max, double row_Z,
+                               const int32_t* tok_ids, int n_toks, float* probs_out,
+                               const uint64_t* row_mask, int mask_words) override {
+    AXD_F1_CK(cudaSetDevice(cfg_.device));
+    if (row < 0 || row >= kMaxSpecWindow || n_toks < 0 || n_toks > GpuLogitQuery::kMaxEdges) {
+      vx::fail("Fitq1EngineBackend::query_gpu_row_tok_probs: invalid row={} n_toks={}", row, n_toks);
+    }
+    if (n_toks == 0) return;
+    kern::gpu::DevTokList64 dl{};
+    dl.count = n_toks;
+    for (int i = 0; i < n_toks; ++i) dl.ids[i] = tok_ids[i];
+    const float eff_mult = last_logits_scaled_ ? 1.0f : spec_.output_multiplier;
+    const float eff_cap = last_logits_scaled_ ? 0.0f : spec_.final_logit_softcap;
+    AXD_F1_CK(kern::gpu::gpu_query_row_tok_probs(
+        compute_stream_, gpu_sampler_, d_logits_, row, spec_.n_vocab,
+        eff_mult, eff_cap, temperature, min_p, row_max, row_Z, dl, probs_out, row_mask, mask_words));
+  }
+
+  int32_t sample_gpu_residual_row(int row, float temperature, float min_p,
+                                  float row_max, double row_Z,
+                                  const GpuSparseSub& sub, double u_rand,
+                                  const uint64_t* row_mask, int mask_words) override {
+    AXD_F1_CK(cudaSetDevice(cfg_.device));
+    if (row < 0 || row >= kMaxSpecWindow || sub.count < 0 || sub.count > GpuSparseSub::kMaxEntries) {
+      vx::fail("Fitq1EngineBackend::sample_gpu_residual_row: invalid row={} sub.count={}", row, sub.count);
+    }
+    kern::gpu::DevSparseSub64 dsub{};
+    dsub.count = sub.count;
+    for (int i = 0; i < sub.count; ++i) {
+      dsub.ids[i] = sub.ids[i];
+      dsub.probs[i] = sub.probs[i];
+    }
+    const float eff_mult = last_logits_scaled_ ? 1.0f : spec_.output_multiplier;
+    const float eff_cap = last_logits_scaled_ ? 0.0f : spec_.final_logit_softcap;
+    int32_t out_tok = 0;
+    AXD_F1_CK(kern::gpu::gpu_sample_residual_row(
+        compute_stream_, gpu_sampler_, d_logits_, row, spec_.n_vocab,
+        eff_mult, eff_cap, temperature, min_p, row_max, row_Z,
+        dsub, u_rand, out_tok, row_mask, mask_words));
+    return out_tok;
   }
 
   void commit_tree_path(std::span<const int32_t> accepted_nodes) override {
@@ -1351,12 +1738,40 @@ class Fitq1EngineBackend final : public EngineBackend {
       host_spin_wait_event(ev_embd_copied_);
       embd_pin_pending_ = false;
     }
-    if (M <= kMaxSpecWindow && h_embd_stage_pin_) {
-      for (int m = 0; m < M; ++m) {
-        dequant_token_embedding(token_ids[m],
-                                h_embd_stage_pin_ + static_cast<size_t>(m) * spec_.n_embd,
-                                spec_.embd_scale);
+    auto fill_embeds = [&](float* dst_buf) {
+      const int hw_t = static_cast<int>(std::thread::hardware_concurrency());
+      const int nt = (M >= 128 && hw_t > 1) ? std::min({8, hw_t, M / 32}) : 1;
+      if (nt <= 1) {
+        for (int m = 0; m < M; ++m) {
+          dequant_token_embedding(token_ids[m],
+                                  dst_buf + static_cast<size_t>(m) * spec_.n_embd,
+                                  spec_.embd_scale);
+        }
+      } else {
+        std::vector<std::thread> workers;
+        workers.reserve(static_cast<size_t>(nt - 1));
+        for (int t = 1; t < nt; ++t) {
+          const int m0 = (M * t) / nt;
+          const int m1 = (M * (t + 1)) / nt;
+          workers.emplace_back([&, m0, m1]() {
+            for (int m = m0; m < m1; ++m) {
+              dequant_token_embedding(token_ids[m],
+                                      dst_buf + static_cast<size_t>(m) * spec_.n_embd,
+                                      spec_.embd_scale);
+            }
+          });
+        }
+        const int m1_0 = M / nt;
+        for (int m = 0; m < m1_0; ++m) {
+          dequant_token_embedding(token_ids[m],
+                                  dst_buf + static_cast<size_t>(m) * spec_.n_embd,
+                                  spec_.embd_scale);
+        }
+        for (auto& w : workers) w.join();
       }
+    };
+    if (M <= h_embd_stage_cap_ && h_embd_stage_pin_) {
+      fill_embeds(h_embd_stage_pin_);
       AXD_F1_CK(cudaMemcpyAsync(d_dst, h_embd_stage_pin_,
                                 static_cast<size_t>(M) * spec_.n_embd * sizeof(float),
                                 cudaMemcpyHostToDevice, compute_stream_));
@@ -1364,11 +1779,7 @@ class Fitq1EngineBackend final : public EngineBackend {
       embd_pin_pending_ = true;
     } else {
       h_embd_dyn_.resize(static_cast<size_t>(M) * spec_.n_embd);
-      for (int m = 0; m < M; ++m) {
-        dequant_token_embedding(token_ids[m],
-                                h_embd_dyn_.data() + static_cast<size_t>(m) * spec_.n_embd,
-                                spec_.embd_scale);
-      }
+      fill_embeds(h_embd_dyn_.data());
       AXD_F1_CK(cudaMemcpyAsync(d_dst, h_embd_dyn_.data(),
                                 static_cast<size_t>(M) * spec_.n_embd * sizeof(float),
                                 cudaMemcpyHostToDevice, compute_stream_));
@@ -1391,10 +1802,41 @@ class Fitq1EngineBackend final : public EngineBackend {
     }
   }
 
+  void apply_norm(const float* d_in, const float* d_w, const float* d_b, int M, float* d_out) {
+    if (spec_.norm_kind == model::NormKind::LayerNorm) {
+      kern::gpu::k_layernorm_rows<<<M, 256, 0, compute_stream_>>>(
+          d_in, spec_.n_embd, d_w, d_b, spec_.n_embd, spec_.rms_eps, d_out, spec_.n_embd);
+    } else {
+      kern::gpu::k_rmsnorm_rows<<<M, 256, 0, compute_stream_>>>(
+          d_in, spec_.n_embd, d_w, spec_.n_embd, spec_.rms_eps, spec_.norm_add_unit_offset, d_out, spec_.n_embd);
+    }
+  }
+
+  void add_bias(float* d_y, int ldy, const float* d_bias, int M, int cols) {
+    if (!d_bias || M <= 0 || cols <= 0) return;
+    const int tot = M * cols;
+    kern::gpu::k_add_bias_rows<<<(tot + 255) / 256, 256, 0, compute_stream_>>>(d_y, ldy, d_bias, M, cols);
+  }
+
+  void run_exact_linear(const DevFitq1Mat& w, int R, const float* d_x_raw, int ldx,
+                        float* y_out, int ld_y, bool add_to_y) {
+    const int dt_code = (w.exact_dtype == vx::fitq::ExactDtype::F16)
+                            ? 0
+                            : ((w.exact_dtype == vx::fitq::ExactDtype::BF16) ? 1 : 2);
+    const int grid = (w.nrows + 7) / 8;
+    k_fitq1_exact_linear<<<grid, 256, 0, compute_stream_>>>(
+        dt_code, w.d_exact_data, w.nrows, w.ncols, d_x_raw, ldx, R, y_out, ld_y, add_to_y);
+  }
+
   void linear_prerot(const DevFitq1Mat& w, int R,
                      const int8_t* x_i8, const float* x_scale, const int32_t* x_sum,
                      const float* x_rot_f32,
-                     float* y_out, int ld_y, bool add_to_y, float* y_tmp_opt = nullptr) {
+                     float* y_out, int ld_y, bool add_to_y, float* y_tmp_opt = nullptr,
+                     const float* x_raw_opt = nullptr, int ldx_raw = 0) {
+    if (w.is_exact) {
+      run_exact_linear(w, R, x_raw_opt, ldx_raw > 0 ? ldx_raw : w.ncols, y_out, ld_y, add_to_y);
+      return;
+    }
     if (w.is_plain8) {
       vx::mistral5::fitq1::launch_m5_fitq1_plain8_linear(
           w.d_u8, w.d_s_row, w.d_out_signs, w.rot_out,
@@ -1410,93 +1852,194 @@ class Fitq1EngineBackend final : public EngineBackend {
     }
   }
 
-  // Runs one GPU FFN slice (`gate`, `up`, GLU, `down`) from a contiguous device slab (`d_slab`),
-  // accumulating `y_tilde` (in `down` rotated output basis, i.e. `rot_out = 1`) into `d_ytilde_out`!
-  void run_gpu_ffn_slab(const Fitq1LayerRuntime& rt,
-                        const uint8_t* d_slab, const FfnSlabLayout& lo, int n_slice,
+  void run_gpu_ffn_dev_mats(const model::LayerSpec& ls, const Fitq1LayerRuntime& rt, int M,
+                            const float* d_x_in, float* d_out) {
+    const int n_ff = ls.n_ff;
+    auto proj_in = [&](const DevFitq1Mat& w, float* dst) {
+      if (!w.is_exact) {
+        rotate_input(d_x_in, w.d_sign_in, M, spec_.n_embd, w.rot_in,
+                     d_act_i8_, d_act_scale_, d_act_sum_, d_rot_f32_tmp_);
+      }
+      linear_prerot(w, M, d_act_i8_, d_act_scale_, d_act_sum_,
+                    cfg_.exact_fp32_fitq ? d_rot_f32_tmp_ : nullptr,
+                    dst, n_ff, false, nullptr, d_x_in, spec_.n_embd);
+    };
+    if (ls.has_ffn_gate) {
+      proj_in(rt.ffn_gate_mat, d_gate_buf_);
+      add_bias(d_gate_buf_, n_ff, rt.d_b_ffn_gate, M, n_ff);
+      proj_in(rt.ffn_up_mat, d_up_buf_);
+      add_bias(d_up_buf_, n_ff, rt.d_b_ffn_up, M, n_ff);
+      if (!rt.ffn_down_mat.is_exact && !cfg_.exact_fp32_fitq &&
+          rt.ffn_down_mat.rot_in == 512 && (n_ff & 511) == 0) {
+        vx::mistral5::fitq1::launch_m5_fitq1_glu_rot_a8(
+            d_gate_buf_, d_up_buf_, rt.ffn_down_mat.d_sign_in, M, n_ff, rt.ffn_down_mat.rot_in,
+            spec_.act == model::ActKind::GeGLU,
+            d_act_i8_, d_act_scale_, d_act_sum_, d_up_buf_, compute_stream_);
+      } else {
+        const int tot = M * n_ff;
+        kern::gpu::k_glu_activate<<<(tot + 255) / 256, 256, 0, compute_stream_>>>(
+            d_gate_buf_, d_up_buf_, tot, spec_.act == model::ActKind::GeGLU, d_gate_buf_);
+        if (!rt.ffn_down_mat.is_exact) {
+          rotate_input(d_gate_buf_, rt.ffn_down_mat.d_sign_in, M, n_ff, rt.ffn_down_mat.rot_in,
+                       d_act_i8_, d_act_scale_, d_act_sum_, d_up_buf_);
+        }
+      }
+    } else {
+      proj_in(rt.ffn_up_mat, d_up_buf_);
+      add_bias(d_up_buf_, n_ff, rt.d_b_ffn_up, M, n_ff);
+      const int tot = M * n_ff;
+      const int act_mode = (spec_.act == model::ActKind::GELU || spec_.act == model::ActKind::GeGLU)
+                               ? 0
+                               : ((spec_.act == model::ActKind::ReLU) ? 2 : 1);
+      kern::gpu::k_mlp_activate_nongated<<<(tot + 255) / 256, 256, 0, compute_stream_>>>(
+          d_up_buf_, tot, act_mode, d_gate_buf_);
+      if (!rt.ffn_down_mat.is_exact) {
+        rotate_input(d_gate_buf_, rt.ffn_down_mat.d_sign_in, M, n_ff, rt.ffn_down_mat.rot_in,
+                     d_act_i8_, d_act_scale_, d_act_sum_, d_up_buf_);
+      }
+    }
+    linear_prerot(rt.ffn_down_mat, M, d_act_i8_, d_act_scale_, d_act_sum_,
+                  cfg_.exact_fp32_fitq ? d_up_buf_ : nullptr,
+                  d_out, spec_.n_embd, false, nullptr, d_gate_buf_, n_ff);
+    add_bias(d_out, spec_.n_embd, rt.d_b_ffn_down, M, spec_.n_embd);
+  }
+
+  // Runs one GPU FFN slice (`[gate]`, `up`, GLU/Act, `down`) from a contiguous device slab (`d_slab`).
+  // When `apply_dn_rot_out` is false (multi-slab offload), accumulates `y_tilde` (`rot_out = 1`) into `d_ytilde_out`.
+  // When `apply_dn_rot_out` is true (single-slab Full-VRAM), applies `dn_rot_out` (fused in IMMA epilogue!) and optionally adds into `d_ytilde_out`.
+  void run_gpu_ffn_slab(const model::LayerSpec& ls, const Fitq1LayerRuntime& rt,
+                        const uint8_t* d_slab, const FfnSlabLayout& lo, int r0_slice, int n_slice,
                         int M, const float* d_x_norm_for_up_re_rot,
                         const int8_t* d_in_i8, const float* d_in_scale, const int32_t* d_in_sum,
                         const float* d_in_f32,
-                        bool acc_init, float* d_ytilde_out) {
+                        bool acc_init, float* d_ytilde_out,
+                        bool apply_dn_rot_out = false, float* d_dn_tmp = nullptr) {
     if (n_slice <= 0) return;
-    const auto* g_st = reinterpret_cast<const uint32_t*>(d_slab + lo.off_gate_streams);
-    const auto* g_sr = reinterpret_cast<const uint16_t*>(d_slab + lo.off_gate_srow);
-    const auto* g_os = rt.gate_has_osigns ? reinterpret_cast<const uint32_t*>(d_slab + lo.off_gate_osigns) : nullptr;
     const auto* u_st = reinterpret_cast<const uint32_t*>(d_slab + lo.off_up_streams);
     const auto* u_sr = reinterpret_cast<const uint16_t*>(d_slab + lo.off_up_srow);
     const auto* u_os = rt.up_has_osigns ? reinterpret_cast<const uint32_t*>(d_slab + lo.off_up_osigns) : nullptr;
     const auto* d_st = reinterpret_cast<const uint32_t*>(d_slab + lo.off_dn_streams);
     const auto* d_si = rt.dn_has_signin ? reinterpret_cast<const uint32_t*>(d_slab + lo.off_dn_signin) : nullptr;
 
-    // 1) Gate [M, n_slice]
-    vx::mistral5::fitq1::launch_m5_fitq1_packed_linear(
-        rt.gate_code, g_st, g_sr, g_os, rt.gate_unit, rt.gate_c256, rt.gate_rot_out,
-        d_in_i8, d_in_scale, d_in_sum, d_in_f32,
-        M, n_slice, spec_.n_embd, n_slice, /*add_to_y=*/false, cfg_.exact_fp32_fitq, false,
-        d_gate_buf_, nullptr, compute_stream_);
+    if (ls.has_ffn_gate && lo.gu_fused_ok) {
+      // 1+2) Fused [Gate; Up] in ONE launch (zero extra VRAM, single x_i8 read, halved tail wave & launches!)
+      const auto* g_st = reinterpret_cast<const uint32_t*>(d_slab + lo.off_gate_streams);
+      const auto* g_sr = reinterpret_cast<const uint16_t*>(d_slab + lo.off_gate_srow);
+      const auto* g_os = rt.gate_has_osigns ? reinterpret_cast<const uint32_t*>(d_slab + lo.off_gate_osigns) : nullptr;
+      vx::mistral5::fitq1::Fitq1OutSeg4 segs{};
+      segs.y[0] = d_gate_buf_; segs.end_row[0] = n_slice;     segs.ldy[0] = n_slice;
+      segs.y[1] = d_up_buf_;   segs.end_row[1] = 2 * n_slice; segs.ldy[1] = n_slice;
+      segs.nseg = 2;
+      vx::mistral5::fitq1::launch_m5_fitq1_packed_linear_segs(
+          rt.gate_code, g_st, g_sr, g_os, rt.gate_unit, rt.gate_c256, rt.gate_rot_out,
+          d_in_i8, d_in_scale, d_in_sum, d_in_f32,
+          M, 2 * n_slice, spec_.n_embd, segs, /*add_to_y=*/false, cfg_.exact_fp32_fitq, false,
+          compute_stream_);
+      if (rt.d_b_ffn_gate) add_bias(d_gate_buf_, n_slice, rt.d_b_ffn_gate + r0_slice, M, n_slice);
+      if (rt.d_b_ffn_up) add_bias(d_up_buf_, n_slice, rt.d_b_ffn_up + r0_slice, M, n_slice);
+    } else {
+      if (ls.has_ffn_gate) {
+        const auto* g_st = reinterpret_cast<const uint32_t*>(d_slab + lo.off_gate_streams);
+        const auto* g_sr = reinterpret_cast<const uint16_t*>(d_slab + lo.off_gate_srow);
+        const auto* g_os = rt.gate_has_osigns ? reinterpret_cast<const uint32_t*>(d_slab + lo.off_gate_osigns) : nullptr;
+        // 1) Gate [M, n_slice]
+        vx::mistral5::fitq1::launch_m5_fitq1_packed_linear(
+            rt.gate_code, g_st, g_sr, g_os, rt.gate_unit, rt.gate_c256, rt.gate_rot_out,
+            d_in_i8, d_in_scale, d_in_sum, d_in_f32,
+            M, n_slice, spec_.n_embd, n_slice, /*add_to_y=*/false, cfg_.exact_fp32_fitq, false,
+            d_gate_buf_, nullptr, compute_stream_);
+        if (rt.d_b_ffn_gate) add_bias(d_gate_buf_, n_slice, rt.d_b_ffn_gate + r0_slice, M, n_slice);
+      }
 
-    // 2) Up [M, n_slice] (reuses `d_in_*` when `gu_share_rot`, else rotates separately!)
-    const int8_t* up_i8 = d_in_i8;
-    const float* up_sc = d_in_scale;
-    const int32_t* up_sm = d_in_sum;
-    const float* up_f32 = d_in_f32;
-    if (!rt.gu_share_rot) {
-      rotate_input(d_x_norm_for_up_re_rot, rt.d_ffn_up_sign_in, M, spec_.n_embd, rt.ffn_up_rot_in,
-                   d_act_i8_, d_act_scale_, d_act_sum_, d_rot_f32_tmp_);
-      up_i8 = d_act_i8_;
-      up_sc = d_act_scale_;
-      up_sm = d_act_sum_;
-      up_f32 = d_rot_f32_tmp_;
+      // 2) Up [M, n_slice] (reuses `d_in_*` when `gu_share_rot`, else rotates separately!)
+      const int8_t* up_i8 = d_in_i8;
+      const float* up_sc = d_in_scale;
+      const int32_t* up_sm = d_in_sum;
+      const float* up_f32 = d_in_f32;
+      if (!rt.gu_share_rot) {
+        rotate_input(d_x_norm_for_up_re_rot, rt.d_ffn_up_sign_in, M, spec_.n_embd, rt.ffn_up_rot_in,
+                     d_act_i8_, d_act_scale_, d_act_sum_, d_rot_f32_tmp_);
+        up_i8 = d_act_i8_;
+        up_sc = d_act_scale_;
+        up_sm = d_act_sum_;
+        up_f32 = d_rot_f32_tmp_;
+      }
+      vx::mistral5::fitq1::launch_m5_fitq1_packed_linear(
+          rt.up_code, u_st, u_sr, u_os, rt.up_unit, rt.up_c256, rt.up_rot_out,
+          up_i8, up_sc, up_sm, up_f32,
+          M, n_slice, spec_.n_embd, n_slice, /*add_to_y=*/false, cfg_.exact_fp32_fitq, false,
+          d_up_buf_, nullptr, compute_stream_);
+      if (rt.d_b_ffn_up) add_bias(d_up_buf_, n_slice, rt.d_b_ffn_up + r0_slice, M, n_slice);
     }
+
+    // 3+4) Fused SwiGLU/GeGLU + FWHT-512 + A8 quantization (0 intermediate global GLU buffer write/read!)
+    if (ls.has_ffn_gate && !cfg_.exact_fp32_fitq && rt.dn_rot_in == 512 && (n_slice & 511) == 0) {
+      vx::mistral5::fitq1::launch_m5_fitq1_glu_rot_a8(
+          d_gate_buf_, d_up_buf_, d_si, M, n_slice, rt.dn_rot_in, spec_.act == model::ActKind::GeGLU,
+          d_act_i8_, d_act_scale_, d_act_sum_, d_up_buf_, compute_stream_);
+    } else {
+      const int glu_tot = M * n_slice;
+      if (ls.has_ffn_gate) {
+        kern::gpu::k_glu_activate<<<(glu_tot + 255) / 256, 256, 0, compute_stream_>>>(
+            d_gate_buf_, d_up_buf_, glu_tot, spec_.act == model::ActKind::GeGLU, d_gate_buf_);
+      } else {
+        const int act_mode = (spec_.act == model::ActKind::GELU || spec_.act == model::ActKind::GeGLU)
+                                 ? 0
+                                 : ((spec_.act == model::ActKind::ReLU) ? 2 : 1);
+        kern::gpu::k_mlp_activate_nongated<<<(glu_tot + 255) / 256, 256, 0, compute_stream_>>>(
+            d_up_buf_, glu_tot, act_mode, d_gate_buf_);
+      }
+      rotate_input(d_gate_buf_, d_si, M, n_slice, rt.dn_rot_in,
+                   d_act_i8_, d_act_scale_, d_act_sum_, d_up_buf_);
+    }
+
+    // 5) Down projection (fuses inv_rot128 + optional residual add when single-slab Full-VRAM!)
     vx::mistral5::fitq1::launch_m5_fitq1_packed_linear(
-        rt.up_code, u_st, u_sr, u_os, rt.up_unit, rt.up_c256, rt.up_rot_out,
-        up_i8, up_sc, up_sm, up_f32,
-        M, n_slice, spec_.n_embd, n_slice, /*add_to_y=*/false, cfg_.exact_fp32_fitq, false,
-        d_up_buf_, nullptr, compute_stream_);
-
-    // 3) GLU in-place into `d_gate_buf_` -> `d_up_buf_` (`[M, n_slice]`) is now FREE as `f32_tmp` for `rot_a8`!
-    const int glu_tot = M * n_slice;
-    kern::gpu::k_glu_activate<<<(glu_tot + 255) / 256, 256, 0, compute_stream_>>>(
-        d_gate_buf_, d_up_buf_, glu_tot, spec_.act == model::ActKind::GeGLU, d_gate_buf_);
-
-    // 4) Input rotation of GLU hidden state `h` [M, n_slice] for `down_proj` (uses `d_up_buf_` as scratch when `n_slice > 4096`)
-    rotate_input(d_gate_buf_, d_si, M, n_slice, rt.dn_rot_in,
-                 d_act_i8_, d_act_scale_, d_act_sum_, d_up_buf_);
-
-    // 5) Down projection in rotated output basis (`rot_out = 1`, zero temp buffer!) accumulating into `d_ytilde_out`!
-    vx::mistral5::fitq1::launch_m5_fitq1_packed_linear(
-        rt.dn_code, d_st, rt.d_dn_s_row, nullptr, rt.dn_unit, rt.dn_c256, /*rot_out=*/1,
+        rt.dn_code, d_st, rt.d_dn_s_row,
+        apply_dn_rot_out ? rt.d_dn_out_signs : nullptr,
+        rt.dn_unit, rt.dn_c256,
+        apply_dn_rot_out ? rt.dn_rot_out : 1,
         d_act_i8_, d_act_scale_, d_act_sum_, cfg_.exact_fp32_fitq ? d_up_buf_ : nullptr,
         M, spec_.n_embd, n_slice, spec_.n_embd, /*add_to_y=*/acc_init, cfg_.exact_fp32_fitq, false,
-        d_ytilde_out, nullptr, compute_stream_);
+        d_ytilde_out, d_dn_tmp, compute_stream_);
   }
 
-  void run_lm_head(const float* d_final_in, int logit_rows, bool need_host_logits, bool want_top20) {
-    kern::gpu::k_rmsnorm_rows<<<logit_rows, 256, 0, compute_stream_>>>(
-        d_final_in, spec_.n_embd, d_output_norm_, spec_.n_embd,
-        spec_.rms_eps, spec_.norm_add_unit_offset, d_x_norm_, spec_.n_embd);
+  void run_lm_head(const float* d_final_in, int logit_rows, bool need_host_logits, bool want_top20,
+                   bool keep_device_logits = false) {
+    bool fused_norm_rot = false;
+    if (!head_.is_exact && !cfg_.exact_fp32_fitq && spec_.norm_kind == model::NormKind::RMSNorm && !d_output_norm_bias_) {
+      fused_norm_rot = vx::mistral5::fitq1::launch_m5_fitq1_rmsnorm_rot_a8(
+          d_final_in, d_output_norm_, spec_.rms_eps, spec_.norm_add_unit_offset,
+          head_.d_sign_in, logit_rows, spec_.n_embd, head_.rot_in,
+          d_act_i8_, d_act_scale_, d_act_sum_, nullptr, compute_stream_);
+    }
+    if (!fused_norm_rot) {
+      apply_norm(d_final_in, d_output_norm_, d_output_norm_bias_, logit_rows, d_x_norm_);
+    }
 
-    rotate_input(d_x_norm_, head_.d_sign_in, logit_rows, spec_.n_embd, head_.rot_in,
-                 d_act_i8_, d_act_scale_, d_act_sum_, d_rot_f32_tmp_);
+    if (!head_.is_exact) {
+      if (!fused_norm_rot) {
+        rotate_input(d_x_norm_, head_.d_sign_in, logit_rows, spec_.n_embd, head_.rot_in,
+                     d_act_i8_, d_act_scale_, d_act_sum_, d_rot_f32_tmp_);
+      }
 
-    // Fast fused Plain8 LM Head + 2-Stage Argmax (zero global `d_logits` traffic for tiny R <= 4!).
-    // For R >= 8 (M = 8/16/32 SpecTree), Ampere `m5_fitq1_plain8_imma` Tensor Cores are ~5x faster than scalar dp4a!
-    // Valid whenever `output_multiplier > 0` because `softcap(mult * x)` is strictly monotonic!
-    if (head_.is_plain8 && head_.rot_out == 1 && !need_host_logits && !want_top20 &&
-        logit_rows <= 4 && spec_.output_multiplier > 0.0f && (spec_.n_embd & 15) == 0) {
-      const bool ok = vx::mistral5::fitq1::launch_m5_fitq1_plain8_lm_argmax(
-          head_.d_u8, head_.d_s_row,
-          d_act_i8_, d_act_scale_, d_act_sum_,
-          cfg_.exact_fp32_fitq ? d_rot_f32_tmp_ : nullptr,
-          logit_rows, spec_.n_vocab, 0, spec_.n_embd, cfg_.exact_fp32_fitq,
-          d_lm_blk_val_, d_lm_blk_idx_, d_lm_max_val_, d_argmax_, compute_stream_);
-      if (ok) return;
+      // Fast fused Plain8 LM Head + 2-Stage Argmax (zero global `d_logits` traffic for tiny R <= 4!).
+      if (head_.is_plain8 && head_.rot_out == 1 && !need_host_logits && !want_top20 && !keep_device_logits &&
+          logit_rows <= 4 && spec_.output_multiplier > 0.0f && (spec_.n_embd & 15) == 0) {
+        const bool ok = vx::mistral5::fitq1::launch_m5_fitq1_plain8_lm_argmax(
+            head_.d_u8, head_.d_s_row,
+            d_act_i8_, d_act_scale_, d_act_sum_,
+            cfg_.exact_fp32_fitq ? d_rot_f32_tmp_ : nullptr,
+            logit_rows, spec_.n_vocab, 0, spec_.n_embd, cfg_.exact_fp32_fitq,
+            d_lm_blk_val_, d_lm_blk_idx_, d_lm_max_val_, d_argmax_, compute_stream_);
+        if (ok) return;
+      }
     }
 
     linear_prerot(head_, logit_rows,
                   d_act_i8_, d_act_scale_, d_act_sum_,
                   cfg_.exact_fp32_fitq ? d_rot_f32_tmp_ : nullptr,
-                  d_logits_, spec_.n_vocab, /*add_to_y=*/false, nullptr);
+                  d_logits_, spec_.n_vocab, /*add_to_y=*/false, nullptr, d_x_norm_, spec_.n_embd);
 
     if (want_top20) {
       kern::gpu::launch_logit_softcap_and_topk20(
@@ -1513,38 +2056,108 @@ class Fitq1EngineBackend final : public EngineBackend {
 
   void run_attention_sublayer(int l, float* d_xt, int M, int prefix_before,
                               const int32_t* d_pos, const int32_t* d_slots_swa,
-                              const int32_t* d_slots_glob, const uint32_t* d_tree_mask) {
+                              const int32_t* d_slots_glob, const uint32_t* d_tree_mask,
+                              const int32_t* d_prefix_len_ptr = nullptr,
+                              bool attn_in_ready = false,
+                              const float* next_ffn_norm_w = nullptr,
+                              const uint32_t* next_ffn_sign_in = nullptr,
+                              int next_ffn_rot_in = 1,
+                              bool* out_ffn_in_ready = nullptr) {
     const auto& ls = spec_.layers[static_cast<size_t>(l)];
     const auto& rt = layers_[static_cast<size_t>(l)];
 
-    // 1) Attn RMSNorm + Shared Q/K/V/Gate Input Rotation
-    kern::gpu::k_rmsnorm_rows<<<M, 256, 0, compute_stream_>>>(
-        d_xt, spec_.n_embd, rt.d_attn_norm, spec_.n_embd,
-        spec_.rms_eps, spec_.norm_add_unit_offset, d_x_norm_, spec_.n_embd);
-
-    rotate_input(d_x_norm_, rt.wq.d_sign_in, M, spec_.n_embd, rt.wq.rot_in,
-                 d_act_i8_, d_act_scale_, d_act_sum_, d_rot_f32_tmp_);
-
-    auto proj_attn = [&](const DevFitq1Mat& w, float* y_dst) {
-      if (!w.valid) return;
-      if (!rt.qkvg_share_rot && &w != &rt.wq) {
-        rotate_input(d_x_norm_, w.d_sign_in, M, spec_.n_embd, w.rot_in,
+    // 1) Attn Norm (RMSNorm or LayerNorm) + Q/K/V/Gate Projection
+    if (rt.wqkvg.valid) {
+      if (!attn_in_ready) {
+        const bool fused_attn_nr =
+            !cfg_.exact_fp32_fitq && spec_.norm_kind == model::NormKind::RMSNorm && !rt.d_attn_norm_bias &&
+            vx::mistral5::fitq1::launch_m5_fitq1_rmsnorm_rot_a8(
+                d_xt, rt.d_attn_norm, spec_.rms_eps, spec_.norm_add_unit_offset,
+                rt.wqkvg.d_sign_in, M, spec_.n_embd, rt.wqkvg.rot_in,
+                d_act_i8_, d_act_scale_, d_act_sum_, nullptr, compute_stream_);
+        if (!fused_attn_nr) {
+          apply_norm(d_xt, rt.d_attn_norm, rt.d_attn_norm_bias, M, d_x_norm_);
+          rotate_input(d_x_norm_, rt.wqkvg.d_sign_in, M, spec_.n_embd, rt.wqkvg.rot_in,
+                       d_act_i8_, d_act_scale_, d_act_sum_, d_rot_f32_tmp_);
+        }
+      }
+      vx::mistral5::fitq1::Fitq1OutSeg4 segs{};
+      segs.nseg = rt.qkvg_nseg;
+      for (int i = 0; i < rt.qkvg_nseg; ++i) {
+        const uint8_t kind = rt.qkvg_seg_kind[i];
+        segs.y[i] = (kind == 0) ? d_q_
+                    : ((kind == 1) ? d_k_raw_
+                       : ((kind == 2) ? d_v_raw_ : d_attn_gate_));
+        segs.end_row[i] = rt.qkvg_end_row[i];
+        segs.ldy[i] = rt.qkvg_ldy[i];
+      }
+      vx::mistral5::fitq1::launch_m5_fitq1_packed_linear_segs(
+          rt.wqkvg.code, rt.wqkvg.d_streams, rt.wqkvg.d_s_row, rt.wqkvg.d_out_signs,
+          rt.wqkvg.unit, rt.wqkvg.c256, rt.wqkvg.rot_out,
+          d_act_i8_, d_act_scale_, d_act_sum_,
+          cfg_.exact_fp32_fitq ? d_rot_f32_tmp_ : nullptr,
+          M, rt.wqkvg.nrows, rt.wqkvg.ncols, segs, /*add_to_y=*/false,
+          cfg_.exact_fp32_fitq, false, compute_stream_);
+    } else if (rt.wqkv.valid) {
+      apply_norm(d_xt, rt.d_attn_norm, rt.d_attn_norm_bias, M, d_x_norm_);
+      if (!rt.wqkv.is_exact) {
+        rotate_input(d_x_norm_, rt.wqkv.d_sign_in, M, spec_.n_embd, rt.wqkv.rot_in,
                      d_act_i8_, d_act_scale_, d_act_sum_, d_rot_f32_tmp_);
       }
-      linear_prerot(w, M, d_act_i8_, d_act_scale_, d_act_sum_,
+      linear_prerot(rt.wqkv, M, d_act_i8_, d_act_scale_, d_act_sum_,
                     cfg_.exact_fp32_fitq ? d_rot_f32_tmp_ : nullptr,
-                    y_dst, w.nrows, false, nullptr);
-    };
-    proj_attn(rt.wq, d_q_);
-    proj_attn(rt.wk, d_k_raw_);
-    if (!ls.k_eq_v) proj_attn(rt.wv, d_v_raw_);
-    if (ls.has_attn_gate) proj_attn(rt.wgate, d_attn_gate_);
+                    d_qkv_tmp_, rt.wqkv.nrows, false, nullptr, d_x_norm_, spec_.n_embd);
+      const int tot_qkv = M * (ls.q_dim() + 2 * ls.kv_dim());
+      kern::gpu::k_split_qkv_rows<<<(tot_qkv + 255) / 256, 256, 0, compute_stream_>>>(
+          d_qkv_tmp_, M, ls.q_dim(), ls.kv_dim(), d_q_, d_k_raw_, d_v_raw_);
+      if (ls.has_attn_gate && rt.wgate.valid) {
+        if (!rt.wgate.is_exact && (!rt.qkvg_share_rot || rt.wqkv.is_exact)) {
+          rotate_input(d_x_norm_, rt.wgate.d_sign_in, M, spec_.n_embd, rt.wgate.rot_in,
+                       d_act_i8_, d_act_scale_, d_act_sum_, d_rot_f32_tmp_);
+        }
+        linear_prerot(rt.wgate, M, d_act_i8_, d_act_scale_, d_act_sum_,
+                      cfg_.exact_fp32_fitq ? d_rot_f32_tmp_ : nullptr,
+                      d_attn_gate_, rt.wgate.nrows, false, nullptr, d_x_norm_, spec_.n_embd);
+      }
+    } else {
+      apply_norm(d_xt, rt.d_attn_norm, rt.d_attn_norm_bias, M, d_x_norm_);
+      bool rot_valid = false;
+      if (!rt.wq.is_exact) {
+        rotate_input(d_x_norm_, rt.wq.d_sign_in, M, spec_.n_embd, rt.wq.rot_in,
+                     d_act_i8_, d_act_scale_, d_act_sum_, d_rot_f32_tmp_);
+        rot_valid = true;
+      }
+      auto proj_attn = [&](const DevFitq1Mat& w, float* y_dst) {
+        if (!w.valid) return;
+        if (!w.is_exact && (!rot_valid || (!rt.qkvg_share_rot && &w != &rt.wq))) {
+          rotate_input(d_x_norm_, w.d_sign_in, M, spec_.n_embd, w.rot_in,
+                       d_act_i8_, d_act_scale_, d_act_sum_, d_rot_f32_tmp_);
+          rot_valid = true;
+        }
+        linear_prerot(w, M, d_act_i8_, d_act_scale_, d_act_sum_,
+                      cfg_.exact_fp32_fitq ? d_rot_f32_tmp_ : nullptr,
+                      y_dst, w.nrows, false, nullptr, d_x_norm_, spec_.n_embd);
+      };
+      proj_attn(rt.wq, d_q_);
+      proj_attn(rt.wk, d_k_raw_);
+      if (!ls.k_eq_v) proj_attn(rt.wv, d_v_raw_);
+      if (ls.has_attn_gate) proj_attn(rt.wgate, d_attn_gate_);
+    }
 
-    // 2) QK-Norm + RoPE + KV Cache Write + FlashAttention (`m16n8k16` on prefill!)
+    // 2) QK-Norm + RoPE (Standard / Llama3 / Linear / YaRN / LongRoPE) + KV Cache Write + FlashAttention
+    const bool use_long_rope = (rt.d_rope_inv_freq_long != nullptr) &&
+                               ((prefix_before + M) > ls.rope_llama3_orig_ctx);
+    const float* d_rope_tbl = use_long_rope ? rt.d_rope_inv_freq_long : rt.d_rope_inv_freq_short;
+    const float rope_mscale = use_long_rope ? rt.rope_mscale_long : rt.rope_mscale_short;
+
     const int32_t* d_layer_slots = ls.is_sliding ? d_slots_swa : d_slots_glob;
     const int ring_or_cap = ls.is_sliding ? rt.swa_ring_cap : rt.kv_cap_tokens;
     const int prep_items = M * (ls.n_head + ls.n_head_kv);
     const int prep_grid = std::min(1024, (prep_items + 7) / 8);
+    const bool can_fuse_comb_sg =
+        ls.has_attn_gate && !rt.wo.is_exact && !cfg_.exact_fp32_fitq &&
+        rt.wo.rot_in == 4096 && ls.q_dim() == 4096 && ls.head_dim == 128 && ls.n_head == 32;
+    kern::gpu::FlashSpecDeferCombine defer_comb{};
     if (kv_int8_) {
       kern::gpu::launch_qkv_prep_and_cache_write<true>(
           compute_stream_, prep_grid, d_q_, d_k_raw_, ls.k_eq_v ? nullptr : d_v_raw_,
@@ -1552,13 +2165,17 @@ class Fitq1EngineBackend final : public EngineBackend {
           M, ls.n_head, ls.n_head_kv, ls.head_dim, ls.rope_dim,
           ls.rope_base, spec_.rope_neox, ls.rope_proportional, spec_.rms_eps, spec_.norm_add_unit_offset,
           ls.k_eq_v, ls.has_v_norm, ls.is_sliding, ring_or_cap,
-          d_pos, d_layer_slots, rt.d_k_cache, rt.d_v_cache, rt.d_k_scale, rt.d_v_scale);
+          d_pos, d_layer_slots, rt.d_k_cache, rt.d_v_cache, rt.d_k_scale, rt.d_v_scale,
+          nullptr, 0, 0,
+          ls.rope_llama3_factor, ls.rope_llama3_low_freq, ls.rope_llama3_high_freq, ls.rope_llama3_orig_ctx,
+          d_rope_tbl, rope_mscale);
       kern::gpu::launch_flash_attention<true>(
           compute_stream_, d_q_, rt.d_k_cache, rt.d_v_cache,
           M, prefix_before, ls.n_head, ls.n_head_kv, ls.head_dim,
           ls.attn_scale, ls.attn_softcap, ls.is_sliding, ls.sliding_window, ring_or_cap,
           d_pos, d_layer_slots, d_tree_mask,
-          d_attn_out_, rt.d_k_scale, rt.d_v_scale, nullptr);
+          d_attn_out_, rt.d_k_scale, rt.d_v_scale, d_prefix_len_ptr,
+          can_fuse_comb_sg ? &defer_comb : nullptr);
     } else {
       kern::gpu::launch_qkv_prep_and_cache_write<false>(
           compute_stream_, prep_grid, d_q_, d_k_raw_, ls.k_eq_v ? nullptr : d_v_raw_,
@@ -1566,35 +2183,195 @@ class Fitq1EngineBackend final : public EngineBackend {
           M, ls.n_head, ls.n_head_kv, ls.head_dim, ls.rope_dim,
           ls.rope_base, spec_.rope_neox, ls.rope_proportional, spec_.rms_eps, spec_.norm_add_unit_offset,
           ls.k_eq_v, ls.has_v_norm, ls.is_sliding, ring_or_cap,
-          d_pos, d_layer_slots, rt.d_k_cache, rt.d_v_cache, nullptr, nullptr);
+          d_pos, d_layer_slots, rt.d_k_cache, rt.d_v_cache, nullptr, nullptr,
+          nullptr, 0, 0,
+          ls.rope_llama3_factor, ls.rope_llama3_low_freq, ls.rope_llama3_high_freq, ls.rope_llama3_orig_ctx,
+          d_rope_tbl, rope_mscale);
       kern::gpu::launch_flash_attention<false>(
           compute_stream_, d_q_, rt.d_k_cache, rt.d_v_cache,
           M, prefix_before, ls.n_head, ls.n_head_kv, ls.head_dim,
           ls.attn_scale, ls.attn_softcap, ls.is_sliding, ls.sliding_window, ring_or_cap,
           d_pos, d_layer_slots, d_tree_mask,
-          d_attn_out_, nullptr, nullptr, nullptr);
+          d_attn_out_, nullptr, nullptr, d_prefix_len_ptr,
+          can_fuse_comb_sg ? &defer_comb : nullptr);
     }
 
-    // 3) Optional Sigmoid Attention Gate + `o_proj` + Post-Attn RMSNorm & Residual Add
-    if (ls.has_attn_gate) {
-      const int gtot = M * ls.q_dim();
-      kern::gpu::k_sigmoid_gate_mul_inplace<<<(gtot + 255) / 256, 256, 0, compute_stream_>>>(
-          d_attn_out_, d_attn_gate_, gtot);
+    // 3) Optional Sigmoid Attention Gate (+ Fused Split-KV Combine!) + `o_proj` + Optional `bo` + Post-Attn RMSNorm & Residual Add
+    bool fused_gate_rot = false;
+    if (can_fuse_comb_sg && defer_comb.n_splits > 1) {
+      fused_gate_rot = vx::mistral5::fitq1::launch_m5_fitq1_flash_combine_sigmoid_rot4096_a8(
+          defer_comb.part_o, defer_comb.part_m, defer_comb.part_l, defer_comb.n_splits,
+          d_attn_gate_, rt.wo.d_sign_in, M, ls.q_dim(), rt.wo.rot_in,
+          d_act_i8_, d_act_scale_, d_act_sum_, compute_stream_);
+    } else if (ls.has_attn_gate && !rt.wo.is_exact && !cfg_.exact_fp32_fitq) {
+      fused_gate_rot = vx::mistral5::fitq1::launch_m5_fitq1_sigmoid_gate_rot_a8(
+          d_attn_out_, d_attn_gate_, rt.wo.d_sign_in, M, ls.q_dim(), rt.wo.rot_in,
+          d_act_i8_, d_act_scale_, d_act_sum_, compute_stream_);
     }
-    rotate_input(d_attn_out_, rt.wo.d_sign_in, M, ls.q_dim(), rt.wo.rot_in,
-                 d_act_i8_, d_act_scale_, d_act_sum_, d_rot_f32_tmp_);
+    if (!fused_gate_rot) {
+      if (ls.has_attn_gate) {
+        const int gtot = M * ls.q_dim();
+        kern::gpu::k_sigmoid_gate_mul_inplace<<<(gtot + 255) / 256, 256, 0, compute_stream_>>>(
+            d_attn_out_, d_attn_gate_, gtot);
+      }
+      if (!rt.wo.is_exact) {
+        rotate_input(d_attn_out_, rt.wo.d_sign_in, M, ls.q_dim(), rt.wo.rot_in,
+                     d_act_i8_, d_act_scale_, d_act_sum_, d_rot_f32_tmp_);
+      }
+    }
 
     const bool fuse_wo_res = !ls.has_post_attn_norm;
     linear_prerot(rt.wo, M, d_act_i8_, d_act_scale_, d_act_sum_,
                   cfg_.exact_fp32_fitq ? d_rot_f32_tmp_ : nullptr,
                   fuse_wo_res ? d_xt : d_proj_tmp_, spec_.n_embd, fuse_wo_res,
-                  fuse_wo_res ? d_proj_tmp_ : nullptr);
+                  fuse_wo_res ? d_proj_tmp_ : nullptr, d_attn_out_, ls.q_dim());
 
-    if (!fuse_wo_res) {
-      kern::gpu::k_sublayer_postnorm_residual<<<M, 256, 0, compute_stream_>>>(
-          d_xt, spec_.n_embd, d_proj_tmp_, spec_.n_embd, nullptr, 0,
-          rt.d_post_attn_norm, nullptr, spec_.n_embd,
-          spec_.effective_post_rms_eps(), spec_.norm_add_unit_offset);
+    if (fuse_wo_res) {
+      add_bias(d_xt, spec_.n_embd, rt.d_bo, M, spec_.n_embd);
+    } else {
+      add_bias(d_proj_tmp_, spec_.n_embd, rt.d_bo, M, spec_.n_embd);
+      const bool fused_post_ffn =
+          (out_ffn_in_ready != nullptr) &&
+          vx::mistral5::fitq1::launch_m5_fitq1_postnorm_res_rmsnorm_rot_a8(
+              d_xt, d_proj_tmp_, nullptr,
+              rt.d_post_attn_norm, nullptr, spec_.effective_post_rms_eps(),
+              next_ffn_norm_w, spec_.rms_eps, spec_.norm_add_unit_offset,
+              next_ffn_sign_in, M, spec_.n_embd, next_ffn_rot_in,
+              d_ffn_in_i8_, d_ffn_in_scale_, d_ffn_in_sum_, compute_stream_);
+      if (fused_post_ffn) {
+        *out_ffn_in_ready = true;
+      } else {
+        kern::gpu::k_sublayer_postnorm_residual<<<M, 256, 0, compute_stream_>>>(
+            d_xt, spec_.n_embd, d_proj_tmp_, spec_.n_embd, nullptr, 0,
+            rt.d_post_attn_norm, nullptr, spec_.n_embd,
+            spec_.effective_post_rms_eps(), spec_.norm_add_unit_offset);
+      }
+    }
+  }
+
+  void invalidate_cuda_graphs() noexcept {
+    for (auto& g : cuda_graphs_) {
+      if (g.exec) {
+        (void)cudaGraphExecDestroy(g.exec);
+        g.exec = nullptr;
+      }
+    }
+    cuda_graphs_.clear();
+  }
+
+  void run_full_vram_body_kernels(int M, int prefix_before,
+                                  bool has_slots_swa, bool has_slots_glob, bool has_tree_mask,
+                                  bool last_token_logits_only, bool need_host_logits,
+                                  bool want_top20, bool skip_lm_head,
+                                  const int32_t* d_prefix_len_ptr,
+                                  bool keep_device_logits) {
+    const float post_eps = spec_.effective_post_rms_eps();
+    const int32_t* d_ss = has_slots_swa ? d_slots_swa_ : nullptr;
+    const int32_t* d_sg = has_slots_glob ? d_slots_glob_ : nullptr;
+    const uint32_t* d_tm = has_tree_mask ? d_tree_mask_ : nullptr;
+
+    bool next_attn_in_ready = false;
+    for (int l = 0; l < spec_.n_layer; ++l) {
+      const auto& ls = spec_.layers[static_cast<size_t>(l)];
+      const auto& rt = layers_[static_cast<size_t>(l)];
+      const bool cur_attn_in_ready = next_attn_in_ready;
+      next_attn_in_ready = false;
+
+      const bool can_fuse_post_attn_ffn =
+          !rt.ffn_uses_dev_mats && !cfg_.exact_fp32_fitq && rt.gu_share_rot &&
+          spec_.norm_kind == model::NormKind::RMSNorm && !rt.d_ffn_norm_bias &&
+          rt.ffn_gate_rot_in == 512;
+      bool ffn_in_ready = false;
+      run_attention_sublayer(l, d_x_, M, prefix_before, d_positions_, d_ss, d_sg, d_tm, d_prefix_len_ptr,
+                             cur_attn_in_ready,
+                             can_fuse_post_attn_ffn ? rt.d_ffn_norm : nullptr,
+                             can_fuse_post_attn_ffn ? rt.d_ffn_gate_sign_in : nullptr,
+                             can_fuse_post_attn_ffn ? rt.ffn_gate_rot_in : 1,
+                             can_fuse_post_attn_ffn ? &ffn_in_ready : nullptr);
+
+      if (rt.ffn_uses_dev_mats) {
+        apply_norm(d_x_, rt.d_ffn_norm, rt.d_ffn_norm_bias, M, d_x_norm_);
+        run_gpu_ffn_dev_mats(ls, rt, M, d_x_norm_, d_ffn_accum_);
+        kern::gpu::k_sublayer_postnorm_residual<<<M, 256, 0, compute_stream_>>>(
+            d_x_, spec_.n_embd, d_ffn_accum_, spec_.n_embd, nullptr, 0,
+            ls.has_post_ffn_norm ? rt.d_post_ffn_norm : nullptr,
+            rt.d_layer_scalar, spec_.n_embd, post_eps, spec_.norm_add_unit_offset);
+      } else {
+        if (!ffn_in_ready) {
+          const bool fused_ffn_nr =
+              !cfg_.exact_fp32_fitq && rt.gu_share_rot && spec_.norm_kind == model::NormKind::RMSNorm && !rt.d_ffn_norm_bias &&
+              vx::mistral5::fitq1::launch_m5_fitq1_rmsnorm_rot_a8(
+                  d_x_, rt.d_ffn_norm, spec_.rms_eps, spec_.norm_add_unit_offset,
+                  rt.d_ffn_gate_sign_in, M, spec_.n_embd, rt.ffn_gate_rot_in,
+                  d_ffn_in_i8_, d_ffn_in_scale_, d_ffn_in_sum_, nullptr, compute_stream_);
+          if (!fused_ffn_nr) {
+            apply_norm(d_x_, rt.d_ffn_norm, rt.d_ffn_norm_bias, M, d_x_norm_);
+            if (cfg_.exact_fp32_fitq) {
+              vx::mistral5::fitq1::launch_m5_fitq1_rot_f32(
+                  d_x_norm_, rt.d_ffn_gate_sign_in, M, spec_.n_embd, rt.ffn_gate_rot_in,
+                  false, 0.0f, d_ffn_in_rot_f32_, compute_stream_);
+            } else {
+              vx::mistral5::fitq1::launch_m5_fitq1_rot_a8(
+                  d_x_norm_, rt.d_ffn_gate_sign_in, M, spec_.n_embd, rt.ffn_gate_rot_in,
+                  false, 0.0f, d_ffn_in_i8_, d_ffn_in_scale_, d_ffn_in_sum_, d_rot_f32_tmp_, compute_stream_);
+            }
+          }
+        }
+        if (rt.n_vram > 0) {
+          const bool fuse_ffn_res = !ls.has_post_ffn_norm && (rt.d_layer_scalar == nullptr);
+          run_gpu_ffn_slab(ls, rt, rt.d_vram_slab, rt.vram_lo, 0, rt.n_vram, M, d_x_norm_,
+                           d_ffn_in_i8_, d_ffn_in_scale_, d_ffn_in_sum_,
+                           cfg_.exact_fp32_fitq ? d_ffn_in_rot_f32_ : nullptr,
+                           fuse_ffn_res, fuse_ffn_res ? d_x_ : d_ffn_accum_,
+                           /*apply_dn_rot_out=*/true,
+                           fuse_ffn_res ? d_ffn_accum_ : nullptr);
+          if (fuse_ffn_res) {
+            if (rt.d_b_ffn_down) add_bias(d_x_, spec_.n_embd, rt.d_b_ffn_down, M, spec_.n_embd);
+          } else {
+            if (rt.d_b_ffn_down) add_bias(d_ffn_accum_, spec_.n_embd, rt.d_b_ffn_down, M, spec_.n_embd);
+            bool fused_post_next = false;
+            if (l + 1 < spec_.n_layer && !cfg_.exact_fp32_fitq && spec_.norm_kind == model::NormKind::RMSNorm) {
+              const auto& rt_next = layers_[static_cast<size_t>(l + 1)];
+              if (rt_next.wqkvg.valid && !rt_next.d_attn_norm_bias && rt_next.wqkvg.rot_in == 512) {
+                fused_post_next = vx::mistral5::fitq1::launch_m5_fitq1_postnorm_res_rmsnorm_rot_a8(
+                    d_x_, d_ffn_accum_, nullptr,
+                    ls.has_post_ffn_norm ? rt.d_post_ffn_norm : nullptr,
+                    rt.d_layer_scalar, post_eps,
+                    rt_next.d_attn_norm, spec_.rms_eps, spec_.norm_add_unit_offset,
+                    rt_next.wqkvg.d_sign_in, M, spec_.n_embd, rt_next.wqkvg.rot_in,
+                    d_act_i8_, d_act_scale_, d_act_sum_, compute_stream_);
+              }
+            }
+            if (fused_post_next) {
+              next_attn_in_ready = true;
+            } else {
+              kern::gpu::k_sublayer_postnorm_residual<<<M, 256, 0, compute_stream_>>>(
+                  d_x_, spec_.n_embd, d_ffn_accum_, spec_.n_embd, nullptr, 0,
+                  ls.has_post_ffn_norm ? rt.d_post_ffn_norm : nullptr,
+                  rt.d_layer_scalar, spec_.n_embd, post_eps, spec_.norm_add_unit_offset);
+            }
+          }
+        }
+      }
+
+      if (d_tap_bf16_ != nullptr && !tap_layer_ids_.empty()) {
+        const int num_taps = static_cast<int>(tap_layer_ids_.size());
+        for (int ts = 0; ts < num_taps; ++ts) {
+          if (tap_layer_ids_[static_cast<size_t>(ts)] == l) {
+            const int tot_el = M * spec_.n_embd;
+            k_fitq1_pack_layer_tap_bf16<<<(tot_el + 255) / 256, 256, 0, compute_stream_>>>(
+                d_x_, spec_.n_embd, M, ts, num_taps, d_tap_bf16_);
+          }
+        }
+      }
+    }
+
+    if (!skip_lm_head) {
+      const int logit_rows = last_token_logits_only ? 1 : M;
+      const float* d_final_in = last_token_logits_only
+                                    ? (d_x_ + static_cast<size_t>(M - 1) * spec_.n_embd)
+                                    : d_x_;
+      run_lm_head(d_final_in, logit_rows, need_host_logits, want_top20, keep_device_logits);
     }
   }
 
@@ -1608,8 +2385,10 @@ class Fitq1EngineBackend final : public EngineBackend {
                     bool need_host_logits,
                     bool want_top20,
                     bool skip_lm_head,
-                    std::span<const MultimodalEmbedSpan> chunk_mm_spans) {
+                    std::span<const MultimodalEmbedSpan> chunk_mm_spans,
+                    bool keep_device_logits = false) {
     AXD_F1_CK(cudaSetDevice(cfg_.device));
+    if (!skip_lm_head) last_logits_scaled_ = need_host_logits;
 
     stage_embeddings_to_dev(token_ids, M, d_x_);
     for (const auto& sp : chunk_mm_spans) {
@@ -1621,19 +2400,143 @@ class Fitq1EngineBackend final : public EngineBackend {
       }
     }
 
-    AXD_F1_CK(cudaMemcpyAsync(d_positions_, h_positions, static_cast<size_t>(M) * sizeof(int32_t),
-                              cudaMemcpyHostToDevice, compute_stream_));
-    if (h_slots_swa) {
-      AXD_F1_CK(cudaMemcpyAsync(d_slots_swa_, h_slots_swa, static_cast<size_t>(M) * sizeof(int32_t),
+    const bool use_pin_meta = (M <= kMaxSpecWindow && h_positions_pin_ != nullptr);
+    if (use_pin_meta) {
+      std::memcpy(h_positions_pin_, h_positions, static_cast<size_t>(M) * sizeof(int32_t));
+      AXD_F1_CK(cudaMemcpyAsync(d_positions_, h_positions_pin_, static_cast<size_t>(M) * sizeof(int32_t),
                                 cudaMemcpyHostToDevice, compute_stream_));
+      if (h_slots_swa) {
+        std::memcpy(h_slots_swa_pin_, h_slots_swa, static_cast<size_t>(M) * sizeof(int32_t));
+        AXD_F1_CK(cudaMemcpyAsync(d_slots_swa_, h_slots_swa_pin_, static_cast<size_t>(M) * sizeof(int32_t),
+                                  cudaMemcpyHostToDevice, compute_stream_));
+      }
+      if (h_slots_glob) {
+        std::memcpy(h_slots_glob_pin_, h_slots_glob, static_cast<size_t>(M) * sizeof(int32_t));
+        AXD_F1_CK(cudaMemcpyAsync(d_slots_glob_, h_slots_glob_pin_, static_cast<size_t>(M) * sizeof(int32_t),
+                                  cudaMemcpyHostToDevice, compute_stream_));
+      }
+      if (h_tree_mask) {
+        std::memcpy(h_tree_mask_pin_, h_tree_mask, static_cast<size_t>(M) * sizeof(uint32_t));
+        AXD_F1_CK(cudaMemcpyAsync(d_tree_mask_, h_tree_mask_pin_, static_cast<size_t>(M) * sizeof(uint32_t),
+                                  cudaMemcpyHostToDevice, compute_stream_));
+      }
+      if (h_step_meta_pin_ && d_step_meta_) {
+        h_step_meta_pin_->prefix_len = prefix_before;
+        AXD_F1_CK(cudaMemcpyAsync(d_step_meta_, h_step_meta_pin_, sizeof(Fitq1StepMeta),
+                                  cudaMemcpyHostToDevice, compute_stream_));
+      }
+      if (ev_embd_copied_) {
+        AXD_F1_CK(cudaEventRecord(ev_embd_copied_, compute_stream_));
+        embd_pin_pending_ = true;
+      }
+    } else {
+      if (M <= h_positions_pin_cap_ && h_positions_pin_ != nullptr) {
+        std::memcpy(h_positions_pin_, h_positions, static_cast<size_t>(M) * sizeof(int32_t));
+        AXD_F1_CK(cudaMemcpyAsync(d_positions_, h_positions_pin_, static_cast<size_t>(M) * sizeof(int32_t),
+                                  cudaMemcpyHostToDevice, compute_stream_));
+        if (ev_embd_copied_) {
+          AXD_F1_CK(cudaEventRecord(ev_embd_copied_, compute_stream_));
+          embd_pin_pending_ = true;
+        }
+      } else {
+        AXD_F1_CK(cudaMemcpyAsync(d_positions_, h_positions, static_cast<size_t>(M) * sizeof(int32_t),
+                                  cudaMemcpyHostToDevice, compute_stream_));
+      }
+      if (h_slots_swa) {
+        AXD_F1_CK(cudaMemcpyAsync(d_slots_swa_, h_slots_swa, static_cast<size_t>(M) * sizeof(int32_t),
+                                  cudaMemcpyHostToDevice, compute_stream_));
+      }
+      if (h_slots_glob) {
+        AXD_F1_CK(cudaMemcpyAsync(d_slots_glob_, h_slots_glob, static_cast<size_t>(M) * sizeof(int32_t),
+                                  cudaMemcpyHostToDevice, compute_stream_));
+      }
+      if (h_tree_mask) {
+        AXD_F1_CK(cudaMemcpyAsync(d_tree_mask_, h_tree_mask, static_cast<size_t>(M) * sizeof(uint32_t),
+                                  cudaMemcpyHostToDevice, compute_stream_));
+      }
     }
-    if (h_slots_glob) {
-      AXD_F1_CK(cudaMemcpyAsync(d_slots_glob_, h_slots_glob, static_cast<size_t>(M) * sizeof(int32_t),
-                                cudaMemcpyHostToDevice, compute_stream_));
-    }
-    if (h_tree_mask) {
-      AXD_F1_CK(cudaMemcpyAsync(d_tree_mask_, h_tree_mask, static_cast<size_t>(M) * sizeof(uint32_t),
-                                cudaMemcpyHostToDevice, compute_stream_));
+
+    const bool prof_dec = dec_prof_enabled_ && !is_prefill_chunk && (stats_.decode_steps == 2);
+    const bool prof_pf = pf_prof_enabled_ && is_prefill_chunk && (pf_prof_printed_ < 2);
+    const bool prof_step = prof_dec || prof_pf;
+
+    // Universal Full-VRAM CUDA Graph capture & replay (eliminates ~1,300+ CPU kernel launches/step on ALL Ampere GPUs!).
+    if (!any_offload_ && !is_prefill_chunk && !last_token_logits_only && !prof_step &&
+        !cuda_graph_disabled_ && chunk_mm_spans.empty() && M <= kMaxSpecWindow && d_step_meta_ != nullptr) {
+      uint64_t lr_mask = 0;
+      for (int l = 0; l < spec_.n_layer; ++l) {
+        const auto& rt = layers_[static_cast<size_t>(l)];
+        if (rt.d_rope_inv_freq_long != nullptr &&
+            (prefix_before + M) > spec_.layers[static_cast<size_t>(l)].rope_llama3_orig_ctx) {
+          lr_mask ^= (0x9E3779B97F4A7C15ULL + static_cast<uint64_t>(l) * 0xBF58476D1CE4E5B9ULL);
+        }
+      }
+      const Fitq1GraphKey gkey{
+          M,
+          static_cast<uint8_t>(h_slots_swa != nullptr),
+          static_cast<uint8_t>(h_slots_glob != nullptr),
+          static_cast<uint8_t>(h_tree_mask != nullptr),
+          static_cast<uint8_t>(last_token_logits_only),
+          static_cast<uint8_t>(need_host_logits),
+          static_cast<uint8_t>(want_top20),
+          static_cast<uint8_t>(skip_lm_head),
+          static_cast<uint8_t>(d_tap_bf16_ != nullptr && !tap_layer_ids_.empty()),
+          static_cast<uint8_t>(keep_device_logits && !need_host_logits && !want_top20 && M <= 4),
+          lr_mask};
+
+      Fitq1GraphEntry* ent = nullptr;
+      for (auto& g : cuda_graphs_) {
+        if (g.key == gkey) { ent = &g; break; }
+      }
+      if (!ent && cuda_graphs_.size() < 16u) {
+        cuda_graphs_.push_back(Fitq1GraphEntry{gkey, 0, nullptr});
+        ent = &cuda_graphs_.back();
+      }
+      if (ent) {
+        if (ent->exec != nullptr) {
+          AXD_F1_CK(cudaGraphLaunch(ent->exec, compute_stream_));
+          stats_.last_step_cpu_ms = 0.0;
+          stats_.last_step_xwait_ms = 0.0;
+          return;
+        }
+        if (ent->seen == 0) {
+          ent->seen = 1;
+          run_full_vram_body_kernels(M, prefix_before,
+                                     h_slots_swa != nullptr, h_slots_glob != nullptr, h_tree_mask != nullptr,
+                                     last_token_logits_only, need_host_logits, want_top20, skip_lm_head,
+                                     &d_step_meta_->prefix_len, keep_device_logits);
+          stats_.last_step_cpu_ms = 0.0;
+          stats_.last_step_xwait_ms = 0.0;
+          return;
+        }
+        // seen == 1: capture graph cleanly after warmup has initialized all Split-K scratch & SMEM attributes!
+        cudaGraph_t graph = nullptr;
+        const cudaError_t cap_beg = cudaStreamBeginCapture(compute_stream_, cudaStreamCaptureModeThreadLocal);
+        if (cap_beg == cudaSuccess) {
+          run_full_vram_body_kernels(M, prefix_before,
+                                     h_slots_swa != nullptr, h_slots_glob != nullptr, h_tree_mask != nullptr,
+                                     last_token_logits_only, need_host_logits, want_top20, skip_lm_head,
+                                     &d_step_meta_->prefix_len, keep_device_logits);
+          const cudaError_t cap_end = cudaStreamEndCapture(compute_stream_, &graph);
+          if (cap_end == cudaSuccess && graph != nullptr) {
+            cudaGraphExec_t exec = nullptr;
+            const cudaError_t inst_err = cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+            (void)cudaGraphDestroy(graph);
+            if (inst_err == cudaSuccess && exec != nullptr) {
+              ent->exec = exec;
+              ent->seen = 2;
+              AXD_F1_CK(cudaGraphLaunch(ent->exec, compute_stream_));
+              stats_.last_step_cpu_ms = 0.0;
+              stats_.last_step_xwait_ms = 0.0;
+              return;
+            }
+          } else if (graph != nullptr) {
+            (void)cudaGraphDestroy(graph);
+          }
+        }
+        (void)cudaGetLastError();
+        cuda_graph_disabled_ = true;
+      }
     }
 
     // Depth-2 Bubble-Free PCIe DMA Pipeline
@@ -1694,13 +2597,12 @@ class Fitq1EngineBackend final : public EngineBackend {
     const float post_eps = spec_.effective_post_rms_eps();
     double step_cpu_ms = 0.0;
     double step_xw_ms = 0.0;
-    const bool prof_dec = dec_prof_enabled_ && !is_prefill_chunk && (stats_.decode_steps == 2);
     double dp_attn = 0.0, dp_rot = 0.0, dp_vram = 0.0, dp_dma = 0.0, dp_post = 0.0, dp_head = 0.0;
     auto dp_tic = [&]() {
-      if (prof_dec) AXD_F1_CK(cudaEventRecord(pf_ev0_, compute_stream_));
+      if (prof_step) AXD_F1_CK(cudaEventRecord(pf_ev0_, compute_stream_));
     };
     auto dp_toc = [&](double& acc) {
-      if (prof_dec) {
+      if (prof_step) {
         AXD_F1_CK(cudaEventRecord(pf_ev1_, compute_stream_));
         AXD_F1_CK(cudaEventSynchronize(pf_ev1_));
         float ms = 0.0f;
@@ -1709,39 +2611,81 @@ class Fitq1EngineBackend final : public EngineBackend {
       }
     };
 
+    bool next_attn_in_ready = false;
     for (int l = 0; l < spec_.n_layer; ++l) {
       const auto& ls = spec_.layers[static_cast<size_t>(l)];
       const auto& rt = layers_[static_cast<size_t>(l)];
       const int pp = l & 1;
+      const bool cur_attn_in_ready = next_attn_in_ready;
+      next_attn_in_ready = false;
 
       enqueue_dma_l(l + 1);
       enqueue_pf_l(l + 1);
+
+      const bool can_fuse_post_attn_ffn =
+          !rt.ffn_uses_dev_mats && !cfg_.exact_fp32_fitq && rt.gu_share_rot &&
+          spec_.norm_kind == model::NormKind::RMSNorm && !rt.d_ffn_norm_bias &&
+          rt.ffn_gate_rot_in == 512;
+      bool ffn_in_ready = false;
 
       // ---- 1. Attention Sub-Layer ----
       dp_tic();
       run_attention_sublayer(l, d_x_, M, prefix_before, d_positions_,
                              h_slots_swa ? d_slots_swa_ : nullptr,
                              h_slots_glob ? d_slots_glob_ : nullptr,
-                             h_tree_mask ? d_tree_mask_ : nullptr);
+                             h_tree_mask ? d_tree_mask_ : nullptr,
+                             nullptr, cur_attn_in_ready,
+                             can_fuse_post_attn_ffn ? rt.d_ffn_norm : nullptr,
+                             can_fuse_post_attn_ffn ? rt.d_ffn_gate_sign_in : nullptr,
+                             can_fuse_post_attn_ffn ? rt.ffn_gate_rot_in : 1,
+                             can_fuse_post_attn_ffn ? &ffn_in_ready : nullptr);
       dp_toc(dp_attn);
 
       // ---- 2. FFN Sub-Layer ----
       dp_tic();
-      kern::gpu::k_rmsnorm_rows<<<M, 256, 0, compute_stream_>>>(
-          d_x_, spec_.n_embd, rt.d_ffn_norm, spec_.n_embd,
-          spec_.rms_eps, spec_.norm_add_unit_offset, d_x_norm_, spec_.n_embd);
+
+      if (rt.ffn_uses_dev_mats) {
+        apply_norm(d_x_, rt.d_ffn_norm, rt.d_ffn_norm_bias, M, d_x_norm_);
+        run_gpu_ffn_dev_mats(ls, rt, M, d_x_norm_, d_ffn_accum_);
+        kern::gpu::k_sublayer_postnorm_residual<<<M, 256, 0, compute_stream_>>>(
+            d_x_, spec_.n_embd, d_ffn_accum_, spec_.n_embd, nullptr, 0,
+            ls.has_post_ffn_norm ? rt.d_post_ffn_norm : nullptr,
+            rt.d_layer_scalar, spec_.n_embd, post_eps, spec_.norm_add_unit_offset);
+        if (d_tap_bf16_ != nullptr && !tap_layer_ids_.empty()) {
+          const int num_taps = static_cast<int>(tap_layer_ids_.size());
+          for (int ts = 0; ts < num_taps; ++ts) {
+            if (tap_layer_ids_[static_cast<size_t>(ts)] == l) {
+              const int tot_el = M * spec_.n_embd;
+              k_fitq1_pack_layer_tap_bf16<<<(tot_el + 255) / 256, 256, 0, compute_stream_>>>(
+                  d_x_, spec_.n_embd, M, ts, num_taps, d_tap_bf16_);
+            }
+          }
+        }
+        continue;
+      }
 
       const bool run_cpu_avx2 = (!is_prefill_chunk && rt.n_cpu > 0 && cpu_pool_ != nullptr);
-      // Note: Even in exact_fp32_fitq mode, CPU pool takes A8 (`x_i8/x_scale/x_sum`), so produce A8 when CPU runs!
-      if (cfg_.exact_fp32_fitq) {
-        vx::mistral5::fitq1::launch_m5_fitq1_rot_f32(
-            d_x_norm_, rt.d_ffn_gate_sign_in, M, spec_.n_embd, rt.ffn_gate_rot_in,
-            false, 0.0f, d_ffn_in_rot_f32_, compute_stream_);
-      }
-      if (!cfg_.exact_fp32_fitq || run_cpu_avx2) {
-        vx::mistral5::fitq1::launch_m5_fitq1_rot_a8(
-            d_x_norm_, rt.d_ffn_gate_sign_in, M, spec_.n_embd, rt.ffn_gate_rot_in,
-            false, 0.0f, d_ffn_in_i8_, d_ffn_in_scale_, d_ffn_in_sum_, d_rot_f32_tmp_, compute_stream_);
+      if (!ffn_in_ready) {
+        const bool fused_ffn_nr =
+            !cfg_.exact_fp32_fitq && rt.gu_share_rot && spec_.norm_kind == model::NormKind::RMSNorm && !rt.d_ffn_norm_bias &&
+            vx::mistral5::fitq1::launch_m5_fitq1_rmsnorm_rot_a8(
+                d_x_, rt.d_ffn_norm, spec_.rms_eps, spec_.norm_add_unit_offset,
+                rt.d_ffn_gate_sign_in, M, spec_.n_embd, rt.ffn_gate_rot_in,
+                d_ffn_in_i8_, d_ffn_in_scale_, d_ffn_in_sum_, nullptr, compute_stream_);
+        if (!fused_ffn_nr) {
+          apply_norm(d_x_, rt.d_ffn_norm, rt.d_ffn_norm_bias, M, d_x_norm_);
+          // Note: Even in exact_fp32_fitq mode, CPU pool takes A8 (`x_i8/x_scale/x_sum`), so produce A8 when CPU runs!
+          if (cfg_.exact_fp32_fitq) {
+            vx::mistral5::fitq1::launch_m5_fitq1_rot_f32(
+                d_x_norm_, rt.d_ffn_gate_sign_in, M, spec_.n_embd, rt.ffn_gate_rot_in,
+                false, 0.0f, d_ffn_in_rot_f32_, compute_stream_);
+          }
+          if (!cfg_.exact_fp32_fitq || run_cpu_avx2) {
+            vx::mistral5::fitq1::launch_m5_fitq1_rot_a8(
+                d_x_norm_, rt.d_ffn_gate_sign_in, M, spec_.n_embd, rt.ffn_gate_rot_in,
+                false, 0.0f, d_ffn_in_i8_, d_ffn_in_scale_, d_ffn_in_sum_, d_rot_f32_tmp_, compute_stream_);
+          }
+        }
       }
 
       uint32_t expected_tag = 0;
@@ -1756,14 +2700,18 @@ class Fitq1EngineBackend final : public EngineBackend {
       }
       dp_toc(dp_rot);
 
-      // GPU Static VRAM FFN slice [0 .. n_vram) -> accumulates `y_tilde` in `d_ffn_accum_`!
+      // GPU Static VRAM FFN slice [0 .. n_vram) -> fuses inv_rot128+residual directly when single-slab Full-VRAM!
       dp_tic();
+      const bool single_vram_slab = (rt.n_vram > 0) && (rt.n_dma == 0) && (rt.n_cpu == 0);
+      const bool fuse_ffn_res = single_vram_slab && !ls.has_post_ffn_norm && (rt.d_layer_scalar == nullptr);
       bool gpu_acc_init = false;
       if (rt.n_vram > 0) {
-        run_gpu_ffn_slab(rt, rt.d_vram_slab, rt.vram_lo, rt.n_vram, M, d_x_norm_,
+        run_gpu_ffn_slab(ls, rt, rt.d_vram_slab, rt.vram_lo, 0, rt.n_vram, M, d_x_norm_,
                          d_ffn_in_i8_, d_ffn_in_scale_, d_ffn_in_sum_,
                          cfg_.exact_fp32_fitq ? d_ffn_in_rot_f32_ : nullptr,
-                         false, d_ffn_accum_);
+                         fuse_ffn_res, fuse_ffn_res ? d_x_ : d_ffn_accum_,
+                         /*apply_dn_rot_out=*/single_vram_slab,
+                         fuse_ffn_res ? d_ffn_accum_ : nullptr);
         gpu_acc_init = true;
       }
       dp_toc(dp_vram);
@@ -1829,7 +2777,7 @@ class Fitq1EngineBackend final : public EngineBackend {
       dp_tic();
       if (rt.n_dma > 0) {
         AXD_F1_CK(cudaStreamWaitEvent(compute_stream_, ev_dma_ready_[pp], 0));
-        run_gpu_ffn_slab(rt, d_dma_pingpong_[pp], rt.dma_lo, rt.n_dma, M, d_x_norm_,
+        run_gpu_ffn_slab(ls, rt, d_dma_pingpong_[pp], rt.dma_lo, rt.n_vram, rt.n_dma, M, d_x_norm_,
                          d_ffn_in_i8_, d_ffn_in_scale_, d_ffn_in_sum_,
                          cfg_.exact_fp32_fitq ? d_ffn_in_rot_f32_ : nullptr,
                          gpu_acc_init, d_ffn_accum_);
@@ -1842,7 +2790,7 @@ class Fitq1EngineBackend final : public EngineBackend {
       // Prefill CPU-slab streaming over PCIe DMA -> GPU IMMA
       if (is_prefill_chunk && rt.n_cpu > 0) {
         AXD_F1_CK(cudaStreamWaitEvent(compute_stream_, ev_pf_cpu_ready_[pp], 0));
-        run_gpu_ffn_slab(rt, d_pf_cpu_pingpong_[pp], rt.cpu_lo, rt.n_cpu, M, d_x_norm_,
+        run_gpu_ffn_slab(ls, rt, d_pf_cpu_pingpong_[pp], rt.cpu_lo, rt.n_vram + rt.n_dma, rt.n_cpu, M, d_x_norm_,
                          d_ffn_in_i8_, d_ffn_in_scale_, d_ffn_in_sum_,
                          cfg_.exact_fp32_fitq ? d_ffn_in_rot_f32_ : nullptr,
                          gpu_acc_init, d_ffn_accum_);
@@ -1855,10 +2803,13 @@ class Fitq1EngineBackend final : public EngineBackend {
 
       // Single inverse output rotation R_out^-1 on the combined GPU `y_tilde` (`vram + dma [+ pf_cpu]`)!
       dp_tic();
-      if (gpu_acc_init && rt.dn_rot_out > 1) {
+      if (gpu_acc_init && !single_vram_slab && rt.dn_rot_out > 1) {
         vx::mistral5::fitq1::launch_m5_fitq1_inv_rot_out(
             d_ffn_accum_, rt.d_dn_out_signs, M, spec_.n_embd, spec_.n_embd, spec_.n_embd,
             rt.dn_rot_out, /*add_to_y=*/false, d_ffn_accum_, compute_stream_);
+      }
+      if (gpu_acc_init && rt.d_b_ffn_down) {
+        add_bias(fuse_ffn_res ? d_x_ : d_ffn_accum_, spec_.n_embd, rt.d_b_ffn_down, M, spec_.n_embd);
       }
 
       if (any_offload_ && plan_.hw.is_wddm) {
@@ -1868,16 +2819,38 @@ class Fitq1EngineBackend final : public EngineBackend {
 
       if (run_cpu_avx2) {
         step_cpu_ms += cpu_pool_->wait();
+        if (!gpu_acc_init && rt.d_b_ffn_down) {
+          add_bias(d_y_cpu_mapped_, spec_.n_embd, rt.d_b_ffn_down, M, spec_.n_embd);
+        }
       }
 
-      // Join GPU FFN (`d_ffn_accum_`) + Zero-Copy Mapped CPU FFN (`d_y_cpu_mapped_`) + Post-FFN RMSNorm + Residual!
-      const float* p_a = gpu_acc_init ? d_ffn_accum_ : (run_cpu_avx2 ? d_y_cpu_mapped_ : nullptr);
-      const float* p_b = (gpu_acc_init && run_cpu_avx2) ? d_y_cpu_mapped_ : nullptr;
-      if (p_a) {
-        kern::gpu::k_sublayer_postnorm_residual<<<M, 256, 0, compute_stream_>>>(
-            d_x_, spec_.n_embd, p_a, spec_.n_embd, p_b, p_b ? spec_.n_embd : 0,
-            ls.has_post_ffn_norm ? rt.d_post_ffn_norm : nullptr,
-            rt.d_layer_scalar, spec_.n_embd, post_eps, spec_.norm_add_unit_offset);
+      // Join GPU FFN (`d_ffn_accum_`) + Zero-Copy Mapped CPU FFN (`d_y_cpu_mapped_`) + Post-FFN RMSNorm + Residual (+ Next Pre-Attn Norm/Rot)!
+      if (!fuse_ffn_res) {
+        const float* p_a = gpu_acc_init ? d_ffn_accum_ : (run_cpu_avx2 ? d_y_cpu_mapped_ : nullptr);
+        const float* p_b = (gpu_acc_init && run_cpu_avx2) ? d_y_cpu_mapped_ : nullptr;
+        if (p_a) {
+          bool fused_post_next = false;
+          if (l + 1 < spec_.n_layer && !cfg_.exact_fp32_fitq && spec_.norm_kind == model::NormKind::RMSNorm) {
+            const auto& rt_next = layers_[static_cast<size_t>(l + 1)];
+            if (rt_next.wqkvg.valid && !rt_next.d_attn_norm_bias && rt_next.wqkvg.rot_in == 512) {
+              fused_post_next = vx::mistral5::fitq1::launch_m5_fitq1_postnorm_res_rmsnorm_rot_a8(
+                  d_x_, p_a, p_b,
+                  ls.has_post_ffn_norm ? rt.d_post_ffn_norm : nullptr,
+                  rt.d_layer_scalar, post_eps,
+                  rt_next.d_attn_norm, spec_.rms_eps, spec_.norm_add_unit_offset,
+                  rt_next.wqkvg.d_sign_in, M, spec_.n_embd, rt_next.wqkvg.rot_in,
+                  d_act_i8_, d_act_scale_, d_act_sum_, compute_stream_);
+            }
+          }
+          if (fused_post_next) {
+            next_attn_in_ready = true;
+          } else {
+            kern::gpu::k_sublayer_postnorm_residual<<<M, 256, 0, compute_stream_>>>(
+                d_x_, spec_.n_embd, p_a, spec_.n_embd, p_b, p_b ? spec_.n_embd : 0,
+                ls.has_post_ffn_norm ? rt.d_post_ffn_norm : nullptr,
+                rt.d_layer_scalar, spec_.n_embd, post_eps, spec_.norm_add_unit_offset);
+          }
+        }
       }
       dp_toc(dp_post);
 
@@ -1905,12 +2878,16 @@ class Fitq1EngineBackend final : public EngineBackend {
       const float* d_final_in = last_token_logits_only
                                     ? (d_x_ + static_cast<size_t>(M - 1) * spec_.n_embd)
                                     : d_x_;
-      run_lm_head(d_final_in, logit_rows, need_host_logits, want_top20);
+      run_lm_head(d_final_in, logit_rows, need_host_logits, want_top20, keep_device_logits);
       dp_toc(dp_head);
     }
     if (prof_dec) {
       std::printf("[FITQ1-DECODE-PROF] M=%d | attn=%.1f ms | rot=%.1f ms | vram_ffn=%.1f ms | dma_wait+ffn=%.1f ms | post=%.1f ms | head=%.1f ms | cpu=%.1f ms | xw=%.1f ms\n",
                   M, dp_attn, dp_rot, dp_vram, dp_dma, dp_post, dp_head, step_cpu_ms, step_xw_ms);
+    } else if (prof_pf) {
+      ++pf_prof_printed_;
+      std::printf("[FITQ1-PREFILL-PROF] M=%d | attn=%.1f ms | rot=%.1f ms | vram_ffn=%.1f ms | dma_wait+ffn=%.1f ms | post=%.1f ms | head=%.1f ms\n",
+                  M, dp_attn, dp_rot, dp_vram, dp_dma, dp_post, dp_head);
     }
   }
 
@@ -1919,7 +2896,8 @@ class Fitq1EngineBackend final : public EngineBackend {
                                           float* last_logits_out,
                                           std::span<const MultimodalEmbedSpan> mm_spans,
                                           int micro_tile,
-                                          int32_t& out_next_tok) {
+                                          int32_t& out_next_tok,
+                                          bool keep_device_logits) {
     const size_t total = prompt_tokens.size();
     if (total <= static_cast<size_t>(micro_tile)) return false;
 
@@ -2004,9 +2982,6 @@ class Fitq1EngineBackend final : public EngineBackend {
         const int m_t = std::min(micro_tile, S_len - t_off);
         float* d_xt = sc.d_sc_x + static_cast<size_t>(t_off) * spec_.n_embd;
         stage_embeddings_to_dev(prompt_tokens.data() + sc_off + static_cast<size_t>(t_off), m_t, d_xt);
-        if (m_t <= kMaxSpecWindow && h_embd_stage_pin_) {
-          AXD_F1_CK(cudaStreamSynchronize(compute_stream_));
-        }
       }
       const int sc_lo = static_cast<int>(sc_off);
       const int sc_hi = sc_lo + S_len;
@@ -2092,28 +3067,42 @@ class Fitq1EngineBackend final : public EngineBackend {
 
           run_attention_sublayer(l, d_xt, m_t, sc_base_pos + t_off, d_pos_t, nullptr, nullptr, nullptr);
 
+          if (rt.ffn_uses_dev_mats) {
+            apply_norm(d_xt, rt.d_ffn_norm, rt.d_ffn_norm_bias, m_t, d_x_norm_);
+            run_gpu_ffn_dev_mats(ls, rt, m_t, d_x_norm_, d_ft);
+            kern::gpu::k_sublayer_postnorm_residual<<<m_t, 256, 0, compute_stream_>>>(
+                d_xt, spec_.n_embd, d_ft, spec_.n_embd, nullptr, 0,
+                ls.has_post_ffn_norm ? rt.d_post_ffn_norm : nullptr,
+                rt.d_layer_scalar, spec_.n_embd, post_eps, spec_.norm_add_unit_offset);
+            continue;
+          }
+
           if (rt.n_vram > 0) {
-            kern::gpu::k_rmsnorm_rows<<<m_t, 256, 0, compute_stream_>>>(
-                d_xt, spec_.n_embd, rt.d_ffn_norm, spec_.n_embd,
-                spec_.rms_eps, spec_.norm_add_unit_offset, d_x_norm_, spec_.n_embd);
+            const bool sc_fuse_res = !has_offload_l && !ls.has_post_ffn_norm && (rt.d_layer_scalar == nullptr);
+            apply_norm(d_xt, rt.d_ffn_norm, rt.d_ffn_norm_bias, m_t, d_x_norm_);
             rotate_input(d_x_norm_, rt.d_ffn_gate_sign_in, m_t, spec_.n_embd, rt.ffn_gate_rot_in,
                          d_ffn_in_i8_, d_ffn_in_scale_, d_ffn_in_sum_,
                          cfg_.exact_fp32_fitq ? d_ffn_in_rot_f32_ : d_rot_f32_tmp_);
-            run_gpu_ffn_slab(rt, rt.d_vram_slab, rt.vram_lo, rt.n_vram, m_t, d_x_norm_,
+            run_gpu_ffn_slab(ls, rt, rt.d_vram_slab, rt.vram_lo, 0, rt.n_vram, m_t, d_x_norm_,
                              d_ffn_in_i8_, d_ffn_in_scale_, d_ffn_in_sum_,
                              cfg_.exact_fp32_fitq ? d_ffn_in_rot_f32_ : nullptr,
-                             false, d_ft);
-          }
-
-          if (!has_offload_l) {
-            if (rt.n_vram > 0 && rt.dn_rot_out > 1) {
-              vx::mistral5::fitq1::launch_m5_fitq1_inv_rot_out(
-                  d_ft, rt.d_dn_out_signs, m_t, spec_.n_embd, spec_.n_embd, spec_.n_embd,
-                  rt.dn_rot_out, false, d_ft, compute_stream_);
+                             sc_fuse_res, sc_fuse_res ? d_xt : d_ft,
+                             /*apply_dn_rot_out=*/!has_offload_l,
+                             sc_fuse_res ? d_ft : nullptr);
+            if (!has_offload_l) {
+              if (sc_fuse_res) {
+                add_bias(d_xt, spec_.n_embd, rt.d_b_ffn_down, m_t, spec_.n_embd);
+              } else {
+                add_bias(d_ft, spec_.n_embd, rt.d_b_ffn_down, m_t, spec_.n_embd);
+                kern::gpu::k_sublayer_postnorm_residual<<<m_t, 256, 0, compute_stream_>>>(
+                    d_xt, spec_.n_embd, d_ft, spec_.n_embd, nullptr, 0,
+                    ls.has_post_ffn_norm ? rt.d_post_ffn_norm : nullptr,
+                    rt.d_layer_scalar, spec_.n_embd, post_eps, spec_.norm_add_unit_offset);
+              }
             }
-            if (rt.n_vram == 0) {
-              AXD_F1_CK(cudaMemsetAsync(d_ft, 0, static_cast<size_t>(m_t) * spec_.n_embd * sizeof(float), compute_stream_));
-            }
+          } else if (!has_offload_l) {
+            AXD_F1_CK(cudaMemsetAsync(d_ft, 0, static_cast<size_t>(m_t) * spec_.n_embd * sizeof(float), compute_stream_));
+            add_bias(d_ft, spec_.n_embd, rt.d_b_ffn_down, m_t, spec_.n_embd);
             kern::gpu::k_sublayer_postnorm_residual<<<m_t, 256, 0, compute_stream_>>>(
                 d_xt, spec_.n_embd, d_ft, spec_.n_embd, nullptr, 0,
                 ls.has_post_ffn_norm ? rt.d_post_ffn_norm : nullptr,
@@ -2132,23 +3121,21 @@ class Fitq1EngineBackend final : public EngineBackend {
             float* d_xt = sc.d_sc_x + static_cast<size_t>(t_off) * spec_.n_embd;
             float* d_ft = sc.d_sc_ffn + static_cast<size_t>(t_off) * spec_.n_embd;
 
-            kern::gpu::k_rmsnorm_rows<<<m_t, 256, 0, compute_stream_>>>(
-                d_xt, spec_.n_embd, rt.d_ffn_norm, spec_.n_embd,
-                spec_.rms_eps, spec_.norm_add_unit_offset, d_x_norm_, spec_.n_embd);
+            apply_norm(d_xt, rt.d_ffn_norm, rt.d_ffn_norm_bias, m_t, d_x_norm_);
             rotate_input(d_x_norm_, rt.d_ffn_gate_sign_in, m_t, spec_.n_embd, rt.ffn_gate_rot_in,
                          d_ffn_in_i8_, d_ffn_in_scale_, d_ffn_in_sum_,
                          cfg_.exact_fp32_fitq ? d_ffn_in_rot_f32_ : d_rot_f32_tmp_);
 
             bool acc_init = (rt.n_vram > 0);
             if (rt.n_dma > 0) {
-              run_gpu_ffn_slab(rt, d_dma_pingpong_[pp], rt.dma_lo, rt.n_dma, m_t, d_x_norm_,
+              run_gpu_ffn_slab(ls, rt, d_dma_pingpong_[pp], rt.dma_lo, rt.n_vram, rt.n_dma, m_t, d_x_norm_,
                                d_ffn_in_i8_, d_ffn_in_scale_, d_ffn_in_sum_,
                                cfg_.exact_fp32_fitq ? d_ffn_in_rot_f32_ : nullptr,
                                acc_init, d_ft);
               acc_init = true;
             }
             if (rt.n_cpu > 0) {
-              run_gpu_ffn_slab(rt, d_pf_cpu_pingpong_[pp], rt.cpu_lo, rt.n_cpu, m_t, d_x_norm_,
+              run_gpu_ffn_slab(ls, rt, d_pf_cpu_pingpong_[pp], rt.cpu_lo, rt.n_vram + rt.n_dma, rt.n_cpu, m_t, d_x_norm_,
                                d_ffn_in_i8_, d_ffn_in_scale_, d_ffn_in_sum_,
                                cfg_.exact_fp32_fitq ? d_ffn_in_rot_f32_ : nullptr,
                                acc_init, d_ft);
@@ -2159,6 +3146,7 @@ class Fitq1EngineBackend final : public EngineBackend {
                   d_ft, rt.d_dn_out_signs, m_t, spec_.n_embd, spec_.n_embd, spec_.n_embd,
                   rt.dn_rot_out, false, d_ft, compute_stream_);
             }
+            add_bias(d_ft, spec_.n_embd, rt.d_b_ffn_down, m_t, spec_.n_embd);
             kern::gpu::k_sublayer_postnorm_residual<<<m_t, 256, 0, compute_stream_>>>(
                 d_xt, spec_.n_embd, d_ft, spec_.n_embd, nullptr, 0,
                 ls.has_post_ffn_norm ? rt.d_post_ffn_norm : nullptr,
@@ -2225,7 +3213,8 @@ class Fitq1EngineBackend final : public EngineBackend {
 
       if (is_last_sc) {
         const float* d_final_in = sc.d_sc_x + static_cast<size_t>(S_len - 1) * spec_.n_embd;
-        run_lm_head(d_final_in, 1, last_logits_out != nullptr, false);
+        last_logits_scaled_ = (last_logits_out != nullptr);
+        run_lm_head(d_final_in, 1, last_logits_out != nullptr, false, keep_device_logits);
         AXD_F1_CK(cudaMemcpyAsync(&out_next_tok, d_argmax_, sizeof(int32_t),
                                   cudaMemcpyDeviceToHost, compute_stream_));
         if (last_logits_out) {
@@ -2250,12 +3239,14 @@ class Fitq1EngineBackend final : public EngineBackend {
 
   bool kv_int8_ = true;
   bool any_offload_ = false;
+  bool any_fused_qkv_ = false;
   bool layer0_dma_prefetched_ = false;
   int seq_len_ = 0;
   int max_seq_since_reset_ = 0;
   int max_batch_ = kPrefillChunkSize;
   int max_q_dim_ = 0;
   int max_kv_dim_ = 0;
+  int max_qkv_dim_ = 0;
   int max_n_ff_ = 0;
 
   cudaStream_t compute_stream_ = nullptr;
@@ -2271,6 +3262,7 @@ class Fitq1EngineBackend final : public EngineBackend {
   std::string dev_pci_bus_id_;
 
   float* d_output_norm_ = nullptr;
+  float* d_output_norm_bias_ = nullptr;
   DevFitq1Mat head_;
   std::vector<Fitq1LayerRuntime> layers_;
 
@@ -2289,6 +3281,7 @@ class Fitq1EngineBackend final : public EngineBackend {
   float* d_k_raw_ = nullptr;
   float* d_v_raw_ = nullptr;
   float* d_attn_gate_ = nullptr;
+  float* d_qkv_tmp_ = nullptr;
   float* d_proj_tmp_ = nullptr;
   float* d_gate_buf_ = nullptr;
   float* d_up_buf_ = nullptr;
@@ -2317,14 +3310,26 @@ class Fitq1EngineBackend final : public EngineBackend {
   float* h_top20_val_pin_ = nullptr;
   int32_t* h_top20_idx_pin_ = nullptr;
   int32_t* h_argmax_pin_ = nullptr;
+  kern::gpu::GpuSpecSamplerState gpu_sampler_{};
+  bool last_logits_scaled_ = false;
 
   Fitq1KvCommitDesc* d_kv_commit_descs_ = nullptr;
   int32_t* d_positions_ = nullptr;
   int32_t* d_slots_swa_ = nullptr;
   int32_t* d_slots_glob_ = nullptr;
   uint32_t* d_tree_mask_ = nullptr;
+  Fitq1StepMeta* d_step_meta_ = nullptr;
+  int32_t* h_positions_pin_ = nullptr;
+  int h_positions_pin_cap_ = 0;
+  int32_t* h_slots_swa_pin_ = nullptr;
+  int32_t* h_slots_glob_pin_ = nullptr;
+  uint32_t* h_tree_mask_pin_ = nullptr;
+  Fitq1StepMeta* h_step_meta_pin_ = nullptr;
+  bool cuda_graph_disabled_ = false;
+  std::vector<Fitq1GraphEntry> cuda_graphs_;
 
   float* h_embd_stage_pin_ = nullptr;
+  int h_embd_stage_cap_ = 0;
   std::vector<float> h_embd_dyn_;
 
   // Zero-copy mapped host buffers for CPU AVX2 spin-doorbell
@@ -2353,6 +3358,7 @@ class Fitq1EngineBackend final : public EngineBackend {
 
   bool pf_prof_enabled_ = false;
   bool dec_prof_enabled_ = false;
+  int pf_prof_printed_ = 0;
   cudaEvent_t pf_ev0_ = nullptr;
   cudaEvent_t pf_ev1_ = nullptr;
 };

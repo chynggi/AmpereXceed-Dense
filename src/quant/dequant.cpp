@@ -65,7 +65,17 @@ bool can_dequant_type(uint32_t type) {
     case GgmlType::F16:
     case GgmlType::BF16:
     case GgmlType::Q4_0:
+    case GgmlType::Q4_1:
+    case GgmlType::Q5_0:
+    case GgmlType::Q5_1:
     case GgmlType::Q8_0:
+    case GgmlType::Q2_K:
+    case GgmlType::Q3_K:
+    case GgmlType::Q4_K:
+    case GgmlType::Q5_K:
+    case GgmlType::Q6_K:
+    case GgmlType::IQ4_NL:
+    case GgmlType::IQ4_XS:
     case GgmlType::FITQ_T2:
     case GgmlType::FITQ_T2P5:
     case GgmlType::FITQ_T3:
@@ -138,6 +148,263 @@ void dequant_row(uint32_t type, const uint8_t* src, int ncols, float* dst) {
           const int hi = static_cast<int>(qs[j] >> 4) - 8;
           dst[b * 32 + j] = static_cast<float>(lo) * d;
           dst[b * 32 + j + 16] = static_cast<float>(hi) * d;
+        }
+      }
+      return;
+    }
+    case GgmlType::Q4_1: {
+      if (ncols % 32 != 0) fail("dequant_row Q4_1: ncols={} % 32 != 0", ncols);
+      const int nb = ncols / 32;
+      for (int b = 0; b < nb; ++b) {
+        const uint8_t* blk = src + static_cast<size_t>(b) * 20;
+        const float d = fp16_to_fp32(fitq::rd_u16_le(blk));
+        const float m = fp16_to_fp32(fitq::rd_u16_le(blk + 2));
+        const uint8_t* qs = blk + 4;
+        for (int j = 0; j < 16; ++j) {
+          dst[b * 32 + j] = static_cast<float>(qs[j] & 0x0Fu) * d + m;
+          dst[b * 32 + j + 16] = static_cast<float>(qs[j] >> 4) * d + m;
+        }
+      }
+      return;
+    }
+    case GgmlType::Q5_0: {
+      if (ncols % 32 != 0) fail("dequant_row Q5_0: ncols={} % 32 != 0", ncols);
+      const int nb = ncols / 32;
+      for (int b = 0; b < nb; ++b) {
+        const uint8_t* blk = src + static_cast<size_t>(b) * 22;
+        const float d = fp16_to_fp32(fitq::rd_u16_le(blk));
+        const uint32_t qh = fitq::rd_u32_le(blk + 2);
+        const uint8_t* qs = blk + 6;
+        for (int j = 0; j < 16; ++j) {
+          const uint32_t xh0 = ((qh >> j) & 1u) << 4;
+          const uint32_t xh1 = ((qh >> (j + 16)) & 1u) << 4;
+          const int lo = static_cast<int>((qs[j] & 0x0Fu) | xh0) - 16;
+          const int hi = static_cast<int>((qs[j] >> 4) | xh1) - 16;
+          dst[b * 32 + j] = static_cast<float>(lo) * d;
+          dst[b * 32 + j + 16] = static_cast<float>(hi) * d;
+        }
+      }
+      return;
+    }
+    case GgmlType::Q5_1: {
+      if (ncols % 32 != 0) fail("dequant_row Q5_1: ncols={} % 32 != 0", ncols);
+      const int nb = ncols / 32;
+      for (int b = 0; b < nb; ++b) {
+        const uint8_t* blk = src + static_cast<size_t>(b) * 24;
+        const float d = fp16_to_fp32(fitq::rd_u16_le(blk));
+        const float m = fp16_to_fp32(fitq::rd_u16_le(blk + 2));
+        const uint32_t qh = fitq::rd_u32_le(blk + 4);
+        const uint8_t* qs = blk + 8;
+        for (int j = 0; j < 16; ++j) {
+          const uint32_t xh0 = ((qh >> j) & 1u) << 4;
+          const uint32_t xh1 = ((qh >> (j + 16)) & 1u) << 4;
+          dst[b * 32 + j] = static_cast<float>((qs[j] & 0x0Fu) | xh0) * d + m;
+          dst[b * 32 + j + 16] = static_cast<float>((qs[j] >> 4) | xh1) * d + m;
+        }
+      }
+      return;
+    }
+    case GgmlType::Q2_K: {
+      if (ncols % 256 != 0) fail("dequant_row Q2_K: ncols={} % 256 != 0", ncols);
+      const int nb = ncols / 256;
+      for (int b = 0; b < nb; ++b) {
+        const uint8_t* blk = src + static_cast<size_t>(b) * 84;
+        const uint8_t* sc = blk;
+        const uint8_t* qs = blk + 16;
+        const float dall = fp16_to_fp32(fitq::rd_u16_le(blk + 80));
+        const float dmin = fp16_to_fp32(fitq::rd_u16_le(blk + 82));
+        float* y = dst + b * 256;
+        for (int n = 0; n < 2; ++n) {
+          for (int j = 0; j < 4; ++j) {
+            const int shift = 2 * j;
+            for (int l = 0; l < 32; ++l) {
+              const uint8_t s = sc[8 * n + 2 * j + (l >> 4)];
+              const uint8_t q = static_cast<uint8_t>((qs[32 * n + l] >> shift) & 3u);
+              *y++ = dall * static_cast<float>(s & 0x0Fu) * static_cast<float>(q) -
+                     dmin * static_cast<float>(s >> 4);
+            }
+          }
+        }
+      }
+      return;
+    }
+    case GgmlType::Q3_K: {
+      if (ncols % 256 != 0) fail("dequant_row Q3_K: ncols={} % 256 != 0", ncols);
+      const int nb = ncols / 256;
+      for (int b = 0; b < nb; ++b) {
+        const uint8_t* blk = src + static_cast<size_t>(b) * 110;
+        const uint8_t* hm = blk;
+        const uint8_t* qs = blk + 32;
+        const uint8_t* sc = blk + 96;
+        const float dall = fp16_to_fp32(fitq::rd_u16_le(blk + 108));
+        auto unpack_sc = [&](int is) -> int {
+          if (is < 4) return static_cast<int>((sc[is] & 0x0Fu) | (((sc[is + 8] >> 0) & 3u) << 4));
+          if (is < 8) return static_cast<int>((sc[is] & 0x0Fu) | (((sc[is + 4] >> 2) & 3u) << 4));
+          if (is < 12) return static_cast<int>((sc[is - 8] >> 4) | (((sc[is + 0] >> 4) & 3u) << 4));
+          return static_cast<int>((sc[is - 8] >> 4) | (((sc[is - 4] >> 6) & 3u) << 4));
+        };
+        float* y = dst + b * 256;
+        for (int sub = 0; sub < 8; ++sub) {
+          const int n = sub >> 2;
+          const int shift = 2 * (sub & 3);
+          const uint8_t m = static_cast<uint8_t>(1u << sub);
+          const float dl0 = dall * static_cast<float>(unpack_sc(2 * sub + 0) - 32);
+          const float dl1 = dall * static_cast<float>(unpack_sc(2 * sub + 1) - 32);
+          for (int l = 0; l < 32; ++l) {
+            const float dl = (l < 16) ? dl0 : dl1;
+            const int q = static_cast<int>((qs[32 * n + l] >> shift) & 3u) - ((hm[l] & m) ? 0 : 4);
+            *y++ = dl * static_cast<float>(q);
+          }
+        }
+      }
+      return;
+    }
+    case GgmlType::Q4_K: {
+      if (ncols % 256 != 0) fail("dequant_row Q4_K: ncols={} % 256 != 0", ncols);
+      const int nb = ncols / 256;
+      auto scale_min_k4 = [](int j, const uint8_t* q, uint8_t& d_out, uint8_t& m_out) {
+        if (j < 4) {
+          d_out = static_cast<uint8_t>(q[j] & 63u);
+          m_out = static_cast<uint8_t>(q[j + 4] & 63u);
+        } else {
+          d_out = static_cast<uint8_t>((q[j + 4] & 0x0Fu) | ((q[j - 4] >> 6) << 4));
+          m_out = static_cast<uint8_t>((q[j + 4] >> 4) | ((q[j] >> 6) << 4));
+        }
+      };
+      for (int b = 0; b < nb; ++b) {
+        const uint8_t* blk = src + static_cast<size_t>(b) * 144;
+        const float d = fp16_to_fp32(fitq::rd_u16_le(blk));
+        const float mn = fp16_to_fp32(fitq::rd_u16_le(blk + 2));
+        const uint8_t* sc = blk + 4;
+        const uint8_t* q = blk + 16;
+        float* y = dst + b * 256;
+        for (int is = 0; is < 8; is += 2) {
+          uint8_t s0 = 0, m0 = 0, s1 = 0, m1 = 0;
+          scale_min_k4(is + 0, sc, s0, m0);
+          scale_min_k4(is + 1, sc, s1, m1);
+          const float d1 = d * static_cast<float>(s0);
+          const float m1_f = mn * static_cast<float>(m0);
+          const float d2 = d * static_cast<float>(s1);
+          const float m2_f = mn * static_cast<float>(m1);
+          for (int l = 0; l < 32; ++l) *y++ = d1 * static_cast<float>(q[l] & 0x0Fu) - m1_f;
+          for (int l = 0; l < 32; ++l) *y++ = d2 * static_cast<float>(q[l] >> 4) - m2_f;
+          q += 32;
+        }
+      }
+      return;
+    }
+    case GgmlType::Q5_K: {
+      if (ncols % 256 != 0) fail("dequant_row Q5_K: ncols={} % 256 != 0", ncols);
+      const int nb = ncols / 256;
+      auto scale_min_k4 = [](int j, const uint8_t* q, uint8_t& d_out, uint8_t& m_out) {
+        if (j < 4) {
+          d_out = static_cast<uint8_t>(q[j] & 63u);
+          m_out = static_cast<uint8_t>(q[j + 4] & 63u);
+        } else {
+          d_out = static_cast<uint8_t>((q[j + 4] & 0x0Fu) | ((q[j - 4] >> 6) << 4));
+          m_out = static_cast<uint8_t>((q[j + 4] >> 4) | ((q[j] >> 6) << 4));
+        }
+      };
+      for (int b = 0; b < nb; ++b) {
+        const uint8_t* blk = src + static_cast<size_t>(b) * 176;
+        const float d = fp16_to_fp32(fitq::rd_u16_le(blk));
+        const float mn = fp16_to_fp32(fitq::rd_u16_le(blk + 2));
+        const uint8_t* sc = blk + 4;
+        const uint8_t* qh = blk + 16;
+        const uint8_t* ql = blk + 48;
+        float* y = dst + b * 256;
+        uint8_t u1 = 1u, u2 = 2u;
+        for (int is = 0; is < 8; is += 2) {
+          uint8_t s0 = 0, m0 = 0, s1 = 0, m1 = 0;
+          scale_min_k4(is + 0, sc, s0, m0);
+          scale_min_k4(is + 1, sc, s1, m1);
+          const float d1 = d * static_cast<float>(s0);
+          const float m1_f = mn * static_cast<float>(m0);
+          const float d2 = d * static_cast<float>(s1);
+          const float m2_f = mn * static_cast<float>(m1);
+          for (int l = 0; l < 32; ++l) {
+            const int qv = static_cast<int>(ql[l] & 0x0Fu) + ((qh[l] & u1) ? 16 : 0);
+            *y++ = d1 * static_cast<float>(qv) - m1_f;
+          }
+          for (int l = 0; l < 32; ++l) {
+            const int qv = static_cast<int>(ql[l] >> 4) + ((qh[l] & u2) ? 16 : 0);
+            *y++ = d2 * static_cast<float>(qv) - m2_f;
+          }
+          ql += 32;
+          u1 = static_cast<uint8_t>(u1 << 2);
+          u2 = static_cast<uint8_t>(u2 << 2);
+        }
+      }
+      return;
+    }
+    case GgmlType::Q6_K: {
+      if (ncols % 256 != 0) fail("dequant_row Q6_K: ncols={} % 256 != 0", ncols);
+      const int nb = ncols / 256;
+      for (int b = 0; b < nb; ++b) {
+        const uint8_t* blk = src + static_cast<size_t>(b) * 210;
+        const uint8_t* ql = blk;
+        const uint8_t* qh = blk + 128;
+        const int8_t* sc = reinterpret_cast<const int8_t*>(blk + 192);
+        const float d = fp16_to_fp32(fitq::rd_u16_le(blk + 208));
+        float* y = dst + b * 256;
+        for (int n = 0; n < 256; n += 128) {
+          for (int l = 0; l < 32; ++l) {
+            const int is = l / 16;
+            const int q1 = static_cast<int>((ql[l + 0] & 0x0Fu) | (((qh[l] >> 0) & 3u) << 4)) - 32;
+            const int q2 = static_cast<int>((ql[l + 32] & 0x0Fu) | (((qh[l] >> 2) & 3u) << 4)) - 32;
+            const int q3 = static_cast<int>((ql[l + 0] >> 4) | (((qh[l] >> 4) & 3u) << 4)) - 32;
+            const int q4 = static_cast<int>((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3u) << 4)) - 32;
+            y[l + 0] = d * static_cast<float>(sc[is + 0]) * static_cast<float>(q1);
+            y[l + 32] = d * static_cast<float>(sc[is + 2]) * static_cast<float>(q2);
+            y[l + 64] = d * static_cast<float>(sc[is + 4]) * static_cast<float>(q3);
+            y[l + 96] = d * static_cast<float>(sc[is + 6]) * static_cast<float>(q4);
+          }
+          y += 128;
+          ql += 64;
+          qh += 32;
+          sc += 8;
+        }
+      }
+      return;
+    }
+    case GgmlType::IQ4_NL: {
+      if (ncols % 32 != 0) fail("dequant_row IQ4_NL: ncols={} % 32 != 0", ncols);
+      static constexpr int8_t kIq4Nl[16] = {
+          -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+      const int nb = ncols / 32;
+      for (int b = 0; b < nb; ++b) {
+        const uint8_t* blk = src + static_cast<size_t>(b) * 18;
+        const float d = fp16_to_fp32(fitq::rd_u16_le(blk));
+        const uint8_t* qs = blk + 2;
+        for (int j = 0; j < 16; ++j) {
+          dst[b * 32 + j] = d * static_cast<float>(kIq4Nl[qs[j] & 0x0Fu]);
+          dst[b * 32 + j + 16] = d * static_cast<float>(kIq4Nl[qs[j] >> 4]);
+        }
+      }
+      return;
+    }
+    case GgmlType::IQ4_XS: {
+      if (ncols % 256 != 0) fail("dequant_row IQ4_XS: ncols={} % 256 != 0", ncols);
+      static constexpr int8_t kIq4Nl[16] = {
+          -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+      const int nb = ncols / 256;
+      for (int b = 0; b < nb; ++b) {
+        const uint8_t* blk = src + static_cast<size_t>(b) * 136;
+        const float d = fp16_to_fp32(fitq::rd_u16_le(blk));
+        const uint16_t sh = fitq::rd_u16_le(blk + 2);
+        const uint8_t* sl = blk + 4;
+        const uint8_t* qs = blk + 8;
+        float* y = dst + b * 256;
+        for (int ib = 0; ib < 8; ++ib) {
+          const int ls = static_cast<int>(((sl[ib >> 1] >> (4 * (ib & 1))) & 0x0Fu) |
+                                          (((sh >> (2 * ib)) & 3u) << 4));
+          const float dl = d * static_cast<float>(ls - 32);
+          for (int j = 0; j < 16; ++j) {
+            y[j] = dl * static_cast<float>(kIq4Nl[qs[j] & 0x0Fu]);
+            y[j + 16] = dl * static_cast<float>(kIq4Nl[qs[j] >> 4]);
+          }
+          y += 32;
+          qs += 16;
         }
       }
       return;

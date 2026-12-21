@@ -40,8 +40,26 @@ inline float act_gelu_tanh(float x) {
   return 0.5f * x * (1.0f + std::tanh(inner));
 }
 
+inline float act_relu(float x) {
+  return (x > 0.0f) ? x : 0.0f;
+}
+
+inline float apply_act(model::ActKind act, float x) {
+  switch (act) {
+    case model::ActKind::GeGLU:
+    case model::ActKind::GELU: return act_gelu_tanh(x);
+    case model::ActKind::ReLU: return act_relu(x);
+    case model::ActKind::SwiGLU:
+    case model::ActKind::SiLU:
+    default:                   return act_silu(x);
+  }
+}
+
 inline float apply_glu_gate(model::ActKind act, float g, float u) {
-  return ((act == model::ActKind::GeGLU) ? act_gelu_tanh(g) : act_silu(g)) * u;
+  return ((act == model::ActKind::GeGLU || act == model::ActKind::GELU)
+              ? act_gelu_tanh(g)
+              : ((act == model::ActKind::ReLU) ? act_relu(g) : act_silu(g))) *
+         u;
 }
 
 bool host_has_avx2_fma();
@@ -101,13 +119,21 @@ static_assert(sizeof(CpuPreQuantAct128) == 144, "CpuPreQuantAct128 must match Fi
 // Repacked contiguous (optionally multi-NUMA striped & GeGLU-routed) FFN slice owned by CPU RAM for one layer:
 struct CpuFfnSlice {
   uint32_t type = 0;
+  uint32_t gate_type = 0;  // 0 -> use `type`
+  uint32_t up_type = 0;    // 0 -> use `type`
+  uint32_t down_type = 0;  // 0 -> use `type`
+  bool has_gate = true;
   int n_embd = 0;
   int n_cpu = 0;      // multiple of 128 for FITQ-128
   size_t rb_gu = 0;   // row bytes of `[n_embd]` (`gate`, `up`, and `down_transposed`)
+  size_t rb_gate = 0; // 0 -> use `rb_gu`
+  size_t rb_up = 0;   // 0 -> use `rb_gu`
   size_t rb_down = 0; // row bytes of `[n_cpu]` (`down`)
   const uint8_t* gate = nullptr;
   const uint8_t* up = nullptr;
   const uint8_t* down = nullptr;
+  const float* b_gate = nullptr;  // optional [n_cpu] bias slice
+  const float* b_up = nullptr;    // optional [n_cpu] bias slice
   // Optional NUMA-local stripes (when non-empty, workers read strictly from their local NUMA stripe!):
   const CpuNumaStripe* stripes = nullptr;
   int num_stripes = 0;

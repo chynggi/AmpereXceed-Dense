@@ -889,6 +889,95 @@ bool should_use_muse_thinking_auto(const std::vector<ChatMessage>& messages,
   return true;
 }
 
+model::ChatTemplateKind resolve_chat_template(model::Family family, model::ChatTemplateKind hint) {
+  if (hint != model::ChatTemplateKind::Auto) return hint;
+  switch (family) {
+    case model::Family::MuseGlimmer: return model::ChatTemplateKind::MuseGlimmer;
+    case model::Family::Gemma4:      return model::ChatTemplateKind::Gemma4;
+    case model::Family::Gemma2:
+    case model::Family::Gemma3:      return model::ChatTemplateKind::Gemma23;
+    case model::Family::Llama:       return model::ChatTemplateKind::Llama3;
+    case model::Family::Mistral:     return model::ChatTemplateKind::MistralInst;
+    case model::Family::Phi:         return model::ChatTemplateKind::Phi3;
+    case model::Family::DeepSeek:    return model::ChatTemplateKind::DeepSeek;
+    case model::Family::Qwen:
+    case model::Family::GenericDense:
+    default:                         return model::ChatTemplateKind::ChatML;
+  }
+}
+
+std::vector<int32_t> collect_model_extra_eos(const model::DenseModelSpec& spec, const tok::Tokenizer& tok) {
+  std::vector<int32_t> out;
+  const int32_t muse_eom = (spec.family == model::Family::MuseGlimmer) ? tok.find_token_id("<|eom|>") : -1;
+  const int32_t muse_start = (spec.family == model::Family::MuseGlimmer) ? tok.find_token_id("<|start|>") : -1;
+  const int32_t muse_msg = (spec.family == model::Family::MuseGlimmer) ? tok.find_token_id("<|message|>") : -1;
+  const int32_t gemma4_chan = (spec.family == model::Family::Gemma4) ? tok.find_token_id("<channel|>") : -1;
+
+  auto add_id = [&](int32_t id) {
+    if (id < 0 || id >= tok.vocab_size()) return;
+    if (id == muse_eom || id == muse_start || id == muse_msg || id == gemma4_chan) return;
+    if (std::find(out.begin(), out.end(), id) == out.end()) out.push_back(id);
+  };
+  auto add_tok = [&](std::string_view s) {
+    if (!s.empty()) add_id(tok.find_token_id(s));
+  };
+
+  for (int32_t id : spec.extra_eos_token_ids) add_id(id);
+  if (!spec.extra_eos_token_str.empty()) add_tok(spec.extra_eos_token_str);
+
+  const auto tpl = resolve_chat_template(spec.family, spec.chat_template_hint);
+  switch (tpl) {
+    case model::ChatTemplateKind::MuseGlimmer:
+      add_tok("<|eot|>");
+      break;
+    case model::ChatTemplateKind::Gemma4:
+      add_tok("<turn|>");
+      break;
+    case model::ChatTemplateKind::Gemma23:
+      add_tok("<end_of_turn>");
+      break;
+    case model::ChatTemplateKind::Llama3:
+      add_tok("<|eot_id|>");
+      add_tok("<|eom_id|>");
+      add_tok("<|end_of_text|>");
+      break;
+    case model::ChatTemplateKind::ChatML:
+      add_tok("<|im_end|>");
+      add_tok("<|endoftext|>");
+      break;
+    case model::ChatTemplateKind::MistralInst:
+      add_tok("</s>");
+      add_tok("<|im_end|>");
+      break;
+    case model::ChatTemplateKind::Phi3:
+      add_tok("<|end|>");
+      add_tok("<|endoftext|>");
+      add_tok("<|im_end|>");
+      break;
+    case model::ChatTemplateKind::DeepSeek:
+      add_tok("<\xef\xbd\x9c" "end\xe2\x96\x81" "of\xe2\x96\x81" "sentence\xef\xbd\x9c>");
+      add_tok("<|EOT|>");
+      add_tok("</s>");
+      break;
+    case model::ChatTemplateKind::Exaone:
+      add_tok("[|endofturn|]");
+      break;
+    default:
+      break;
+  }
+
+  // For truly generic models with no explicit template hint, also probe standard exact special stop tokens.
+  if (spec.family == model::Family::GenericDense && spec.chat_template_hint == model::ChatTemplateKind::Auto) {
+    for (std::string_view s : {"<|im_end|>", "<|eot_id|>", "<|end|>", "<|endoftext|>",
+                               "<end_of_turn>", "<turn|>", "<|eot|>",
+                               "<\xef\xbd\x9c" "end\xe2\x96\x81" "of\xe2\x96\x81" "sentence\xef\xbd\x9c>",
+                               "[|endofturn|]", "</s>"}) {
+      add_tok(s);
+    }
+  }
+  return out;
+}
+
 std::string format_chat_messages(model::Family family,
                                  const std::vector<ChatMessage>& messages,
                                  const ChatFormatOptions& opts,
@@ -897,8 +986,9 @@ std::string format_chat_messages(model::Family family,
   bool enable_thinking = opts.enable_thinking;
   const std::string_view reasoning_effort = opts.reasoning_effort;
   const bool tools_active = (!opts.tools.empty() && opts.tool_choice != ToolChoiceMode::None);
+  const model::ChatTemplateKind tpl = resolve_chat_template(family, opts.template_hint);
 
-  if (family == model::Family::MuseGlimmer) {
+  if (tpl == model::ChatTemplateKind::MuseGlimmer) {
     size_t idx = 0;
     std::string sys_instructions;
     if (!messages.empty() && (messages[0].role == "system" || messages[0].role == "developer")) {
@@ -1022,7 +1112,7 @@ std::string format_chat_messages(model::Family family,
 
   if (out_muse_channel) *out_muse_channel = MuseInitialChannel::User;
 
-  if (family == model::Family::Gemma4) {
+  if (tpl == model::ChatTemplateKind::Gemma4) {
     for (const auto& m : messages) {
       if (m.role == "system" || m.role == "developer") {
         out += "<|turn>system\n";
@@ -1045,7 +1135,7 @@ std::string format_chat_messages(model::Family family,
     return out;
   }
 
-  if (family == model::Family::Gemma2 || family == model::Family::Gemma3) {
+  if (tpl == model::ChatTemplateKind::Gemma23) {
     std::string pending_sys;
     for (const auto& m : messages) {
       if (m.role == "system" || m.role == "developer") {
@@ -1073,7 +1163,7 @@ std::string format_chat_messages(model::Family family,
     return out;
   }
 
-  if (family == model::Family::Llama) {
+  if (tpl == model::ChatTemplateKind::Llama3) {
     for (const auto& m : messages) {
       const std::string role = (m.role == "developer") ? "system" : m.role;
       out += "<|start_header_id|>" + role + "<|end_header_id|>\n\n" + m.content + "<|eot_id|>";
@@ -1082,12 +1172,91 @@ std::string format_chat_messages(model::Family family,
     return out;
   }
 
-  // Qwen / Mistral / Generic ChatML:
+  if (tpl == model::ChatTemplateKind::MistralInst) {
+    std::string pending_sys;
+    for (const auto& m : messages) {
+      if (m.role == "system" || m.role == "developer") {
+        if (!pending_sys.empty()) pending_sys += "\n\n";
+        pending_sys += m.content;
+      } else if (m.role == "assistant" || m.role == "model") {
+        out += m.content;
+        out += "</s>";
+      } else {
+        out += "[INST] ";
+        if (!pending_sys.empty()) {
+          out += pending_sys;
+          out += "\n\n";
+          pending_sys.clear();
+        }
+        out += m.content;
+        out += " [/INST]";
+      }
+    }
+    if (!pending_sys.empty()) {
+      out += "[INST] " + pending_sys + " [/INST]";
+    }
+    return out;
+  }
+
+  if (tpl == model::ChatTemplateKind::Phi3) {
+    for (const auto& m : messages) {
+      const std::string role = (m.role == "developer") ? "system"
+                                                       : ((m.role == "model") ? "assistant" : m.role);
+      out += "<|" + role + "|>\n" + m.content + "<|end|>\n";
+    }
+    out += "<|assistant|>\n";
+    return out;
+  }
+
+  if (tpl == model::ChatTemplateKind::DeepSeek) {
+    std::string sys_prefix;
+    static constexpr std::string_view kDsUser = "<\xef\xbd\x9c" "User\xef\xbd\x9c>";
+    static constexpr std::string_view kDsAsst = "<\xef\xbd\x9c" "Assistant\xef\xbd\x9c>";
+    static constexpr std::string_view kDsEos  = "<\xef\xbd\x9c" "end\xe2\x96\x81" "of\xe2\x96\x81" "sentence\xef\xbd\x9c>";
+    for (const auto& m : messages) {
+      if (m.role == "system" || m.role == "developer") {
+        if (!sys_prefix.empty()) sys_prefix += "\n\n";
+        sys_prefix += m.content;
+      } else if (m.role == "assistant" || m.role == "model") {
+        out += kDsAsst;
+        if (!m.reasoning_content.empty()) {
+          out += "<think>\n" + m.reasoning_content + "\n</think>\n";
+        }
+        out += m.content;
+        out += kDsEos;
+      } else {
+        if (!sys_prefix.empty()) {
+          out += sys_prefix;
+          out += "\n\n";
+          sys_prefix.clear();
+        }
+        out += kDsUser;
+        out += m.content;
+      }
+    }
+    if (!sys_prefix.empty()) out += sys_prefix + "\n\n";
+    out += kDsAsst;
+    return out;
+  }
+
+  if (tpl == model::ChatTemplateKind::Exaone) {
+    for (const auto& m : messages) {
+      const std::string role = (m.role == "developer") ? "system"
+                                                       : ((m.role == "model") ? "assistant" : m.role);
+      out += "[|" + role + "|]" + m.content + "[|endofturn|]\n";
+    }
+    out += "[|assistant|]";
+    return out;
+  }
+
+  // Qwen / ChatML / Generic default:
   for (const auto& m : messages) {
     const std::string role = (m.role == "developer") ? "system" : m.role;
     out += "<|im_start|>" + role + "\n" + m.content + "<|im_end|>\n";
   }
-  out += "<|im_start|>assistant\n";
+  out += (family == model::Family::Qwen && !enable_thinking)
+             ? "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+             : "<|im_start|>assistant\n";
   return out;
 }
 
@@ -1449,6 +1618,143 @@ void MuseOutputStreamParser::finish(MuseParsedChunk& out) {
   out = MuseParsedChunk{};
   flush_segment_body(out);
   header_buf_.clear();
+}
+
+ThinkTagStreamParser::ThinkTagStreamParser(bool start_inside_think)
+    : in_think_(start_inside_think),
+      close_tag_("</think>"),
+      strip_open_think_nl_(start_inside_think) {}
+
+void ThinkTagStreamParser::append_content(std::string_view sv, std::string& content_out) {
+  if (sv.empty()) return;
+  if (strip_post_think_nl_) {
+    while (!sv.empty() && (sv.front() == '\r' || sv.front() == '\n')) sv.remove_prefix(1);
+    if (!sv.empty()) strip_post_think_nl_ = false;
+  }
+  if (!sv.empty()) content_out.append(sv);
+}
+
+void ThinkTagStreamParser::append_reasoning(std::string_view sv, std::string& reasoning_out) {
+  if (sv.empty()) return;
+  if (strip_open_think_nl_) {
+    if (!sv.empty() && sv.front() == '\r') sv.remove_prefix(1);
+    if (!sv.empty() && sv.front() == '\n') sv.remove_prefix(1);
+    if (!sv.empty()) strip_open_think_nl_ = false;
+  }
+  if (sv.empty()) return;
+  if (!reasoning_seg_started_ && has_emitted_reasoning_) {
+    reasoning_out += "\n\n";
+  }
+  reasoning_out.append(sv);
+  has_emitted_reasoning_ = true;
+  reasoning_seg_started_ = true;
+}
+
+void ThinkTagStreamParser::push(std::string_view chunk, std::string& reasoning_out, std::string& content_out) {
+  reasoning_out.clear();
+  content_out.clear();
+  if (chunk.empty()) return;
+  pending_.append(chunk);
+
+  static constexpr std::string_view kOpenThink = "<think>";
+  static constexpr std::string_view kOpenThought = "<thought>";
+
+  while (!pending_.empty()) {
+    if (in_think_) {
+      const size_t cpos = pending_.find(close_tag_);
+      if (cpos != std::string::npos) {
+        append_reasoning(std::string_view(pending_).substr(0, cpos), reasoning_out);
+        pending_.erase(0, cpos + close_tag_.size());
+        in_think_ = false;
+        reasoning_seg_started_ = false;
+        strip_open_think_nl_ = false;
+        strip_post_think_nl_ = true;
+        continue;
+      }
+      size_t hold = 0;
+      const size_t lim = std::min(pending_.size(), close_tag_.size() - 1);
+      for (size_t h = lim; h > 0; --h) {
+        if (std::memcmp(pending_.data() + (pending_.size() - h), close_tag_.data(), h) == 0) {
+          hold = h;
+          break;
+        }
+      }
+      const size_t safe = pending_.size() - hold;
+      if (safe > 0) {
+        append_reasoning(std::string_view(pending_).substr(0, safe), reasoning_out);
+        pending_.erase(0, safe);
+      }
+      return;
+    }
+
+    const size_t p1 = pending_.find(kOpenThink);
+    const size_t p2 = pending_.find(kOpenThought);
+    const size_t pos = std::min(p1, p2);
+    if (pos != std::string::npos) {
+      if (pos > 0) append_content(std::string_view(pending_).substr(0, pos), content_out);
+      const bool is_thought = (p2 == pos);
+      const size_t tag_len = is_thought ? kOpenThought.size() : kOpenThink.size();
+      pending_.erase(0, pos + tag_len);
+      in_think_ = true;
+      close_tag_ = is_thought ? "</thought>" : "</think>";
+      strip_open_think_nl_ = true;
+      strip_post_think_nl_ = false;
+      reasoning_seg_started_ = false;
+      continue;
+    }
+
+    size_t hold = 0;
+    for (std::string_view tag : {kOpenThink, kOpenThought}) {
+      const size_t lim = std::min(pending_.size(), tag.size() - 1);
+      for (size_t h = lim; h > hold; --h) {
+        if (std::memcmp(pending_.data() + (pending_.size() - h), tag.data(), h) == 0) {
+          hold = h;
+          break;
+        }
+      }
+    }
+    const size_t safe = pending_.size() - hold;
+    if (safe > 0) {
+      append_content(std::string_view(pending_).substr(0, safe), content_out);
+      pending_.erase(0, safe);
+    }
+    return;
+  }
+}
+
+void ThinkTagStreamParser::push_token(int32_t tok_id, const ThinkSpecialIds& ids, tok::StreamDecoder& dec,
+                                      std::string& reasoning_out, std::string& content_out) {
+  reasoning_out.clear();
+  content_out.clear();
+  std::string_view special_tag;
+  if (ids.think_open >= 0 && tok_id == ids.think_open) special_tag = "<think>";
+  else if (ids.think_close >= 0 && tok_id == ids.think_close) special_tag = "</think>";
+  else if (ids.thought_open >= 0 && tok_id == ids.thought_open) special_tag = "<thought>";
+  else if (ids.thought_close >= 0 && tok_id == ids.thought_close) special_tag = "</thought>";
+
+  if (!special_tag.empty()) {
+    const std::string pre = dec.flush();
+    std::string r1, c1, r2, c2;
+    if (!pre.empty()) push(pre, r1, c1);
+    push(special_tag, r2, c2);
+    reasoning_out = r1 + r2;
+    content_out = c1 + c2;
+    return;
+  }
+  const std::string piece = dec.push(tok_id, /*skip_special=*/true);
+  if (!piece.empty()) push(piece, reasoning_out, content_out);
+}
+
+void ThinkTagStreamParser::finish(std::string& reasoning_out, std::string& content_out) {
+  reasoning_out.clear();
+  content_out.clear();
+  if (pending_.empty()) return;
+  if (in_think_) {
+    append_reasoning(pending_, reasoning_out);
+  } else {
+    append_content(pending_, content_out);
+  }
+  pending_.clear();
 }
 
 StopSequenceFilter::StopSequenceFilter(std::vector<std::string> stops) {
@@ -2357,27 +2663,15 @@ OpenAIServer::OpenAIServer(engine::HybridDenseEngine& target,
              vision_encoder_->spec().text_hidden_size, target_.spec().n_embd);
   }
   const auto fam = target_.spec().family;
-  auto add_eos = [&](std::string_view s) {
-    const int32_t id = resolve_control_token_id(tok_, s);
-    if (id >= 0 && std::find(extra_eos_ids_.begin(), extra_eos_ids_.end(), id) == extra_eos_ids_.end()) {
-      extra_eos_ids_.push_back(id);
-    }
-  };
   if (fam == model::Family::MuseGlimmer) {
-    add_eos("<|eot|>");
     start_tok_id_ = resolve_control_token_id(tok_, "<|start|>");
     thought_end_tok_id_ = resolve_control_token_id(tok_, "<|eom|>");
     content_start_tok_id_ = resolve_control_token_id(tok_, "<|message|>");
   } else if (fam == model::Family::Gemma4) {
-    add_eos("<turn|>");
     thought_end_tok_id_ = resolve_control_token_id(tok_, "<channel|>");
-  } else if (fam == model::Family::Gemma2 || fam == model::Family::Gemma3) {
-    add_eos("<end_of_turn>");
-  } else if (fam == model::Family::Qwen) {
-    add_eos("<|im_end|>");
-  } else if (fam == model::Family::Llama) {
-    add_eos("<|eot_id|>");
   }
+  think_ids_ = ThinkSpecialIds::resolve(tok_);
+  extra_eos_ids_ = collect_model_extra_eos(target_.spec(), tok_);
 
   all_end_toks_ = extra_eos_ids_;
   if (tok_.eos_id() >= 0 && std::find(all_end_toks_.begin(), all_end_toks_.end(), tok_.eos_id()) == all_end_toks_.end()) {
@@ -2914,6 +3208,7 @@ void OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
   }
   fmt_opts.enable_thinking = enable_thinking;
   fmt_opts.reasoning_effort = reasoning_effort;
+  fmt_opts.template_hint = target_.spec().chat_template_hint;
 
   MuseInitialChannel muse_init_chan = MuseInitialChannel::User;
   const std::string formatted_prompt =
@@ -3004,8 +3299,10 @@ void OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
   std::string acc_reasoning;
   std::vector<ToolCall> acc_tool_calls;
 
-  // Non-Muse fallback decoders (Gemma 4 `<channel|>` etc.)
+  // Non-Muse fallback decoders (Gemma 4 `<channel|>`, Qwen3/DeepSeek/EXAONE/Phi `<think>...</think>`)
   bool in_thinking = (!is_muse) && enable_thinking && (thought_end_tok_id_ >= 0);
+  const bool use_think_parser = (!is_muse) && (thought_end_tok_id_ < 0) && (!grammar);
+  ThinkTagStreamParser think_parser(/*start_inside_think=*/false);
   tok::StreamDecoder content_dec(tok_);
   tok::StreamDecoder reasoning_dec(tok_);
   StopSequenceFilter stop_filter(stop_seqs);
@@ -3191,6 +3488,25 @@ void OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
       return true;
     }
 
+    if (use_think_parser) {
+      std::string r_delta, c_delta;
+      think_parser.push_token(tok_id, think_ids_, content_dec, r_delta, c_delta);
+      if (!r_delta.empty()) {
+        acc_reasoning += r_delta;
+        if (stream && !send_sse_delta("reasoning_content", r_delta)) return false;
+      }
+      if (!c_delta.empty()) {
+        std::string emit_chunk;
+        const bool matched_stop = stop_filter.push(c_delta, emit_chunk);
+        if (!emit_chunk.empty()) {
+          acc_content += emit_chunk;
+          if (stream && !send_sse_delta("content", emit_chunk)) return false;
+        }
+        if (matched_stop) return false;
+      }
+      return true;
+    }
+
     const std::string piece = content_dec.push(tok_id, /*skip_special=*/true);
     if (piece.empty()) return true;
 
@@ -3260,6 +3576,43 @@ void OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
     if (!rtail.empty()) {
       acc_reasoning += rtail;
       if (stream && !client_disconnected) (void)send_sse_delta("reasoning_content", rtail);
+    }
+  } else if (use_think_parser) {
+    const std::string ctail = content_dec.flush();
+    if (!ctail.empty()) {
+      std::string r_delta, c_delta;
+      think_parser.push(ctail, r_delta, c_delta);
+      if (!r_delta.empty()) {
+        acc_reasoning += r_delta;
+        if (stream && !client_disconnected) (void)send_sse_delta("reasoning_content", r_delta);
+      }
+      if (!c_delta.empty()) {
+        std::string emit_tail;
+        (void)stop_filter.push(c_delta, emit_tail);
+        if (!emit_tail.empty()) {
+          acc_content += emit_tail;
+          if (stream && !client_disconnected) (void)send_sse_delta("content", emit_tail);
+        }
+      }
+    }
+    std::string r_fin, c_fin;
+    think_parser.finish(r_fin, c_fin);
+    if (!r_fin.empty()) {
+      acc_reasoning += r_fin;
+      if (stream && !client_disconnected) (void)send_sse_delta("reasoning_content", r_fin);
+    }
+    if (!c_fin.empty()) {
+      std::string emit_tail;
+      (void)stop_filter.push(c_fin, emit_tail);
+      if (!emit_tail.empty()) {
+        acc_content += emit_tail;
+        if (stream && !client_disconnected) (void)send_sse_delta("content", emit_tail);
+      }
+    }
+    const std::string held_tail = stop_filter.flush();
+    if (!held_tail.empty()) {
+      acc_content += held_tail;
+      if (stream && !client_disconnected) (void)send_sse_delta("content", held_tail);
     }
   } else {
     const std::string ctail = content_dec.flush();

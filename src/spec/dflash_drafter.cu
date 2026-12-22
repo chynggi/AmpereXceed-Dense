@@ -360,7 +360,7 @@ static __global__ void __launch_bounds__(256) k_topk_stage1(
     if (i < n_vocab) {
       float v = row[i];
       if (mult != 1.0f) v *= mult;
-      if (softcap > 0.0f) v = softcap * tanhf(v / softcap);
+      if (softcap > 0.0f) v = softcap * kern::gpu::fast_tanhf(v / softcap);
       if (write_scaled) row[i] = v;
       my_v[s] = v;
       valid_mask |= (1u << s);

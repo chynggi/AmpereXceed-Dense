@@ -671,6 +671,23 @@ struct Fitq1LayerRuntime {
   int qkvg_ldy[4] = {0, 0, 0, 0};
   uint8_t qkvg_seg_kind[4] = {0, 0, 0, 0};
 
+  // Returns the representative input-rotation matrix when ALL attention input projections share the exact
+  // same non-exact `(rot_in, sign_in)` — covers `wqkvg`, `wqkv`, AND mixed-code separate `wq/wk/wv`!
+  const DevFitq1Mat* shared_attn_in_mat(bool k_eq_v, bool has_attn_gate) const {
+    if (wqkvg.valid) return &wqkvg;
+    if (wqkv.valid && qkvg_share_rot && !wqkv.is_exact &&
+        (!has_attn_gate || !wgate.valid || !wgate.is_exact)) {
+      return &wqkv;
+    }
+    if (wq.valid && qkvg_share_rot && !wq.is_exact &&
+        (!wk.valid || !wk.is_exact) &&
+        (k_eq_v || !wv.valid || !wv.is_exact) &&
+        (!has_attn_gate || !wgate.valid || !wgate.is_exact)) {
+      return &wq;
+    }
+    return nullptr;
+  }
+
   // KV Cache (VRAM)
   int swa_ring_cap = 0;
   int kv_cap_tokens = 0;
@@ -1022,24 +1039,18 @@ class Fitq1EngineBackend final : public EngineBackend {
                                      (kv_int8_ ? sizeof(int8_t) : sizeof(__half)));
       AXD_F1_CK(cudaMalloc(&rt.d_k_cache, kv_bytes));
       AXD_F1_CK(cudaMemset(rt.d_k_cache, 0, kv_bytes));
-      if (!ls.k_eq_v) {
-        AXD_F1_CK(cudaMalloc(&rt.d_v_cache, kv_bytes));
-        AXD_F1_CK(cudaMemset(rt.d_v_cache, 0, kv_bytes));
-      } else {
-        rt.d_v_cache = rt.d_k_cache;
-      }
+      // Even on Gemma 4 Global `k_eq_v` layers, K stores p-RoPE(k_norm(k_raw)) while V stores
+      // weightless RMSNorm(k_raw), so V MUST have its own cache & scale buffer!
+      AXD_F1_CK(cudaMalloc(&rt.d_v_cache, kv_bytes));
+      AXD_F1_CK(cudaMemset(rt.d_v_cache, 0, kv_bytes));
       if (kv_fp4_ || kv_int8_) {
         const size_t sc_per_row = kv_fp4_ ? static_cast<size_t>(ls.kv_dim() >> 5)
                                           : static_cast<size_t>(ls.n_head_kv);
         const size_t sc_bytes = total_kv_rows * sc_per_row * sizeof(__half);
         AXD_F1_CK(cudaMalloc(&rt.d_k_scale, sc_bytes));
         AXD_F1_CK(cudaMemset(rt.d_k_scale, 0, sc_bytes));
-        if (!ls.k_eq_v) {
-          AXD_F1_CK(cudaMalloc(&rt.d_v_scale, sc_bytes));
-          AXD_F1_CK(cudaMemset(rt.d_v_scale, 0, sc_bytes));
-        } else {
-          rt.d_v_scale = rt.d_k_scale;
-        }
+        AXD_F1_CK(cudaMalloc(&rt.d_v_scale, sc_bytes));
+        AXD_F1_CK(cudaMemset(rt.d_v_scale, 0, sc_bytes));
       }
 
       // FFN 3-Way Horizontal Split (aligned to `lw.ffn_rot_align` = 512 on Muse-Glimmer!)
@@ -3115,7 +3126,8 @@ class Fitq1EngineBackend final : public EngineBackend {
       add_bias(d_up_buf_, n_ff, rt.d_b_ffn_up, M, n_ff);
       apply_lora_target(rt, model::LoraTarget::FfnUp, d_x_in, spec_.n_embd, M, d_up_buf_, n_ff);
       if (!rt.ffn_down_mat.is_exact && !cfg_.exact_fp32_fitq &&
-          rt.ffn_down_mat.rot_in == 512 && (n_ff & 511) == 0 &&
+          ((rt.ffn_down_mat.rot_in == 512 && (n_ff & 511) == 0) ||
+           (rt.ffn_down_mat.rot_in == 256 && (n_ff & 255) == 0)) &&
           rt.lora[static_cast<size_t>(model::LoraTarget::FfnDown)].empty()) {
         vx::mistral5::fitq1::launch_m5_fitq1_glu_rot_a8(
             d_gate_buf_, d_up_buf_, rt.ffn_down_mat.d_sign_in, M, n_ff, rt.ffn_down_mat.rot_in,
@@ -3241,7 +3253,9 @@ class Fitq1EngineBackend final : public EngineBackend {
                         M, d_up_buf_, n_slice, 0, 0, r0_slice, n_slice);
     }
 
-    if (ls.has_ffn_gate && !rt.has_ffn_dn_lora && !cfg_.exact_fp32_fitq && rt.dn_rot_in == 512 && (n_slice & 511) == 0) {
+    if (ls.has_ffn_gate && !rt.has_ffn_dn_lora && !cfg_.exact_fp32_fitq &&
+        ((rt.dn_rot_in == 512 && (n_slice & 511) == 0) ||
+         (rt.dn_rot_in == 256 && (n_slice & 255) == 0))) {
       vx::mistral5::fitq1::launch_m5_fitq1_glu_rot_a8(
           d_gate_buf_, d_up_buf_, d_si, M, n_slice, rt.dn_rot_in, spec_.act == model::ActKind::GeGLU,
           d_act_i8_, d_act_scale_, d_act_sum_, d_up_buf_, compute_stream_);
@@ -3314,25 +3328,26 @@ class Fitq1EngineBackend final : public EngineBackend {
                      d_act_i8_, d_act_scale_, d_act_sum_, d_rot_f32_tmp_);
       }
 
-      // Fast fused Plain8 LM Head + 2-Stage Argmax (zero global `d_logits` traffic!):
-      //   - `R <= 4`: dp4a fused argmax (`0` d_logits)
-      //   - `R >= 33`: Ampere IMMA 128x128 fused in-CTA argmax (`0` d_logits -> eliminates 414 MB HBM at R=256!)
+      // Fast fused Plain8 LM Head + 2-Stage Argmax (zero global `d_logits` traffic across ALL batch sizes!):
+      //   - `R >= 2`: Ampere IMMA fused in-CTA argmax (persistent 64x32 for R=2..32, 128x128 for R>=33 -> 0 d_logits!)
+      //   - `R == 1` (or IMMA fallback): dp4a fused argmax (`0` d_logits)
       if (head_.is_plain8 && head_.rot_out == 1 && !need_host_logits && !want_top20 && !keep_device_logits &&
           spec_.output_multiplier > 0.0f) {
+        if (logit_rows >= 2 && !cfg_.exact_fp32_fitq && (spec_.n_embd & 31) == 0 &&
+            logit_rows <= kMaxBatchTokens) {
+          const bool ok = vx::mistral5::fitq1::launch_m5_fitq1_plain8_imma_lm_argmax(
+              head_.d_u8, head_.d_s_row,
+              d_act_i8_, d_act_scale_, d_act_sum_,
+              logit_rows, spec_.n_vocab, 0, spec_.n_embd,
+              d_lm_blk_val_, d_lm_blk_idx_, d_lm_max_val_, d_argmax_ + argmax_off, compute_stream_);
+          if (ok) return;
+        }
         if (logit_rows <= 4 && (spec_.n_embd & 15) == 0) {
           const bool ok = vx::mistral5::fitq1::launch_m5_fitq1_plain8_lm_argmax(
               head_.d_u8, head_.d_s_row,
               d_act_i8_, d_act_scale_, d_act_sum_,
               cfg_.exact_fp32_fitq ? d_rot_f32_tmp_ : nullptr,
               logit_rows, spec_.n_vocab, 0, spec_.n_embd, cfg_.exact_fp32_fitq,
-              d_lm_blk_val_, d_lm_blk_idx_, d_lm_max_val_, d_argmax_ + argmax_off, compute_stream_);
-          if (ok) return;
-        } else if (logit_rows >= 33 && !cfg_.exact_fp32_fitq && (spec_.n_embd & 63) == 0 &&
-                   logit_rows <= kMaxBatchTokens) {
-          const bool ok = vx::mistral5::fitq1::launch_m5_fitq1_plain8_imma_lm_argmax(
-              head_.d_u8, head_.d_s_row,
-              d_act_i8_, d_act_scale_, d_act_sum_,
-              logit_rows, spec_.n_vocab, 0, spec_.n_embd,
               d_lm_blk_val_, d_lm_blk_idx_, d_lm_max_val_, d_argmax_ + argmax_off, compute_stream_);
           if (ok) return;
         }
@@ -3390,20 +3405,30 @@ class Fitq1EngineBackend final : public EngineBackend {
     const auto& rt = layers_[static_cast<size_t>(l)];
 
     // 1) Attn Norm (RMSNorm or LayerNorm) + Q/K/V/Gate Projection
-    if (rt.wqkvg.valid) {
-      if (!attn_in_ready || rt.has_qkv_lora) {
+    const DevFitq1Mat* shared_in = rt.shared_attn_in_mat(ls.k_eq_v, ls.has_attn_gate);
+    bool shared_rot_ready = false;
+    if (shared_in != nullptr) {
+      if (attn_in_ready && !rt.has_qkv_lora) {
+        shared_rot_ready = true;
+      } else {
         const bool fused_attn_nr =
             !rt.has_qkv_lora && !cfg_.exact_fp32_fitq && spec_.norm_kind == model::NormKind::RMSNorm && !rt.d_attn_norm_bias &&
             vx::mistral5::fitq1::launch_m5_fitq1_rmsnorm_rot_a8(
                 d_xt, rt.d_attn_norm, spec_.rms_eps, spec_.norm_add_unit_offset,
-                rt.wqkvg.d_sign_in, M, spec_.n_embd, rt.wqkvg.rot_in,
+                shared_in->d_sign_in, M, spec_.n_embd, shared_in->rot_in,
                 d_act_i8_, d_act_scale_, d_act_sum_, nullptr, compute_stream_);
-        if (!fused_attn_nr) {
+        if (fused_attn_nr) {
+          shared_rot_ready = true;
+        } else {
           apply_norm(d_xt, rt.d_attn_norm, rt.d_attn_norm_bias, M, d_x_norm_);
-          rotate_input(d_x_norm_, rt.wqkvg.d_sign_in, M, spec_.n_embd, rt.wqkvg.rot_in,
+          rotate_input(d_x_norm_, shared_in->d_sign_in, M, spec_.n_embd, shared_in->rot_in,
                        d_act_i8_, d_act_scale_, d_act_sum_, d_rot_f32_tmp_);
+          shared_rot_ready = true;
         }
       }
+    }
+
+    if (rt.wqkvg.valid) {
       vx::mistral5::fitq1::Fitq1OutSeg4 segs{};
       segs.nseg = rt.qkvg_nseg;
       for (int i = 0; i < rt.qkvg_nseg; ++i) {
@@ -3422,10 +3447,12 @@ class Fitq1EngineBackend final : public EngineBackend {
           M, rt.wqkvg.nrows, rt.wqkvg.ncols, segs, /*add_to_y=*/false,
           cfg_.exact_fp32_fitq, false, compute_stream_);
     } else if (rt.wqkv.valid) {
-      apply_norm(d_xt, rt.d_attn_norm, rt.d_attn_norm_bias, M, d_x_norm_);
-      if (!rt.wqkv.is_exact) {
-        rotate_input(d_x_norm_, rt.wqkv.d_sign_in, M, spec_.n_embd, rt.wqkv.rot_in,
-                     d_act_i8_, d_act_scale_, d_act_sum_, d_rot_f32_tmp_);
+      if (!shared_rot_ready) {
+        apply_norm(d_xt, rt.d_attn_norm, rt.d_attn_norm_bias, M, d_x_norm_);
+        if (!rt.wqkv.is_exact) {
+          rotate_input(d_x_norm_, rt.wqkv.d_sign_in, M, spec_.n_embd, rt.wqkv.rot_in,
+                       d_act_i8_, d_act_scale_, d_act_sum_, d_rot_f32_tmp_);
+        }
       }
       linear_prerot(rt.wqkv, M, d_act_i8_, d_act_scale_, d_act_sum_,
                     cfg_.exact_fp32_fitq ? d_rot_f32_tmp_ : nullptr,
@@ -3434,7 +3461,7 @@ class Fitq1EngineBackend final : public EngineBackend {
       kern::gpu::k_split_qkv_rows<<<(tot_qkv + 255) / 256, 256, 0, compute_stream_>>>(
           d_qkv_tmp_, M, ls.q_dim(), ls.kv_dim(), d_q_, d_k_raw_, d_v_raw_);
       if (ls.has_attn_gate && rt.wgate.valid) {
-        if (!rt.wgate.is_exact && (!rt.qkvg_share_rot || rt.wqkv.is_exact)) {
+        if (!shared_rot_ready && !rt.wgate.is_exact && (!rt.qkvg_share_rot || rt.wqkv.is_exact)) {
           rotate_input(d_x_norm_, rt.wgate.d_sign_in, M, spec_.n_embd, rt.wgate.rot_in,
                        d_act_i8_, d_act_scale_, d_act_sum_, d_rot_f32_tmp_);
         }
@@ -3443,12 +3470,14 @@ class Fitq1EngineBackend final : public EngineBackend {
                       d_attn_gate_, rt.wgate.nrows, false, nullptr, d_x_norm_, spec_.n_embd);
       }
     } else {
-      apply_norm(d_xt, rt.d_attn_norm, rt.d_attn_norm_bias, M, d_x_norm_);
-      bool rot_valid = false;
-      if (!rt.wq.is_exact) {
-        rotate_input(d_x_norm_, rt.wq.d_sign_in, M, spec_.n_embd, rt.wq.rot_in,
-                     d_act_i8_, d_act_scale_, d_act_sum_, d_rot_f32_tmp_);
-        rot_valid = true;
+      bool rot_valid = shared_rot_ready;
+      if (!shared_rot_ready) {
+        apply_norm(d_xt, rt.d_attn_norm, rt.d_attn_norm_bias, M, d_x_norm_);
+        if (!rt.wq.is_exact) {
+          rotate_input(d_x_norm_, rt.wq.d_sign_in, M, spec_.n_embd, rt.wq.rot_in,
+                       d_act_i8_, d_act_scale_, d_act_sum_, d_rot_f32_tmp_);
+          rot_valid = true;
+        }
       }
       auto proj_attn = [&](const DevFitq1Mat& w, float* y_dst) {
         if (!w.valid) return;
@@ -3492,9 +3521,11 @@ class Fitq1EngineBackend final : public EngineBackend {
     const int prep_items = M * (ls.n_head + ls.n_head_kv);
     const int prep_grid = std::min(1024, (prep_items + 7) / 8);
     const bool can_fuse_comb_sg =
-        !kv_fp4_ && !rt.has_o_lora &&
-        ls.has_attn_gate && !rt.wo.is_exact && !cfg_.exact_fp32_fitq &&
-        rt.wo.rot_in == 4096 && ls.q_dim() == 4096 && ls.head_dim == 128 && ls.n_head == 32;
+        !kv_fp4_ && !rt.has_o_lora && !rt.wo.is_exact && !cfg_.exact_fp32_fitq &&
+        ((rt.wo.rot_in == 4096 && ls.q_dim() == 4096 && ls.head_dim == 128 && ls.n_head == 32) ||
+         ((ls.head_dim == 128 || ls.head_dim == 256 || ls.head_dim == 512) && ls.q_dim() <= 8192 &&
+          ((rt.wo.rot_in == 512 && (ls.q_dim() & 511) == 0) ||
+           (rt.wo.rot_in == 256 && (ls.q_dim() & 255) == 0))));
     kern::gpu::FlashSpecDeferCombine defer_comb{};
     const size_t slot_row_off =
         (!use_paged_kv_ && batch_args == nullptr && active_prefill_slot_ > 0)
@@ -3505,13 +3536,9 @@ class Fitq1EngineBackend final : public EngineBackend {
     const size_t sc_per_row = kv_fp4_ ? static_cast<size_t>(ls.kv_dim() >> 5)
                                       : static_cast<size_t>(ls.n_head_kv);
     void* k_cache_eff = static_cast<uint8_t*>(rt.d_k_cache) + slot_row_off * kv_row_bytes;
-    void* v_cache_eff = ls.k_eq_v
-                            ? k_cache_eff
-                            : (static_cast<uint8_t*>(rt.d_v_cache) + slot_row_off * kv_row_bytes);
+    void* v_cache_eff = static_cast<uint8_t*>(rt.d_v_cache) + slot_row_off * kv_row_bytes;
     __half* k_scale_eff = rt.d_k_scale ? (rt.d_k_scale + slot_row_off * sc_per_row) : nullptr;
-    __half* v_scale_eff = ls.k_eq_v
-                              ? k_scale_eff
-                              : (rt.d_v_scale ? (rt.d_v_scale + slot_row_off * sc_per_row) : nullptr);
+    __half* v_scale_eff = rt.d_v_scale ? (rt.d_v_scale + slot_row_off * sc_per_row) : nullptr;
 
     if (kv_fp4_) {
       kern::gpu::launch_qkv_prep_and_cache_write<false>(
@@ -3520,13 +3547,13 @@ class Fitq1EngineBackend final : public EngineBackend {
           M, ls.n_head, ls.n_head_kv, ls.head_dim, ls.rope_dim,
           ls.rope_base, spec_.rope_neox, ls.rope_proportional, spec_.rms_eps, spec_.norm_add_unit_offset,
           ls.k_eq_v, ls.has_v_norm, false, max_batch_,
-          d_pos, d_seq_linear_slots_, d_kv_f16_k_tmp_, ls.k_eq_v ? d_kv_f16_k_tmp_ : d_kv_f16_v_tmp_,
+          d_pos, d_seq_linear_slots_, d_kv_f16_k_tmp_, d_kv_f16_v_tmp_,
           nullptr, nullptr, nullptr, 0, 0,
           ls.rope_llama3_factor, ls.rope_llama3_low_freq, ls.rope_llama3_high_freq, ls.rope_llama3_orig_ctx,
           d_rope_tbl, rope_mscale);
       const int fp4_grid = std::min(1024, (M * (ls.n_head + ls.n_head_kv) + 7) / 8);
       kern::gpu::k_quantize_kv_fp4_fwht32_and_rot_q<<<fp4_grid, 256, 0, compute_stream_>>>(
-          d_q_, d_kv_f16_k_tmp_, ls.k_eq_v ? d_kv_f16_k_tmp_ : d_kv_f16_v_tmp_,
+          d_q_, d_kv_f16_k_tmp_, d_kv_f16_v_tmp_,
           M, ls.n_head, ls.n_head_kv, ls.head_dim, ls.is_sliding, ring_or_cap,
           d_pos, d_layer_slots,
           static_cast<uint8_t*>(k_cache_eff), static_cast<uint8_t*>(v_cache_eff),
@@ -3621,9 +3648,10 @@ class Fitq1EngineBackend final : public EngineBackend {
     // 3) Optional Sigmoid Attention Gate (+ Fused Split-KV Combine!) + `o_proj` + Optional `bo` + Post-Attn RMSNorm & Residual Add
     bool fused_gate_rot = false;
     if (can_fuse_comb_sg && defer_comb.n_splits > 1) {
-      fused_gate_rot = vx::mistral5::fitq1::launch_m5_fitq1_flash_combine_sigmoid_rot4096_a8(
+      fused_gate_rot = vx::mistral5::fitq1::launch_m5_fitq1_flash_combine_rot_a8(
           defer_comb.part_o, defer_comb.part_m, defer_comb.part_l, defer_comb.n_splits,
-          d_attn_gate_, rt.wo.d_sign_in, M, ls.q_dim(), rt.wo.rot_in,
+          ls.n_head, ls.head_dim, ls.has_attn_gate ? d_attn_gate_ : nullptr, rt.wo.d_sign_in,
+          M, ls.q_dim(), rt.wo.rot_in,
           d_act_i8_, d_act_scale_, d_act_sum_, compute_stream_);
     } else if (!rt.has_o_lora && ls.has_attn_gate && !rt.wo.is_exact && !cfg_.exact_fp32_fitq) {
       fused_gate_rot = vx::mistral5::fitq1::launch_m5_fitq1_sigmoid_gate_rot_a8(
@@ -3707,7 +3735,7 @@ class Fitq1EngineBackend final : public EngineBackend {
       const bool can_fuse_post_attn_ffn =
           !rt.has_ffn_in_lora && !rt.ffn_uses_dev_mats && !cfg_.exact_fp32_fitq && rt.gu_share_rot &&
           spec_.norm_kind == model::NormKind::RMSNorm && !rt.d_ffn_norm_bias &&
-          rt.ffn_gate_rot_in == 512;
+          (rt.ffn_gate_rot_in == 512 || rt.ffn_gate_rot_in == 256);
       bool ffn_in_ready = false;
       run_attention_sublayer(l, d_x_, M, prefix_before, d_positions_, d_ss, d_sg, d_tm,
                              batch_args ? nullptr : d_prefix_len_ptr,
@@ -3760,14 +3788,17 @@ class Fitq1EngineBackend final : public EngineBackend {
             if (rt.d_b_ffn_down) add_bias(d_ffn_accum_, spec_.n_embd, rt.d_b_ffn_down, M, spec_.n_embd);
             bool fused_post_next = false;
             if (l + 1 < spec_.n_layer && !cfg_.exact_fp32_fitq && spec_.norm_kind == model::NormKind::RMSNorm) {
+              const auto& ls_next = spec_.layers[static_cast<size_t>(l + 1)];
               const auto& rt_next = layers_[static_cast<size_t>(l + 1)];
-              if (rt_next.wqkvg.valid && !rt_next.d_attn_norm_bias && rt_next.wqkvg.rot_in == 512) {
+              const DevFitq1Mat* next_in = rt_next.shared_attn_in_mat(ls_next.k_eq_v, ls_next.has_attn_gate);
+              if (next_in && !rt_next.has_qkv_lora && !rt_next.d_attn_norm_bias &&
+                  (next_in->rot_in == 512 || next_in->rot_in == 256)) {
                 fused_post_next = vx::mistral5::fitq1::launch_m5_fitq1_postnorm_res_rmsnorm_rot_a8(
                     d_x_, d_ffn_accum_, nullptr,
                     ls.has_post_ffn_norm ? rt.d_post_ffn_norm : nullptr,
                     rt.d_layer_scalar, post_eps,
                     rt_next.d_attn_norm, spec_.rms_eps, spec_.norm_add_unit_offset,
-                    rt_next.wqkvg.d_sign_in, M, spec_.n_embd, rt_next.wqkvg.rot_in,
+                    next_in->d_sign_in, M, spec_.n_embd, next_in->rot_in,
                     d_act_i8_, d_act_scale_, d_act_sum_, compute_stream_);
               }
             }
@@ -4090,7 +4121,7 @@ class Fitq1EngineBackend final : public EngineBackend {
       const bool can_fuse_post_attn_ffn =
           !rt.has_ffn_in_lora && !rt.ffn_uses_dev_mats && !cfg_.exact_fp32_fitq && rt.gu_share_rot &&
           spec_.norm_kind == model::NormKind::RMSNorm && !rt.d_ffn_norm_bias &&
-          rt.ffn_gate_rot_in == 512;
+          (rt.ffn_gate_rot_in == 512 || rt.ffn_gate_rot_in == 256);
       bool ffn_in_ready = false;
 
       // ---- 1. Attention Sub-Layer ----
@@ -4297,14 +4328,17 @@ class Fitq1EngineBackend final : public EngineBackend {
         if (p_a) {
           bool fused_post_next = false;
           if (l + 1 < stage_.l_end && !cfg_.exact_fp32_fitq && spec_.norm_kind == model::NormKind::RMSNorm) {
+            const auto& ls_next = spec_.layers[static_cast<size_t>(l + 1)];
             const auto& rt_next = layers_[static_cast<size_t>(l + 1)];
-            if (rt_next.wqkvg.valid && !rt_next.has_qkv_lora && !rt_next.d_attn_norm_bias && rt_next.wqkvg.rot_in == 512) {
+            const DevFitq1Mat* next_in = rt_next.shared_attn_in_mat(ls_next.k_eq_v, ls_next.has_attn_gate);
+            if (next_in && !rt_next.has_qkv_lora && !rt_next.d_attn_norm_bias &&
+                (next_in->rot_in == 512 || next_in->rot_in == 256)) {
               fused_post_next = vx::mistral5::fitq1::launch_m5_fitq1_postnorm_res_rmsnorm_rot_a8(
                   d_x_, p_a, p_b,
                   ls.has_post_ffn_norm ? rt.d_post_ffn_norm : nullptr,
                   rt.d_layer_scalar, post_eps,
                   rt_next.d_attn_norm, spec_.rms_eps, spec_.norm_add_unit_offset,
-                  rt_next.wqkvg.d_sign_in, M, spec_.n_embd, rt_next.wqkvg.rot_in,
+                  next_in->d_sign_in, M, spec_.n_embd, next_in->rot_in,
                   d_act_i8_, d_act_scale_, d_act_sum_, compute_stream_);
             }
           }

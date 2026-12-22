@@ -61,6 +61,9 @@ if(AXD_CUDA)
   set(CMAKE_CUDA_STANDARD 20)
   set(CMAKE_CUDA_STANDARD_REQUIRED ON)
   set(CMAKE_CUDA_EXTENSIONS OFF)
+  if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.8)
+    add_compile_options("$<$<COMPILE_LANGUAGE:CUDA>:--threads=0;--split-compile=8;-Xptxas=--split-compile=8>")
+  endif()
   list(JOIN AXD_CUDA_ARCH "," _axd_arch_csv)
   set_source_files_properties(
     src/probe/probe_cuda.cu

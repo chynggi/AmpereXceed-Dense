@@ -2457,12 +2457,19 @@ struct GgufEngineImpl {
         // ---- 1. Attention Sub-Layer ----
         // Contiguous packed QKV+Gate single cuBLAS GEMM during prefill (avoids 4 separate calls incl. tiny N=256 K/V!).
         const bool is_rmsnorm = (spec.norm_kind == model::NormKind::RMSNorm);
+        const bool packed_qkvg_d128 =
+            !ls.k_eq_v && ls.head_dim == 128 && (ls.rope_dim == 0 || ls.rope_dim == 128) &&
+            !ls.rope_proportional && !ls.has_v_norm;
+        const bool packed_qkvg_gemma4 =
+            (ls.rope_llama3_factor == 1.0f) &&
+            ((!ls.k_eq_v && ls.head_dim == 256 && ls.rope_dim == 256 && !ls.rope_proportional) ||
+             (ls.k_eq_v && ls.head_dim == 512 && ls.rope_dim == 128 && ls.rope_proportional));
         const bool packed_qkvg = !rt.has_qkv_lora && rt.attn_homog && (!is_trellis128_type(rt.attn_type) || use_wmma_fp16) &&
                                  is_prefill_chunk && (M >= 32) && (d_w_full_f16 != nullptr) &&
                                  (d_gate_buf != nullptr) && (rt.qkvg_rows <= 2 * max_n_ff) &&
-                                 !ls.k_eq_v && ls.head_dim == 128 && (ls.rope_dim == 0 || ls.rope_dim == 128) &&
-                                 spec.rope_neox && !ls.rope_proportional && !ls.needs_custom_rope_table() &&
-                                 !rt.d_bq && !rt.d_bk && !rt.d_bv && !ls.has_v_norm &&
+                                 (packed_qkvg_d128 || packed_qkvg_gemma4) &&
+                                 spec.rope_neox && !ls.needs_custom_rope_table() &&
+                                 !rt.d_bq && !rt.d_bk && !rt.d_bv &&
                                  (!ls.has_attn_gate || (is_trellis128_type(rt.attn_type) && (ls.q_dim() % 128 == 0)));
         if (l == 0 && rt.attn_homog) {
           maybe_prefetch_vtq_strip0(rt.attn_type, rt.d_qkvg, rt.qkvg_rows, spec.n_embd,
@@ -2558,7 +2565,8 @@ struct GgufEngineImpl {
 
         const float* q_prep_in = packed_qkvg ? d_gate_buf : nullptr;
         const float* k_prep_in = packed_qkvg ? (d_gate_buf + ls.q_dim()) : d_k_raw;
-        const float* v_prep_in = packed_qkvg ? (d_gate_buf + ls.q_dim() + ls.kv_dim()) : (ls.k_eq_v ? nullptr : d_v_raw);
+        const float* v_prep_in = ls.k_eq_v ? nullptr
+                                           : (packed_qkvg ? (d_gate_buf + ls.q_dim() + ls.kv_dim()) : d_v_raw);
         const int ld_qkv_in = packed_qkvg ? rt.qkvg_rows : 0;
 
         const bool use_long_rope = (rt.d_rope_inv_freq_long != nullptr) &&
@@ -2987,12 +2995,19 @@ struct GgufEngineImpl {
         if (l + 1 < stage.l_end && layers[l + 1].attn_homog) {
           const auto& nxt = layers[l + 1];
           const auto& nls = spec.layers[l + 1];
+          const bool nxt_packed_d128 =
+              !nls.k_eq_v && nls.head_dim == 128 && (nls.rope_dim == 0 || nls.rope_dim == 128) &&
+              !nls.rope_proportional && !nls.has_v_norm;
+          const bool nxt_packed_gemma4 =
+              (nls.rope_llama3_factor == 1.0f) &&
+              ((!nls.k_eq_v && nls.head_dim == 256 && nls.rope_dim == 256 && !nls.rope_proportional) ||
+               (nls.k_eq_v && nls.head_dim == 512 && nls.rope_dim == 128 && nls.rope_proportional));
           const bool nxt_packed = !nxt.has_qkv_lora && (!is_trellis128_type(nxt.attn_type) || use_wmma_fp16) &&
                                   is_prefill_chunk && (M >= 32) && (d_w_full_f16 != nullptr) &&
                                   (d_gate_buf != nullptr) && (nxt.qkvg_rows <= 2 * max_n_ff) &&
-                                  !nls.k_eq_v && nls.head_dim == 128 && (nls.rope_dim == 0 || nls.rope_dim == 128) &&
-                                  spec.rope_neox && !nls.rope_proportional && !nls.needs_custom_rope_table() &&
-                                  !nxt.d_bq && !nxt.d_bk && !nxt.d_bv && !nls.has_v_norm &&
+                                  (nxt_packed_d128 || nxt_packed_gemma4) &&
+                                  spec.rope_neox && !nls.needs_custom_rope_table() &&
+                                  !nxt.d_bq && !nxt.d_bk && !nxt.d_bv &&
                                   (!nls.has_attn_gate || (is_trellis128_type(nxt.attn_type) && (nls.q_dim() % 128 == 0)));
           maybe_prefetch_vtq_strip0(nxt.attn_type, nxt.d_qkvg, nxt.qkvg_rows, spec.n_embd,
                                     nxt_packed ? nxt.qkvg_rows : nls.q_dim(),

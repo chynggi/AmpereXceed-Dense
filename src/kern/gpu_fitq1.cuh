@@ -75,7 +75,7 @@ void launch_m5_fitq1_glu_rot_a8(const float* gate, const float* up, const uint32
                                 float* f32_tmp, cudaStream_t s);
 
 // Fused RMSNorm + Input Rotation R_in(rmsnorm(x)) + A8 quantization in ONE 0-SMEM register-resident launch!
-// Eliminates global `x_norm` write/read + 26 KiB SMEM staging for `rot_in == 512 && K <= 8192 && (K & 511) == 0`.
+// Supports both `rot_in == 512` (Muse/Qwen3/Llama, K<=8192) and `rot_in == 256` (Gemma 4 31B K=5376 / 12B K=3840).
 // Optional `x_norm_out` writes normalized floats if non-null; returns true if fused natively.
 bool launch_m5_fitq1_rmsnorm_rot_a8(const float* x, const float* norm_w, float rms_eps, bool add_unit_offset,
                                     const uint32_t* sign_in, int R, int K, int rot_in,
@@ -83,15 +83,15 @@ bool launch_m5_fitq1_rmsnorm_rot_a8(const float* x, const float* norm_w, float r
                                     float* x_norm_out, cudaStream_t s);
 
 // Fused Sigmoid Attention Gate `x * sigmoid(gate)` + Input Rotation R_in + A8 quantization in ONE launch!
-// Supports `rot_in == 4096 (K == 4096)` and `rot_in == 512 (K <= 8192, K % 512 == 0)`; returns true if fused natively.
+// Supports `rot_in == 4096 (K == 4096)`, `rot_in == 512 (K <= 8192)`, and `rot_in == 256 (K <= 8192)`.
 bool launch_m5_fitq1_sigmoid_gate_rot_a8(const float* x, const float* gate, const uint32_t* sign_in,
                                          int R, int K, int rot_in,
                                          int8_t* x_i8_out, float* x_scale_out, int32_t* x_sum_out,
                                          cudaStream_t s);
 
 // Fused 4-Norm Post-Sublayer RMSNorm + Residual Update (`x_res = (x_res + norm(proj_a [+ proj_b])) * layer_scalar`)
-// + Next Sublayer Pre-RMSNorm + FWHT-512 + A8 Quantization in ONE 0-SMEM launch!
-// Eliminates 103 kernel launches and 103 full `x_res` DRAM reads per step across 52-layer 4-Norm models.
+// + Next Sublayer Pre-RMSNorm + FWHT-(256|512) + A8 Quantization in ONE 0-SMEM launch!
+// Eliminates 100+ kernel launches and full `x_res` DRAM reads per step across Muse-Glimmer AND Gemma 4 31B/12B!
 bool launch_m5_fitq1_postnorm_res_rmsnorm_rot_a8(
     float* x_res, const float* proj_a, const float* proj_b,
     const float* post_norm_w, const float* layer_scalar_ptr, float post_eps,
@@ -102,10 +102,19 @@ bool launch_m5_fitq1_postnorm_res_rmsnorm_rot_a8(
 
 // Fused Split-KV FlashAttention Combine (`n_splits <= 16`, `head_dim == 128`, `n_head == 32`, `K == 4096`)
 // + Sigmoid Attention Gate + FWHT-4096 + A8 Quantization in ONE launch!
-// Eliminates `k_flash_spec_combine_d128` + intermediate `d_attn_out_` global write/read across all 52 layers.
 bool launch_m5_fitq1_flash_combine_sigmoid_rot4096_a8(
     const float* part_o, const float* part_m, const float* part_l, int n_splits,
     const float* gate, const uint32_t* sign_in,
+    int R, int K, int rot_in,
+    int8_t* x_i8_out, float* x_scale_out, int32_t* x_sum_out,
+    cudaStream_t s);
+
+// Universal Zero-SMEM Fused Split-KV FlashAttention Combine (`n_splits <= 16`, `head_dim` in {128,256,512}, `K <= 8192`)
+// + Optional Sigmoid Gate (`gate` may be nullptr!) + FWHT-(256|512|4096) + A8 Quantization directly into `o_proj`!
+// Eliminates Split-KV combine + `d_attn_out_` DRAM round-trip across Gemma 4 31B/12B, Qwen3-32B, Llama-3.3-70B & Muse!
+bool launch_m5_fitq1_flash_combine_rot_a8(
+    const float* part_o, const float* part_m, const float* part_l, int n_splits,
+    int n_head, int head_dim, const float* gate, const uint32_t* sign_in,
     int R, int K, int rot_in,
     int8_t* x_i8_out, float* x_scale_out, int32_t* x_sum_out,
     cudaStream_t s);
@@ -193,9 +202,9 @@ bool launch_m5_fitq1_plain8_lm_argmax(const uint8_t* u8_w, const uint16_t* s_row
                                       float* max_val_out, int32_t* argmax_out, cudaStream_t s,
                                       const uint32_t* mask_words = nullptr, int mask_stride_words = 0);
 
-// High-batch Ampere IMMA 128x128 Plain8 LM head (rot_out == 1) + fused in-CTA 2-stage Argmax (`R >= 33`).
-// Eliminates 100% of `R * V_local * 4 B` (`207 MB` at R=256) global d_logits write/read HBM traffic!
-// `blk_val_scratch` and `blk_idx_scratch` must each hold at least `R * ((V_local + 127) >> 7)` elements.
+// Ampere IMMA Plain8 LM head (rot_out == 1) + fused in-CTA 2-stage Argmax (`R >= 2`: persistent 64x32 for R<=32,
+// 128x128 for R>=33). Eliminates 100% of `R * V_local * 4 B` global d_logits write/read HBM traffic!
+// `blk_val_scratch` and `blk_idx_scratch` must each hold at least `R * max(1024, (V_local + 127) >> 7)` elements.
 bool launch_m5_fitq1_plain8_imma_lm_argmax(const uint8_t* u8_w, const uint16_t* s_row,
                                            const int8_t* x_i8, const float* x_scale, const int32_t* x_sum,
                                            int R, int V_local, int v0, int K,

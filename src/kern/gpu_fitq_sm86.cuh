@@ -4096,8 +4096,9 @@ inline void launch_vtq_qp_tc_sm70_typed(cudaStream_t stream, const uint8_t* d_w_
       if (sub_segs.y[s]) sub_segs.y[s] += static_cast<size_t>(m0) * sub_segs.ldy[s];
     }
     if (mn == 1) {
-      // Dedicated power-cool FP16x2->FP32 `M=1` kernel (`750-790 GB/s`, ZERO 300W Tensor Core throttle!):
-      int S1 = S;
+      // Dedicated power-cool FP16x2->FP32 `M=1` kernel (`750-790 GB/s`, ZERO Tensor Core throttle!):
+      // Start `S1` from 1 (not `S` computed for `n_tiles_64`) so `n_tiles_32` avoids unnecessary Split-K atomic overhead!
+      int S1 = 1;
       if (N <= VoltaSplitKScratch::kMaxRows && nb_split >= 2 && n_tiles_32 < 4 * sms) {
         const auto sc = get_volta_splitk_scratch();
         if (sc.d_ws && sc.d_cnt) {

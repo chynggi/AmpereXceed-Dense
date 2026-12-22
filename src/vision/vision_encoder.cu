@@ -206,8 +206,8 @@ __global__ void __launch_bounds__(256, 3) k_vision_flash_attn_d96_f16(
     float scale) {
   constexpr int kBK = 32;
   constexpr int kStride = 100;  // padded from 96 halfs (200B) to eliminate 32-bank conflicts
-  __shared__ __half sm_k[kBK][kStride];
-  __shared__ __half sm_v[kBK][kStride];
+  __shared__ alignas(16) __half sm_k[kBK][kStride];
+  __shared__ alignas(16) __half sm_v[kBK][kStride];
 
   const int tile_idx = static_cast<int>(blockIdx.x);
   const int h = static_cast<int>(blockIdx.y);

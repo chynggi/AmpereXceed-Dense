@@ -9,6 +9,7 @@
 
 #include "core/ggml_types.h"
 #include "core/kv_mode.h"
+#include "engine/hybrid_engine.h"
 #include "engine/paged_kv.h"
 #include "gguf/gguf.h"
 #include "kern/cpu_fitq_avx2.h"
@@ -29,6 +30,7 @@
 #include "tokenizer/tokenizer.h"
 #include "vision/vision_image.h"
 #if defined(AXD_HAVE_CUDA)
+#include <cuda_runtime.h>
 #include "spec/speculative.h"
 #endif
 
@@ -393,9 +395,10 @@ void test_openai_server_protocol_and_chat() {
       mk_msg("user", "Explain complexity"),
   };
   const std::string p2 = axd::server::format_chat_messages(axd::model::Family::Gemma4, turn2, false);
-  const std::string expected_prefix = p1 + assistant_reply + "<turn|>\n";
-  AXD_EXPECT(p2.starts_with(expected_prefix),
-             "Gemma 4 Turn-2 prompt preserves Turn-1 prompt + assistant response as an exact byte/token prefix!");
+  AXD_EXPECT(p1 == "<|turn>user\nWrite binary_search<turn|>\n<|turn>model\n<|channel>thought\n<channel|>",
+             "Gemma 4 Turn-1 non-thinking prompt matches official <|turn>model\\n<|channel>thought\\n<channel|>");
+  AXD_EXPECT(p2.starts_with("<|turn>user\nWrite binary_search<turn|>\n<|turn>model\n" + assistant_reply + "<turn|>\n"),
+             "Gemma 4 Turn-2 prompt preserves user prefix and strips historical thought channel per official template");
 
   // 2b) Multi-turn Muse Glimmer 1.5 chat template prefix-exactness invariant (both `to=user` & official `to=self` reasoning)
   const std::string mp1 = axd::server::format_chat_messages(axd::model::Family::MuseGlimmer, turn1, false, "none");
@@ -713,7 +716,58 @@ void test_vision_preprocessing_and_geometry() {
   const std::string fmt = axd::server::format_chat_messages(axd::model::Family::MuseGlimmer, vm, false, "none");
   AXD_EXPECT(fmt.find("<|message|><|patch|>What is < |patch|> in this photo?") != std::string::npos,
              "Real image sentinel emits <|patch|> while user-typed <|patch|> is safely escaped");
-  std::printf(" [PASS] Vision Image Preprocessing, Lanczos-3, Non-Square Window/RoPE Geometry & Sentinel Safety\n");
+
+  // 6) Gemma 4 Vision preprocessing & 2D Axial RoPE geometry (`patch=16`, `pool=3`, `head_dim=72`, `theta=100`)
+  {
+    const auto [gh1, gw1] = axd::vision::aspect_ratio_preserving_size_gemma4(1080, 1920, 16, 280 * 9, 3);
+    AXD_EXPECT((gh1 % 48) == 0 && (gw1 % 48) == 0 && (gh1 / 16) * (gw1 / 16) <= 2520 && (gh1 / 48) * (gw1 / 48) <= 280,
+               "Gemma 4 aspect_ratio_preserving_size produces multiples of 48 within 280 soft tokens");
+    AXD_EXPECT(std::abs(static_cast<double>(gh1) / gw1 - 1080.0 / 1920.0) < 0.08,
+               "Gemma 4 resize preserves 16:9 aspect ratio");
+
+    const auto [gh_ext, gw_ext] = axd::vision::aspect_ratio_preserving_size_gemma4(20, 4000, 16, 70 * 9, 3);
+    AXD_EXPECT(gh_ext == 48 && (gw_ext % 48) == 0 && (gh_ext / 48) * (gw_ext / 48) <= 70,
+               "Gemma 4 extreme aspect ratio clamps narrow edge to 48 and fits soft-token budget");
+
+    axd::vision::RgbImage g4img;
+    g4img.width = 96;
+    g4img.height = 48;
+    g4img.rgb.resize(static_cast<size_t>(g4img.width * g4img.height * 3));
+    for (int y = 0; y < g4img.height; ++y) {
+      for (int x = 0; x < g4img.width; ++x) {
+        const size_t i = static_cast<size_t>(y * g4img.width + x) * 3u;
+        g4img.rgb[i + 0] = 255;  // R -> +1.0
+        g4img.rgb[i + 1] = 0;    // G -> -1.0
+        g4img.rgb[i + 2] = 128;  // B -> +0.00392
+      }
+    }
+    const auto g4prep = axd::vision::preprocess_gemma4_image(g4img, 16, 3, 280);
+    AXD_EXPECT(g4prep.patch_dim == 768 && (g4prep.grid_h % 3) == 0 && (g4prep.grid_w % 3) == 0 &&
+                   g4prep.num_merged_tokens == g4prep.num_patches / 9 && g4prep.num_merged_tokens <= 280,
+               "Gemma 4 preprocess computes exact patch_dim=768 and 3x3 pooled token count");
+    AXD_EXPECT(std::abs(g4prep.pixel_values[0] - 1.0f) < 1e-4f &&
+                   std::abs(g4prep.pixel_values[1] - (-1.0f)) < 1e-4f &&
+                   std::abs(g4prep.pixel_values[2] - (128.0f * 2.0f / 255.0f - 1.0f)) < 1e-3f,
+               "Gemma 4 patch layout is interleaved (py, px, c) in [-1, 1]");
+
+    const auto g4geo = axd::vision::build_gemma4_vision_geometry(6, 9, 3, 72, 100.0f);
+    AXD_EXPECT(g4geo.num_patches == 54 && g4geo.num_merged_tokens == 6 && g4geo.head_dim == 72,
+               "Gemma 4 geometry matches 6x9 -> 54 patches -> 6 soft tokens");
+    AXD_EXPECT(g4geo.pos_x[23] == 5 && g4geo.pos_y[23] == 2, "Gemma 4 pos_x/pos_y match meshgrid(W, H, indexing='xy')");
+    bool g4_rope_ok = true;
+    const float* rc23 = g4geo.rope_cos.data() + 23u * 72u;
+    const float* rs23 = g4geo.rope_sin.data() + 23u * 72u;
+    for (int k = 0; k < 18; ++k) {
+      if (std::abs(rc23[k] - rc23[18 + k]) > 1e-6f || std::abs(rc23[36 + k] - rc23[54 + k]) > 1e-6f ||
+          std::abs(rs23[k] - rs23[18 + k]) > 1e-6f || std::abs(rs23[36 + k] - rs23[54 + k]) > 1e-6f) {
+        g4_rope_ok = false;
+        break;
+      }
+    }
+    AXD_EXPECT(g4_rope_ok && std::abs(rc23[0] - std::cos(5.0f)) < 1e-5f && std::abs(rc23[36] - std::cos(2.0f)) < 1e-5f,
+               "Gemma 4 2D axial RoPE uses [x, x, y, y] layout with theta=100");
+  }
+  std::printf(" [PASS] Vision Image Preprocessing (Muse + Gemma 4), Bicubic/Lanczos-3, 2D RoPE Geometry & Sentinel Safety\n");
 }
 
 void test_dflash_shared_act_state() {
@@ -740,7 +794,20 @@ void test_dflash_shared_act_state() {
   const auto p5 = plan_dflash_shared_act(t_fitq, true, true, true, st);
   AXD_EXPECT(p5.run_quant_act && st.f16 == DFlashActF16Kind::FitqRot128,
              "FITQ after F16 refreshes FitqRot128 cleanly");
-  std::printf(" [PASS] DFlash Mixed-Precision Shared Activation State Machine (FITQ/VTQ/F16)\n");
+  // 4) Standard GGML types (Q4_K / IQ4_XS / IQ2_XXS / MXFP4) require RawF16 and invalidate rotated state
+  const uint32_t t_q4k = static_cast<uint32_t>(vx::GgmlType::Q4_K);
+  const uint32_t t_iq2 = static_cast<uint32_t>(vx::GgmlType::IQ2_XXS);
+  const uint32_t t_mx4 = static_cast<uint32_t>(vx::GgmlType::MXFP4);
+  AXD_EXPECT(df_type_is_standard_ggml_gpu(t_q4k) && df_type_is_standard_ggml_gpu(t_iq2) &&
+                 df_type_is_standard_ggml_gpu(t_mx4),
+             "df_type_is_standard_ggml_gpu recognizes Q4_K, IQ2_XXS, and MXFP4");
+  const auto p6 = plan_dflash_shared_act(t_q4k, true, true, true, st);
+  AXD_EXPECT(p6.run_cast_raw_f16 && st.f16 == DFlashActF16Kind::RawF16,
+             "Standard GGML Q4_K triggers RawF16 cast after FITQ");
+  const auto p7 = plan_dflash_shared_act(t_iq2, true, true, true, st);
+  AXD_EXPECT(!p7.run_cast_raw_f16 && !p7.run_quant_act && st.f16 == DFlashActF16Kind::RawF16,
+             "Subsequent IQ2_XXS reuses RawF16 without redundant cast");
+  std::printf(" [PASS] DFlash Mixed-Precision Shared Activation State Machine (FITQ/VTQ/F16/GGML-28+MXFP4)\n");
 }
 
 void test_v051_planner_wddm_and_ampere() {
@@ -2156,6 +2223,949 @@ void test_v070_commercial_features() {
   std::printf(" [PASS] v0.7.0 Paged+Radix KV, LoRA GGUF, Split GGUF Shards, Gemma 4 PLE/Mask, Multi-GPU Plan, FP4-KV & Constrained Tools\n");
 }
 
+void set_test_env_var(const char* k, const char* v) {
+#if defined(_WIN32)
+  (void)_putenv_s(k, v ? v : "");
+#else
+  if (v && *v) (void)setenv(k, v, 1);
+  else (void)unsetenv(k);
+#endif
+}
+
+void write_u32_le_t(std::ofstream& f, uint32_t v) { f.write(reinterpret_cast<const char*>(&v), 4); }
+void write_u64_le_t(std::ofstream& f, uint64_t v) { f.write(reinterpret_cast<const char*>(&v), 8); }
+void write_f32_le_t(std::ofstream& f, float v) { f.write(reinterpret_cast<const char*>(&v), 4); }
+void write_gguf_str_t(std::ofstream& f, std::string_view s) {
+  write_u64_le_t(f, static_cast<uint64_t>(s.size()));
+  f.write(s.data(), static_cast<std::streamsize>(s.size()));
+}
+void write_kv_str_t(std::ofstream& f, std::string_view k, std::string_view v) {
+  write_gguf_str_t(f, k);
+  write_u32_le_t(f, 8u);
+  write_gguf_str_t(f, v);
+}
+void write_kv_u32_t(std::ofstream& f, std::string_view k, uint32_t v) {
+  write_gguf_str_t(f, k);
+  write_u32_le_t(f, 4u);
+  write_u32_le_t(f, v);
+}
+void write_kv_f32_t(std::ofstream& f, std::string_view k, float v) {
+  write_gguf_str_t(f, k);
+  write_u32_le_t(f, 6u);
+  write_f32_le_t(f, v);
+}
+void write_kv_bool_arr_t(std::ofstream& f, std::string_view k, const std::vector<bool>& arr) {
+  write_gguf_str_t(f, k);
+  write_u32_le_t(f, 9u);
+  write_u32_le_t(f, 7u);
+  write_u64_le_t(f, static_cast<uint64_t>(arr.size()));
+  for (bool b : arr) f.put(b ? '\x01' : '\x00');
+}
+
+void test_v075_all28_ggml_mxfp4_and_rope_freqs() {
+  // 1) Exhaustive CPU dequant_row / row_bytes / can_dequant_type across ALL 28 standard GGML formats + MXFP4 + GGML_NVFP4
+  {
+    const uint32_t all_std_types[] = {
+        static_cast<uint32_t>(vx::GgmlType::F32),
+        static_cast<uint32_t>(vx::GgmlType::F16),
+        static_cast<uint32_t>(vx::GgmlType::BF16),
+        static_cast<uint32_t>(vx::GgmlType::Q4_0),
+        static_cast<uint32_t>(vx::GgmlType::Q4_1),
+        static_cast<uint32_t>(vx::GgmlType::Q5_0),
+        static_cast<uint32_t>(vx::GgmlType::Q5_1),
+        static_cast<uint32_t>(vx::GgmlType::Q8_0),
+        static_cast<uint32_t>(vx::GgmlType::Q8_1),
+        static_cast<uint32_t>(vx::GgmlType::Q1_0),
+        static_cast<uint32_t>(vx::GgmlType::Q2_0),
+        static_cast<uint32_t>(vx::GgmlType::Q2_K),
+        static_cast<uint32_t>(vx::GgmlType::Q3_K),
+        static_cast<uint32_t>(vx::GgmlType::Q4_K),
+        static_cast<uint32_t>(vx::GgmlType::Q5_K),
+        static_cast<uint32_t>(vx::GgmlType::Q6_K),
+        static_cast<uint32_t>(vx::GgmlType::Q8_K),
+        static_cast<uint32_t>(vx::GgmlType::IQ1_S),
+        static_cast<uint32_t>(vx::GgmlType::IQ1_M),
+        static_cast<uint32_t>(vx::GgmlType::IQ2_XXS),
+        static_cast<uint32_t>(vx::GgmlType::IQ2_XS),
+        static_cast<uint32_t>(vx::GgmlType::IQ2_S),
+        static_cast<uint32_t>(vx::GgmlType::IQ3_XXS),
+        static_cast<uint32_t>(vx::GgmlType::IQ3_S),
+        static_cast<uint32_t>(vx::GgmlType::IQ4_NL),
+        static_cast<uint32_t>(vx::GgmlType::IQ4_XS),
+        static_cast<uint32_t>(vx::GgmlType::TQ1_0),
+        static_cast<uint32_t>(vx::GgmlType::TQ2_0),
+        static_cast<uint32_t>(vx::GgmlType::MXFP4),
+        static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4),
+    };
+    const int K = 256;
+    std::vector<float> out(K);
+    for (uint32_t tp : all_std_types) {
+      AXD_EXPECT(vx::quant::can_dequant_type(tp), "can_dequant_type true for all 28 standard GGML + MXFP4/NVFP4");
+      const size_t rb = vx::quant::row_bytes(tp, K);
+      AXD_EXPECT(rb > 0, "row_bytes(tp, 256) > 0 for all 30 types");
+      std::vector<uint8_t> raw(rb, 0x38u);
+      vx::quant::dequant_row(tp, raw.data(), K, out.data());
+      bool all_fin = true;
+      for (float v : out) {
+        if (!std::isfinite(v)) all_fin = false;
+      }
+      AXD_EXPECT(all_fin, "dequant_row produces 100% finite outputs across all 30 types");
+    }
+
+    // Analytical spot-checks for newly added formats (Q8_1, Q1_0, Q2_0, Q8_K, TQ2_0, MXFP4):
+    float o32[32]{};
+    float o256[256]{};
+    {
+      uint8_t q81[36]{};
+      q81[0] = 0x00u; q81[1] = 0x34u;  // d = 0.25
+      q81[4] = static_cast<uint8_t>(int8_t{4});
+      q81[5] = static_cast<uint8_t>(int8_t{-8});
+      vx::quant::dequant_row(static_cast<uint32_t>(vx::GgmlType::Q8_1), q81, 32, o32);
+      AXD_EXPECT(std::fabs(o32[0] - 1.0f) < 1e-6f && std::fabs(o32[1] - (-2.0f)) < 1e-6f, "Q8_1 exact dequant");
+
+      uint8_t q10[18]{};
+      q10[0] = 0x00u; q10[1] = 0x38u;  // d = 0.5
+      q10[2] = 0x05u;                  // bits 0,2=1 (+0.5); bit 1=0 (-0.5)
+      vx::quant::dequant_row(static_cast<uint32_t>(vx::GgmlType::Q1_0), q10, 128, o256);
+      AXD_EXPECT(std::fabs(o256[0] - 0.5f) < 1e-6f && std::fabs(o256[1] - (-0.5f)) < 1e-6f &&
+                     std::fabs(o256[2] - 0.5f) < 1e-6f,
+                 "Q1_0 exact dequant");
+
+      uint8_t q20[18]{};
+      q20[0] = 0x00u; q20[1] = 0x38u;  // d = 0.5
+      q20[2] = 0x24u;                  // 00 (-1 -> -0.5), 01 (0 -> 0.0), 10 (+1 -> +0.5)
+      vx::quant::dequant_row(static_cast<uint32_t>(vx::GgmlType::Q2_0), q20, 64, o256);
+      AXD_EXPECT(std::fabs(o256[0] - (-0.5f)) < 1e-6f && std::fabs(o256[1]) < 1e-6f &&
+                     std::fabs(o256[2] - 0.5f) < 1e-6f,
+                 "Q2_0 exact dequant");
+
+      uint8_t tq2[66]{};
+      tq2[0] = 0x24u;
+      tq2[64] = 0x00u; tq2[65] = 0x38u;  // d = 0.5
+      vx::quant::dequant_row(static_cast<uint32_t>(vx::GgmlType::TQ2_0), tq2, 256, o256);
+      AXD_EXPECT(std::fabs(o256[0] - (-0.5f)) < 1e-6f && std::fabs(o256[32]) < 1e-6f &&
+                     std::fabs(o256[64] - 0.5f) < 1e-6f,
+                 "TQ2_0 exact dequant");
+
+      uint8_t mxfp4[17]{};
+      mxfp4[0] = 128u;  // 2^(128-127) = 2.0
+      mxfp4[1] = 0x92u; // lo=2 (+1.0 -> +2.0), hi=9 (-0.5 -> -1.0)
+      vx::quant::dequant_row(static_cast<uint32_t>(vx::GgmlType::MXFP4), mxfp4, 32, o32);
+      AXD_EXPECT(std::fabs(o32[0] - 2.0f) < 1e-6f && std::fabs(o32[1] - (-1.0f)) < 1e-6f, "MXFP4 exact dequant");
+    }
+  }
+
+  // 2) `rope_freqs.weight` (Llama + Gemma 4 global-only scope), Gemma 3 SWA RoPE, & Command-R rejection
+  namespace fs = std::filesystem;
+  struct TDef {
+    std::string name;
+    std::vector<uint64_t> dims;
+    uint32_t type;
+    std::vector<uint8_t> data;
+    uint64_t off = 0;
+  };
+  auto make_f32 = [](std::string name, std::vector<uint64_t> dims, std::mt19937& rng,
+                     bool fill_const = false, float fill_val = 1.0f) {
+    TDef td;
+    td.name = std::move(name);
+    td.dims = std::move(dims);
+    td.type = static_cast<uint32_t>(vx::GgmlType::F32);
+    size_t ne = 1;
+    for (uint64_t d : td.dims) ne *= static_cast<size_t>(d);
+    td.data.resize(ne * 4);
+    auto* fp = reinterpret_cast<float*>(td.data.data());
+    std::normal_distribution<float> nd(0.0f, 0.08f);
+    for (size_t i = 0; i < ne; ++i) fp[i] = fill_const ? fill_val : nd(rng);
+    return td;
+  };
+  auto finish_gguf = [](std::ofstream& ofs, std::vector<TDef>& tensors) {
+    uint64_t cur_off = 0;
+    for (auto& td : tensors) {
+      cur_off = (cur_off + 31ull) & ~31ull;
+      td.off = cur_off;
+      cur_off += td.data.size();
+    }
+    for (const auto& td : tensors) {
+      write_gguf_str_t(ofs, td.name);
+      write_u32_le_t(ofs, static_cast<uint32_t>(td.dims.size()));
+      for (uint64_t d : td.dims) write_u64_le_t(ofs, d);
+      write_u32_le_t(ofs, td.type);
+      write_u64_le_t(ofs, td.off);
+    }
+    const auto pos = static_cast<uint64_t>(ofs.tellp());
+    const uint64_t pad = ((pos + 31ull) & ~31ull) - pos;
+    for (uint64_t p = 0; p < pad; ++p) ofs.put('\0');
+    uint64_t written = 0;
+    for (const auto& td : tensors) {
+      while (written < td.off) { ofs.put('\0'); ++written; }
+      ofs.write(reinterpret_cast<const char*>(td.data.data()), static_cast<std::streamsize>(td.data.size()));
+      written += td.data.size();
+    }
+  };
+
+  // 2a) Llama `rope_freqs.weight` uniform 8.0 == Linear(8.0)
+  {
+    const fs::path gpath = fs::temp_directory_path() /
+                           vx::platform::utf8_path("axd_rope_freqs_" + std::to_string(vx::platform::now_ns()) + ".gguf");
+    const uint32_t H = 64, FF = 128, V = 32;
+    std::mt19937 rng(31337);
+    std::vector<TDef> tensors;
+    tensors.push_back(make_f32("token_embd.weight", {H, V}, rng));
+    tensors.push_back(make_f32("output_norm.weight", {H}, rng, true, 1.0f));
+    tensors.push_back(make_f32("output.weight", {H, V}, rng));
+    tensors.push_back(make_f32("rope_freqs.weight", {16}, rng, true, 8.0f));
+    tensors.push_back(make_f32("blk.0.attn_norm.weight", {H}, rng, true, 1.0f));
+    tensors.push_back(make_f32("blk.0.attn_q.weight", {H, H}, rng));
+    tensors.push_back(make_f32("blk.0.attn_k.weight", {H, H}, rng));
+    tensors.push_back(make_f32("blk.0.attn_v.weight", {H, H}, rng));
+    tensors.push_back(make_f32("blk.0.attn_output.weight", {H, H}, rng));
+    tensors.push_back(make_f32("blk.0.ffn_norm.weight", {H}, rng, true, 1.0f));
+    tensors.push_back(make_f32("blk.0.ffn_gate.weight", {H, FF}, rng));
+    tensors.push_back(make_f32("blk.0.ffn_up.weight", {H, FF}, rng));
+    tensors.push_back(make_f32("blk.0.ffn_down.weight", {FF, H}, rng));
+    {
+      std::ofstream ofs(gpath, std::ios::binary | std::ios::trunc);
+      ofs.write("GGUF", 4);
+      write_u32_le_t(ofs, 3u);
+      write_u64_le_t(ofs, static_cast<uint64_t>(tensors.size()));
+      write_u64_le_t(ofs, 9u);
+      write_kv_str_t(ofs, "general.architecture", "llama");
+      write_kv_u32_t(ofs, "llama.block_count", 1u);
+      write_kv_u32_t(ofs, "llama.embedding_length", H);
+      write_kv_u32_t(ofs, "llama.feed_forward_length", FF);
+      write_kv_u32_t(ofs, "llama.attention.head_count", 2u);
+      write_kv_u32_t(ofs, "llama.attention.head_count_kv", 2u);
+      write_kv_u32_t(ofs, "llama.context_length", 131072u);
+      write_kv_f32_t(ofs, "llama.rope.freq_base", 500000.0f);
+      write_kv_f32_t(ofs, "llama.attention.layer_norm_rms_epsilon", 1e-5f);
+      finish_gguf(ofs, tensors);
+    }
+    {
+      const auto mf = vx::gguf::ModelFiles::open(vx::platform::path_to_utf8(gpath));
+      const auto bm = axd::model::bind_dense_gguf(mf);
+      AXD_EXPECT(bm.rope_freqs != nullptr && bm.spec.has_rope_freqs && bm.spec.layers[0].uses_rope_freqs,
+                 "bind_dense_gguf detects and binds optional rope_freqs.weight tensor");
+      const auto rw_rf = axd::ref::load_raw_weights_from_gguf(mf, bm);
+      AXD_EXPECT(rw_rf.rope_freqs.size() == 16 && std::fabs(rw_rf.rope_freqs[0] - 8.0f) < 1e-6f,
+                 "load_raw_weights_from_gguf loads FP32 rope_freqs.weight divisors");
+      auto rw_unscaled = rw_rf;
+      rw_unscaled.rope_freqs.clear();
+      rw_unscaled.spec.has_rope_freqs = false;
+      rw_unscaled.spec.layers[0].uses_rope_freqs = false;
+      auto rw_lin8 = rw_unscaled;
+      rw_lin8.spec.layers[0].rope_scaling_kind = axd::model::RopeScalingKind::Linear;
+      rw_lin8.spec.layers[0].rope_llama3_factor = 8.0f;
+
+      axd::ref::GoldenCpuReference ref_rf(rw_rf, 32, false);
+      axd::ref::GoldenCpuReference ref_un(rw_unscaled, 32, false);
+      axd::ref::GoldenCpuReference ref_l8(rw_lin8, 32, false);
+      std::vector<float> l_rf(V), l_un(V), l_l8(V);
+      for (int32_t tk : {1, 3, 7, 11, 15, 21}) {
+        ref_rf.forward_token(tk, l_rf.data());
+        ref_un.forward_token(tk, l_un.data());
+        ref_l8.forward_token(tk, l_l8.data());
+      }
+      float max_diff_lin = 0.0f, max_diff_un = 0.0f;
+      for (uint32_t i = 0; i < V; ++i) {
+        max_diff_lin = std::max(max_diff_lin, std::fabs(l_rf[i] - l_l8[i]));
+        max_diff_un = std::max(max_diff_un, std::fabs(l_rf[i] - l_un[i]));
+      }
+      AXD_EXPECT(max_diff_lin < 1e-5f && max_diff_un > 1e-4f,
+                 "uniform rope_freqs.weight=8.0 matches Linear(8.0) and differs from unscaled RoPE");
+    }
+    std::error_code ec;
+    fs::remove(gpath, ec);
+  }
+
+  // 2b) Gemma 4 `rope_freqs.weight` MUST apply ONLY to global layers, NEVER to local SWA layers!
+  {
+    const fs::path gpath = fs::temp_directory_path() /
+                           vx::platform::utf8_path("axd_g4_rf_" + std::to_string(vx::platform::now_ns()) + ".gguf");
+    const uint32_t H = 64, FF = 128, V = 32;
+    std::mt19937 rng(7331);
+    std::vector<TDef> tensors;
+    tensors.push_back(make_f32("token_embd.weight", {H, V}, rng));
+    tensors.push_back(make_f32("output_norm.weight", {H}, rng, true, 1.0f));
+    TDef rf_td;
+    rf_td.name = "rope_freqs.weight";
+    rf_td.dims = {16};
+    rf_td.type = static_cast<uint32_t>(vx::GgmlType::F32);
+    rf_td.data.resize(16 * 4);
+    auto* rfp = reinterpret_cast<float*>(rf_td.data.data());
+    for (int i = 0; i < 16; ++i) rfp[i] = (i < 8) ? 1.0f : 1e30f;
+    tensors.push_back(std::move(rf_td));
+    for (int l = 0; l < 2; ++l) {
+      const std::string p = "blk." + std::to_string(l) + ".";
+      tensors.push_back(make_f32(p + "attn_norm.weight", {H}, rng, true, 1.0f));
+      tensors.push_back(make_f32(p + "attn_q.weight", {H, H}, rng));
+      tensors.push_back(make_f32(p + "attn_k.weight", {H, H}, rng));
+      tensors.push_back(make_f32(p + "attn_v.weight", {H, H}, rng));
+      tensors.push_back(make_f32(p + "attn_output.weight", {H, H}, rng));
+      tensors.push_back(make_f32(p + "ffn_norm.weight", {H}, rng, true, 1.0f));
+      tensors.push_back(make_f32(p + "ffn_gate.weight", {H, FF}, rng));
+      tensors.push_back(make_f32(p + "ffn_up.weight", {H, FF}, rng));
+      tensors.push_back(make_f32(p + "ffn_down.weight", {FF, H}, rng));
+    }
+    {
+      std::ofstream ofs(gpath, std::ios::binary | std::ios::trunc);
+      ofs.write("GGUF", 4);
+      write_u32_le_t(ofs, 3u);
+      write_u64_le_t(ofs, static_cast<uint64_t>(tensors.size()));
+      write_u64_le_t(ofs, 10u);
+      write_kv_str_t(ofs, "general.architecture", "gemma4");
+      write_kv_u32_t(ofs, "gemma4.block_count", 2u);
+      write_kv_u32_t(ofs, "gemma4.embedding_length", H);
+      write_kv_u32_t(ofs, "gemma4.feed_forward_length", FF);
+      write_kv_u32_t(ofs, "gemma4.attention.head_count", 2u);
+      write_kv_u32_t(ofs, "gemma4.attention.head_count_kv", 2u);
+      write_kv_u32_t(ofs, "gemma4.context_length", 8192u);
+      write_kv_f32_t(ofs, "gemma4.attention.layer_norm_rms_epsilon", 1e-6f);
+      write_kv_u32_t(ofs, "gemma4.attention.sliding_window", 1024u);
+      write_kv_bool_arr_t(ofs, "gemma4.attention.sliding_window_pattern", {true, false});
+      finish_gguf(ofs, tensors);
+    }
+    {
+      const auto mf = vx::gguf::ModelFiles::open(vx::platform::path_to_utf8(gpath));
+      const auto bm = axd::model::bind_dense_gguf(mf);
+      AXD_EXPECT(bm.spec.layers[0].is_sliding && bm.spec.layers[0].sliding_window == 1024 &&
+                     !bm.spec.layers[1].is_sliding && bm.spec.layers[1].sliding_window == 0,
+                 "Gemma 4 BOOL[] sliding_window_pattern maps true->1024 and false->0");
+      AXD_EXPECT(!axd::model::layer_uses_rope_freqs(bm.spec, bm.spec.layers[0]) &&
+                     axd::model::layer_uses_rope_freqs(bm.spec, bm.spec.layers[1]),
+                 "Gemma 4 skips rope_freqs.weight on local SWA layer 0 and applies it on global layer 1");
+    }
+    std::error_code ec;
+    fs::remove(gpath, ec);
+  }
+
+  // 2c) Gemma 3 local SWA defaults `rope_base=10000` and NEVER inherits global linear scaling
+  {
+    const fs::path g3path = fs::temp_directory_path() /
+                            vx::platform::utf8_path("axd_g3_swa_" + std::to_string(vx::platform::now_ns()) + ".gguf");
+    const uint32_t H = 64, FF = 128, V = 32;
+    std::mt19937 rng(8842);
+    std::vector<TDef> tensors;
+    tensors.push_back(make_f32("token_embd.weight", {H, V}, rng));
+    tensors.push_back(make_f32("output_norm.weight", {H}, rng, true, 1.0f));
+    for (int l = 0; l < 6; ++l) {
+      const std::string p = "blk." + std::to_string(l) + ".";
+      tensors.push_back(make_f32(p + "attn_norm.weight", {H}, rng, true, 1.0f));
+      tensors.push_back(make_f32(p + "attn_q.weight", {H, H}, rng));
+      tensors.push_back(make_f32(p + "attn_k.weight", {H, H}, rng));
+      tensors.push_back(make_f32(p + "attn_v.weight", {H, H}, rng));
+      tensors.push_back(make_f32(p + "attn_output.weight", {H, H}, rng));
+      tensors.push_back(make_f32(p + "ffn_norm.weight", {H}, rng, true, 1.0f));
+      tensors.push_back(make_f32(p + "ffn_gate.weight", {H, FF}, rng));
+      tensors.push_back(make_f32(p + "ffn_up.weight", {H, FF}, rng));
+      tensors.push_back(make_f32(p + "ffn_down.weight", {FF, H}, rng));
+    }
+    {
+      std::ofstream ofs(g3path, std::ios::binary | std::ios::trunc);
+      ofs.write("GGUF", 4);
+      write_u32_le_t(ofs, 3u);
+      write_u64_le_t(ofs, static_cast<uint64_t>(tensors.size()));
+      write_u64_le_t(ofs, 12u);
+      write_kv_str_t(ofs, "general.architecture", "gemma3");
+      write_kv_u32_t(ofs, "gemma3.block_count", 6u);
+      write_kv_u32_t(ofs, "gemma3.embedding_length", H);
+      write_kv_u32_t(ofs, "gemma3.feed_forward_length", FF);
+      write_kv_u32_t(ofs, "gemma3.attention.head_count", 2u);
+      write_kv_u32_t(ofs, "gemma3.attention.head_count_kv", 2u);
+      write_kv_u32_t(ofs, "gemma3.context_length", 131072u);
+      write_kv_f32_t(ofs, "gemma3.attention.layer_norm_rms_epsilon", 1e-6f);
+      write_kv_u32_t(ofs, "gemma3.attention.sliding_window", 1024u);
+      write_kv_f32_t(ofs, "gemma3.rope.freq_base", 1000000.0f);
+      write_kv_str_t(ofs, "gemma3.rope.scaling.type", "linear");
+      write_kv_f32_t(ofs, "gemma3.rope.scaling.factor", 8.0f);
+      finish_gguf(ofs, tensors);
+    }
+    {
+      const auto mf = vx::gguf::ModelFiles::open(vx::platform::path_to_utf8(g3path));
+      const auto bm = axd::model::bind_dense_gguf(mf);
+      AXD_EXPECT(bm.spec.layers[0].is_sliding &&
+                     std::fabs(bm.spec.layers[0].rope_base - 10000.0f) < 1e-3f &&
+                     bm.spec.layers[0].rope_scaling_kind == axd::model::RopeScalingKind::None &&
+                     std::fabs(bm.spec.layers[0].rope_llama3_factor - 1.0f) < 1e-6f,
+                 "Gemma 3 local SWA layer 0 defaults rope_base=10000 and disables global linear RoPE scaling");
+      AXD_EXPECT(!bm.spec.layers[5].is_sliding &&
+                     std::fabs(bm.spec.layers[5].rope_base - 1000000.0f) < 1e-1f &&
+                     bm.spec.layers[5].rope_scaling_kind == axd::model::RopeScalingKind::Linear &&
+                     std::fabs(bm.spec.layers[5].rope_llama3_factor - 8.0f) < 1e-6f,
+                 "Gemma 3 global layer 5 keeps rope_base=1e6 and linear factor=8.0");
+    }
+    std::error_code ec;
+    fs::remove(g3path, ec);
+  }
+
+  // 2d) Command-R / Cohere parallel-attention architecture rejected explicitly
+  {
+    const fs::path cpath = fs::temp_directory_path() /
+                           vx::platform::utf8_path("axd_cohere_rej_" + std::to_string(vx::platform::now_ns()) + ".gguf");
+    const uint32_t H = 64, V = 32;
+    std::mt19937 rng(77);
+    std::vector<TDef> tensors;
+    tensors.push_back(make_f32("token_embd.weight", {H, V}, rng));
+    tensors.push_back(make_f32("output_norm.weight", {H}, rng, true, 1.0f));
+    {
+      std::ofstream ofs(cpath, std::ios::binary | std::ios::trunc);
+      ofs.write("GGUF", 4);
+      write_u32_le_t(ofs, 3u);
+      write_u64_le_t(ofs, static_cast<uint64_t>(tensors.size()));
+      write_u64_le_t(ofs, 5u);
+      write_kv_str_t(ofs, "general.architecture", "command-r");
+      write_kv_u32_t(ofs, "command-r.block_count", 1u);
+      write_kv_u32_t(ofs, "command-r.embedding_length", H);
+      write_kv_u32_t(ofs, "command-r.attention.head_count", 2u);
+      write_kv_u32_t(ofs, "command-r.feed_forward_length", 128u);
+      finish_gguf(ofs, tensors);
+    }
+    bool rejected = false;
+    try {
+      const auto mf = vx::gguf::ModelFiles::open(vx::platform::path_to_utf8(cpath));
+      (void)axd::model::bind_dense_gguf(mf);
+    } catch (const std::exception& e) {
+      const std::string msg = e.what();
+      rejected = (msg.find("command-r") != std::string::npos && msg.find("not supported") != std::string::npos);
+    }
+    AXD_EXPECT(rejected, "command-r / cohere architecture rejected with explicit unsupported error");
+    std::error_code ec;
+    fs::remove(cpath, ec);
+  }
+
+  std::printf(" [PASS] v0.7.5 All-28 GGML + MXFP4/NVFP4 Host Codecs, rope_freqs.weight, Gemma3/4 SWA RoPE & Command-R Guard\n");
+}
+
+void test_v075_gemma4_chat_thinking_tools_and_defaults() {
+  using namespace axd::server;
+
+  ToolDef weather_tool;
+  weather_tool.name = "get_weather";
+  weather_tool.description = "Get weather forecast";
+  weather_tool.parameters = JsonValue::parse(R"JSON({
+    "type": "object",
+    "properties": {
+      "unit": {"type": "string", "description": "Temperature unit", "enum": ["celsius", "fahrenheit"]},
+      "city": {"type": "string", "description": "City name"},
+      "days": {"type": "integer", "nullable": true},
+      "filters": {"type": "array", "items": {"type": "object", "properties": {"key": {"type": "string"}}, "required": ["key"]}}
+    },
+    "required": ["city"]
+  })JSON");
+
+  ToolDef sql_tool;
+  sql_tool.name = "run_sql";
+  sql_tool.description = "Run SQL query";
+  sql_tool.parameters = JsonValue::parse(R"JSON({
+    "type": "object",
+    "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}},
+    "required": ["query"]
+  })JSON");
+
+  ChatMessage sys_m;
+  sys_m.role = "system";
+  sys_m.content = "  Be concise.  ";
+  ChatMessage u1;
+  u1.role = "user";
+  u1.content = std::string(kImagePlaceholderSentinel) + "Check Seoul weather and literal <|image|>";
+
+  ChatFormatOptions opts;
+  opts.enable_thinking = true;
+  opts.tools = {weather_tool, sql_tool};
+  opts.tool_choice = ToolChoiceMode::Auto;
+
+  const std::string p_t1 = format_chat_messages(axd::model::Family::Gemma4, {sys_m, u1}, opts);
+  AXD_EXPECT(p_t1.starts_with("<|turn>system\n<|think|>\nBe concise.<|tool>declaration:get_weather{"),
+             "Gemma 4 system turn emits <|think|>\\n + trimmed system text + native <|tool>declaration:");
+  AXD_EXPECT(p_t1.find("city:{description:<|\"|>City name<|\"|>,type:<|\"|>STRING<|\"|>}") != std::string::npos &&
+                 p_t1.find("days:{nullable:true,type:<|\"|>INTEGER<|\"|>}") != std::string::npos &&
+                 p_t1.find("enum:[<|\"|>celsius<|\"|>,<|\"|>fahrenheit<|\"|>]") != std::string::npos &&
+                 p_t1.find("required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|>") != std::string::npos,
+             "Gemma 4 declaration sorts keys alphabetically, uppercases types, and uses <|\"|> string quotes");
+  AXD_EXPECT(p_t1.find("<|turn>user\n<|image|>Check Seoul weather and literal < |image|><turn|>\n<|turn>model\n") != std::string::npos,
+             "Gemma 4 replaces real image sentinel with <|image|>, escapes user <|image|>, and ends thinking prompt with <|turn>model\\n");
+
+  ChatMessage a1;
+  a1.role = "assistant";
+  a1.reasoning_content = "I will check Seoul weather.";
+  a1.tool_calls = {{"call_1", "get_weather", R"({"unit":"celsius","city":"Seoul"})"}};
+  ChatMessage tr1;
+  tr1.role = "tool";
+  tr1.tool_call_id = "call_1";
+  tr1.content = R"({"temp_c": 22, "condition": "sunny"})";
+
+  const std::string p_t2 = format_chat_messages(axd::model::Family::Gemma4, {sys_m, u1, a1, tr1}, opts);
+  const std::string expected_t2_suffix =
+      "<|channel>thought\nI will check Seoul weather.\n<channel|>"
+      "<|tool_call>call:get_weather{city:<|\"|>Seoul<|\"|>,unit:<|\"|>celsius<|\"|>}<tool_call|>"
+      "<|tool_response>response:get_weather{condition:<|\"|>sunny<|\"|>,temp_c:22}<tool_response|>";
+  AXD_EXPECT(p_t2 == p_t1 + expected_t2_suffix,
+             "Gemma 4 active tool loop preserves 100% exact KV prefix and keeps tool_response inside same model turn");
+
+  ChatMessage a2;
+  a2.role = "assistant";
+  a2.reasoning_content = "Now log it in SQL.";
+  a2.tool_calls = {{"call_2", "run_sql", R"({"query":"SELECT 1","limit":1})"}};
+  ChatMessage tr2;
+  tr2.role = "tool";
+  tr2.tool_call_id = "call_2";
+  tr2.content = "OK";
+  const std::string p_t3 = format_chat_messages(axd::model::Family::Gemma4, {sys_m, u1, a1, tr1, a2, tr2}, opts);
+  AXD_EXPECT(p_t3.starts_with(p_t2 + "<|channel>thought\nNow log it in SQL.\n<channel|><|tool_call>call:run_sql{") &&
+                 p_t3.ends_with("<|tool_response>response:run_sql{value:<|\"|>OK<|\"|>}<tool_response|>"),
+             "Gemma 4 multi-step tool loop suppresses duplicate <|turn>model\\n and formats scalar tool response as {value:...}");
+
+  const std::string tricky_call =
+      "call:run_sql{query:<|\"|>SELECT * FROM users WHERE name = \"김철수\\n박\" AND x > 1<|\"|>,"
+      "limit:5,opts:{dry_run:false,ratio:1.25e-1,tags:[<|\"|>prod<|\"|>,<|\"|>v2<|\"|>],note:null}}";
+  const auto parsed = parse_gemma4_tool_calls(tricky_call);
+  AXD_EXPECT(parsed.size() == 1 && parsed[0].name == "run_sql", "parse_gemma4_tool_calls parses complex nested call");
+  if (!parsed.empty()) {
+    const auto args = JsonValue::parse(parsed[0].arguments);
+    AXD_EXPECT(args.find("query")->as_string() == "SELECT * FROM users WHERE name = \"김철수\\n박\" AND x > 1",
+               "parse_gemma4_tool_calls preserves embedded double-quotes, backslashes, and Hangul verbatim");
+    AXD_EXPECT(args.find("limit")->is_int && args.find("limit")->as_int64() == 5, "Integer argument parsed accurately");
+    const auto* op = args.find("opts");
+    AXD_EXPECT(op && op->is_object() && op->find("dry_run")->as_bool(true) == false &&
+                   std::fabs(op->find("ratio")->as_double() - 0.125) < 1e-6 &&
+                   op->find("tags")->is_array() && op->find("tags")->arr.size() == 2 &&
+                   op->find("note")->is_null(),
+               "Nested object, float, array, boolean, and null arguments parsed accurately");
+  }
+  AXD_EXPECT(parse_gemma4_tool_calls("call:get_weather{}").size() == 1 &&
+                 parse_gemma4_tool_calls("call:get_weather{}")[0].arguments == "{}",
+             "Empty argument object {} parses cleanly");
+  AXD_EXPECT(parse_gemma4_tool_calls("call:run_sql{query:<|\"|>unterminated").empty(),
+             "Truncated <|\"|> string rejected cleanly");
+  AXD_EXPECT(parse_gemma4_tool_calls("call:run_sql{limit:5").empty(),
+             "Truncated missing closing brace rejected cleanly");
+  AXD_EXPECT(parse_gemma4_tool_calls(R"({"name":"get_weather","arguments":{"city":"Busan"}})").size() == 1,
+             "JSON tool call fallback inside Gemma 4 <|tool_call> works");
+
+  axd::tok::VocabConfig vc;
+  vc.model = "llama";
+  vc.tokens = {
+      "<pad>", "<eos>", "<bos>", "<unk>",
+      "<|channel>", "<channel|>", "<|tool_call>", "<tool_call|>",
+      "<|tool_response>", "<tool_response|>", "<|\"|>", "<turn|>",
+      "thought\n", "Plan 1", "call:get_weather{city:", "Seoul", "}",
+      "hallucinated", "Plan 2", "Final answer."
+  };
+  vc.scores.assign(vc.tokens.size(), -1.0f);
+  vc.types.assign(vc.tokens.size(), 1);
+  for (int i = 0; i <= 11; ++i) vc.types[static_cast<size_t>(i)] = 3;
+  vc.bos_id = 2;
+  vc.eos_id = 1;
+  vc.add_bos = false;
+  axd::tok::Tokenizer g4tok(vc);
+
+  axd::model::DenseModelSpec g4sp;
+  g4sp.family = axd::model::Family::Gemma4;
+  const auto g4_eos = collect_model_extra_eos(g4sp, g4tok);
+  AXD_EXPECT(std::find(g4_eos.begin(), g4_eos.end(), 11) != g4_eos.end() &&
+                 std::find(g4_eos.begin(), g4_eos.end(), 8) != g4_eos.end(),
+             "Gemma 4 collect_model_extra_eos registers both <turn|> and <|tool_response>");
+
+  Gemma4ControlTokens ctrl;
+  ctrl.channel_open_id = 4;
+  ctrl.channel_close_id = 5;
+  ctrl.tool_call_open_id = 6;
+  ctrl.tool_call_close_id = 7;
+  ctrl.tool_resp_open_id = 8;
+  ctrl.tool_resp_close_id = 9;
+  ctrl.quote_escape_id = 10;
+
+  {
+    Gemma4OutputStreamParser parser(&g4tok, ctrl, true, false, {weather_tool, sql_tool}, true);
+    const std::vector<int32_t> seq = {
+        4, 12, 13, 5,
+        6, 14, 10, 15, 10, 16, 7,
+        8, 17, 9,
+        4, 12, 18, 5,
+        19
+    };
+    std::string all_r, all_c;
+    std::vector<ToolCall> all_tc;
+    for (int32_t id : seq) {
+      MuseParsedChunk ch;
+      parser.push_token(id, ch);
+      all_r += ch.reasoning_delta;
+      all_c += ch.content_delta;
+      all_tc.insert(all_tc.end(), ch.tool_calls.begin(), ch.tool_calls.end());
+    }
+    MuseParsedChunk fin;
+    parser.finish(fin);
+    all_r += fin.reasoning_delta;
+    all_c += fin.content_delta;
+    all_tc.insert(all_tc.end(), fin.tool_calls.begin(), fin.tool_calls.end());
+
+    AXD_EXPECT(all_r == "Plan 1\n\nPlan 2", "Gemma4OutputStreamParser captures multiple thought blocks cleanly");
+    AXD_EXPECT(all_c == "Final answer.", "ZERO thought, tool_call, or hallucinated tool_response leaks into content");
+    AXD_EXPECT(all_tc.size() == 1 && all_tc[0].name == "get_weather" &&
+                   JsonValue::parse(all_tc[0].arguments).find("city")->as_string() == "Seoul",
+               "Special token <|\"|> preserved through push_token() and parsed into valid JSON arguments");
+  }
+
+  {
+    Gemma4OutputStreamParser parser(
+        nullptr, {}, true, false, {weather_tool, sql_tool}, true, ToolChoiceMode::Named, "get_weather", false);
+    const std::string raw =
+        "<|channel>thought\nStep 1<channel|>\n"
+        "<|tool_call>call:run_sql{query:<|\"|>SELECT 1<|\"|>}<tool_call|>"
+        "<|tool_call>call:get_weather{city:<|\"|>Busan<|\"|>}<tool_call|>"
+        "<|tool_call>call:get_weather{city:<|\"|>Second<|\"|>}<tool_call|>"
+        "<|tool_call>call:get_weather{city:<|\"|>Trunc";
+    std::string r, c;
+    std::vector<ToolCall> tcs;
+    for (size_t i = 0; i < raw.size(); ++i) {
+      MuseParsedChunk ch;
+      parser.push_text(std::string_view(raw).substr(i, 1), ch);
+      r += ch.reasoning_delta;
+      c += ch.content_delta;
+      tcs.insert(tcs.end(), ch.tool_calls.begin(), ch.tool_calls.end());
+    }
+    MuseParsedChunk fin;
+    parser.finish(fin);
+    r += fin.reasoning_delta;
+    c += fin.content_delta;
+    tcs.insert(tcs.end(), fin.tool_calls.begin(), fin.tool_calls.end());
+    AXD_EXPECT(r == "Step 1" && c.empty() && tcs.size() == 1 && tcs[0].name == "get_weather" &&
+                   JsonValue::parse(tcs[0].arguments).find("city")->as_string() == "Busan",
+               "1-byte Gemma4OutputStreamParser enforces Named tool_choice, parallel=false, 0% leak, and truncation discard");
+  }
+
+  // Default max_tokens = 4096 + AXD_DEFAULT_MAX_TOKENS override & clamp
+  {
+    auto save_env = [](const char* k) -> std::string {
+      const char* s = std::getenv(k);
+      return s ? std::string(s) : std::string();
+    };
+    const std::string sv_axd = save_env("AXD_DEFAULT_MAX_TOKENS");
+    const std::string sv_bxd = save_env("BXD_DEFAULT_MAX_TOKENS");
+    const std::string sv_vxd = save_env("VXD_DEFAULT_MAX_TOKENS");
+    set_test_env_var("AXD_DEFAULT_MAX_TOKENS", nullptr);
+    set_test_env_var("BXD_DEFAULT_MAX_TOKENS", nullptr);
+    set_test_env_var("VXD_DEFAULT_MAX_TOKENS", nullptr);
+    AXD_EXPECT(resolve_default_max_tokens() == 4096, "Default max_tokens is 4096 when unset");
+    set_test_env_var("AXD_DEFAULT_MAX_TOKENS", "8192");
+    AXD_EXPECT(resolve_default_max_tokens() == 8192, "AXD_DEFAULT_MAX_TOKENS overrides default max_tokens");
+    set_test_env_var("AXD_DEFAULT_MAX_TOKENS", "invalid");
+    AXD_EXPECT(resolve_default_max_tokens() == 4096, "Invalid AXD_DEFAULT_MAX_TOKENS falls back to 4096");
+    set_test_env_var("AXD_DEFAULT_MAX_TOKENS", "99999999");
+    AXD_EXPECT(resolve_default_max_tokens() == 1048576, "Huge AXD_DEFAULT_MAX_TOKENS clamps cleanly at 1048576");
+    set_test_env_var("AXD_DEFAULT_MAX_TOKENS", sv_axd.empty() ? nullptr : sv_axd.c_str());
+    set_test_env_var("BXD_DEFAULT_MAX_TOKENS", sv_bxd.empty() ? nullptr : sv_bxd.c_str());
+    set_test_env_var("VXD_DEFAULT_MAX_TOKENS", sv_vxd.empty() ? nullptr : sv_vxd.c_str());
+  }
+
+  std::printf(" [PASS] v0.7.5 Gemma 4 Native Chat Template (<|think|>, <|tool>, Loop), Parser, 0%%-Leak Streamer & Default max_tokens\n");
+}
+
+void test_v075_m32_spectree_dflash_unbiased_and_mm_chunking() {
+  // 1) Gemma 4 multimodal span chunking, DecodeGraphKey isolation, & 1,089-token SWA=1024 exact mask
+  {
+    std::vector<float> dummy_emb(2048 * 4, 0.25f);
+    const axd::engine::MultimodalEmbedSpan sp_266{6, 266, dummy_emb.data(), 4, 266 * 4};
+    bool threw_oversized = false;
+    try {
+      axd::engine::validate_prefill_mm_spans(
+          axd::model::Family::Gemma4, 4, 273, /*pf_chunk_cap=*/256,
+          std::span<const axd::engine::MultimodalEmbedSpan>(&sp_266, 1));
+    } catch (const std::exception&) {
+      threw_oversized = true;
+    }
+    AXD_EXPECT(threw_oversized, "Gemma 4 validate_prefill_mm_spans rejects image span > pf_chunk_cap cleanly");
+
+    const axd::engine::MultimodalEmbedSpan sp_cross512{301, 266, dummy_emb.data(), 4, 266 * 4};
+    const size_t c0_512 = axd::engine::plan_prefill_chunk_size(
+        axd::model::Family::Gemma4, 0, 568, 0, /*pf_chunk_cap=*/512, /*l2_adaptive=*/false,
+        std::span<const axd::engine::MultimodalEmbedSpan>(&sp_cross512, 1));
+    const size_t c1_512 = axd::engine::plan_prefill_chunk_size(
+        axd::model::Family::Gemma4, c0_512, 568, static_cast<int>(c0_512), /*pf_chunk_cap=*/512, /*l2_adaptive=*/false,
+        std::span<const axd::engine::MultimodalEmbedSpan>(&sp_cross512, 1));
+    AXD_EXPECT(c0_512 == 301 && c1_512 == 267,
+               "Gemma 4 pf_chunk_cap=512 trims preceding text chunk and keeps 266-token image unsplit");
+
+    const axd::engine::MultimodalEmbedSpan sp_1089{6, 1089, dummy_emb.data(), 4, 1089 * 4};
+    axd::engine::validate_prefill_mm_spans(
+        axd::model::Family::Gemma4, 4, 1096, /*pf_chunk_cap=*/2048,
+        std::span<const axd::engine::MultimodalEmbedSpan>(&sp_1089, 1));
+    const size_t c0_big = axd::engine::plan_prefill_chunk_size(
+        axd::model::Family::Gemma4, 0, 1096, 0, /*pf_chunk_cap=*/2048, /*l2_adaptive=*/true,
+        std::span<const axd::engine::MultimodalEmbedSpan>(&sp_1089, 1));
+    const size_t c1_big = axd::engine::plan_prefill_chunk_size(
+        axd::model::Family::Gemma4, c0_big, 1096, static_cast<int>(c0_big), /*pf_chunk_cap=*/2048, /*l2_adaptive=*/true,
+        std::span<const axd::engine::MultimodalEmbedSpan>(&sp_1089, 1));
+    AXD_EXPECT(c0_big == 6 && c1_big == 1090,
+               "l2_adaptive_pf_chunk promotes step_cap 1024->2048 at image boundary to keep 1,089-tok image intact");
+
+    AXD_EXPECT(!axd::engine::can_use_full_vram_decode_graph(false, true, false, false, 5, true),
+               "Intermediate prefill chunk (skip_lm_head=true) never enters decode CUDA Graph cache");
+    AXD_EXPECT(axd::engine::can_use_full_vram_decode_graph(false, false, false, false, 5, true),
+               "Final Full-VRAM M<=32 step (skip_lm_head=false) remains eligible for CUDA Graph capture");
+    const auto k_inter = axd::engine::make_decode_graph_key(
+        5, false, false, false, true, false, false, false, false, 0, true, false);
+    const auto k_final = axd::engine::make_decode_graph_key(
+        5, false, false, false, true, false, false, false, false, 0, false, false);
+    const auto k_vbid = axd::engine::make_decode_graph_key(
+        5, false, false, false, true, false, false, false, false, 0, false, true);
+    AXD_EXPECT(!(k_inter == k_final) && !(k_final == k_vbid),
+               "DecodeGraphKey distinguishes skip_lm_head and has_vision_bidir");
+
+    constexpr int kSeq = 1096;
+    constexpr int kWin = 1024;
+    std::vector<int> vbid(kSeq, -1);
+    for (int i = 6; i < 6 + 1089; ++i) vbid[static_cast<size_t>(i)] = 0;
+    int mask_mismatches = 0;
+    for (int pq = 0; pq < kSeq; ++pq) {
+      const int mp = std::max(0, pq - kWin + 1);
+      int cta_end = std::min(kSeq, pq + 1);
+      if (vbid[static_cast<size_t>(pq)] >= 0) {
+        const int win_end = std::min(kSeq, pq + kWin);
+        while (cta_end < win_end && vbid[static_cast<size_t>(cta_end)] == vbid[static_cast<size_t>(pq)]) ++cta_end;
+      }
+      for (int t = 0; t < kSeq; ++t) {
+        const bool got = axd::model::gemma4_flash_prefill_mask_allows(
+            t, pq, mp, cta_end, vbid[static_cast<size_t>(pq)], vbid[static_cast<size_t>(t)], true, kWin);
+        const bool same_img = (vbid[static_cast<size_t>(pq)] >= 0 && vbid[static_cast<size_t>(pq)] == vbid[static_cast<size_t>(t)]);
+        const bool in_swa = (t > pq - kWin) && (t < pq + kWin);
+        const bool expected = in_swa && ((t <= pq) || same_img);
+        if (got != expected) ++mask_mismatches;
+      }
+    }
+    AXD_EXPECT(mask_mismatches == 0,
+               "Gemma 4 1,089-tok image SWA=1024 mask matches AND(sliding_window, OR(causal, blockwise)) across 1,201,216 pairs");
+  }
+
+#if defined(AXD_HAVE_CUDA)
+  // 2) M=32 SpecTree structural invariants + DFlash-1 T=1.0 unbiasedness (160K trials)
+  static_assert(axd::engine::kMaxSpecWindow == 32, "kMaxSpecWindow must be 32");
+  static_assert(axd::spec::DFlashProposal::kMaxDraft == 31, "DFlashProposal::kMaxDraft must be 31");
+  static_assert(sizeof(axd::spec::DFlashProposal) <= 4096, "DFlashProposal D2H payload must fit in 4 KiB page");
+  {
+    constexpr int V = 8;
+    constexpr int kTopK = 2;
+    const float temp = 1.0f;
+    float logits[3 * V];
+    for (float& v : logits) v = -30.0f;
+    logits[0 * V + 1] = std::log(0.57f);
+    logits[0 * V + 2] = std::log(0.43f);
+    logits[1 * V + 3] = std::log(0.90f);
+    logits[1 * V + 4] = std::log(0.10f);
+    logits[2 * V + 5] = 0.0f;
+
+    const int32_t sparse_ids[2 * kTopK] = {1, 2, 3, 4};
+    const float sparse_probs[2 * kTopK] = {0.57f, 0.43f, 0.90f, 0.10f};
+    const float u0_pos0 = std::log(0.57f), u1_pos0 = std::log(0.43f);
+    const float u0_pos1 = std::log(0.90f), u1_pos1 = std::log(0.10f);
+    const float mass0 = 1.00f, mass1 = 0.20f;
+    const float p_best0 = 0.57f, p_best1 = 0.20f * 0.90f;
+
+    std::mt19937_64 rng(20261222ULL);
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
+    const int trials = 160000;
+    int tok1_hits = 0;
+    int tok2_is_3 = 0;
+    bool all_chains_unpruned = true;
+
+    axd::engine::TreeWindow tree;
+    std::vector<axd::spec::JsonGrammarState> node_states;
+    std::vector<int32_t> node_stoch;
+    std::vector<int32_t> acc;
+
+    for (int t = 0; t < trials; ++t) {
+      const int c0 = (u01(rng) < 0.57) ? 0 : 1;
+      const int c1 = (u01(rng) < 0.90) ? 0 : 1;
+
+      axd::spec::DFlashProposal prop{};
+      for (int i = 0; i < axd::spec::DFlashProposal::kRootTopK; ++i) prop.root_rank_tok[i] = -1;
+      for (int i = 0; i < axd::spec::DFlashProposal::kStep1TopK; ++i) prop.step1_rank_tok[i] = -1;
+      for (int i = 0; i < axd::spec::DFlashProposal::kStep2TopK; ++i) prop.step2_rank_tok[i] = -1;
+      for (int i = 0; i < axd::spec::DFlashProposal::kStep3TopK; ++i) prop.step3_rank_tok[i] = -1;
+      for (int i = 0; i < axd::spec::DFlashProposal::kMaxDraft; ++i) {
+        prop.alt_tok[i] = -1;
+        prop.alt_cont1[i] = -1;
+        prop.alt_cont2[i] = -1;
+      }
+      prop.n_draft = 2;
+
+      const float u_c0 = (c0 == 0) ? u0_pos0 : u1_pos0;
+      const float u_s0 = (c0 == 0) ? u1_pos0 : u0_pos0;
+      prop.toks[0] = sparse_ids[c0];
+      prop.probs[0] = std::max(p_best0 * std::exp(u_c0 - u0_pos0), std::min(mass0, 0.85f * mass0));
+      prop.alt_tok[0] = sparse_ids[1 - c0];
+      prop.alt_prob[0] = p_best0 * std::exp(u_s0 - u0_pos0);
+      prop.root_rank_tok[0] = prop.toks[0];
+      prop.root_rank_prob[0] = prop.probs[0];
+      prop.root_rank_tok[1] = prop.alt_tok[0];
+      prop.root_rank_prob[1] = prop.alt_prob[0];
+
+      const float u_c1 = (c1 == 0) ? u0_pos1 : u1_pos1;
+      const float u_s1 = (c1 == 0) ? u1_pos1 : u0_pos1;
+      prop.toks[1] = sparse_ids[2 + c1];
+      prop.probs[1] = std::max(p_best1 * std::exp(u_c1 - u0_pos1), std::min(mass1, 0.85f * mass1));
+      prop.alt_tok[1] = sparse_ids[2 + (1 - c1)];
+      prop.alt_prob[1] = p_best1 * std::exp(u_s1 - u0_pos1);
+      prop.step1_rank_tok[0] = prop.toks[1];
+      prop.step1_rank_prob[0] = prop.probs[1];
+      prop.step1_rank_tok[1] = prop.alt_tok[1];
+      prop.step1_rank_prob[1] = prop.alt_prob[1];
+
+      axd::spec::DFlashTreeBuildInput tbi;
+      tbi.cur_tok = 0;
+      tbi.win_budget = 3;
+      tbi.greedy = false;
+      tbi.force_full_chain = false;
+      tbi.dms = 1.0;
+
+      int prim_len = 0, er_leaf = -1, er_step = -1;
+      axd::spec::build_dflash_verification_tree(
+          prop, tbi, [](int32_t) { return false; }, [](int) { return 1.0; },
+          tree, node_states, node_stoch, prim_len, er_leaf, er_step);
+      if (prim_len != 2 || tree.tokens.size() != 3 || node_stoch[1] != 0 || node_stoch[2] != 1) {
+        all_chains_unpruned = false;
+      }
+
+      float step_logits[3 * V];
+      std::memcpy(step_logits, logits, sizeof(logits));
+      if (tree.tokens[1] != 1) {
+        for (int v = 0; v < V; ++v) step_logits[1 * V + v] = -30.0f;
+        step_logits[1 * V + 6] = 0.0f;
+      }
+
+      int32_t bonus = -1;
+      axd::spec::verify_specinfer_tree_sample(
+          tree, step_logits, V, temp, node_stoch.data(),
+          sparse_ids, sparse_probs, kTopK, nullptr,
+          er_leaf, er_step, 10, [](int32_t) { return false; }, rng, acc, bonus);
+
+      const int32_t out1 = (acc.size() >= 2) ? tree.tokens[static_cast<size_t>(acc[1])] : bonus;
+      if (out1 == 1 && acc.size() >= 2 && acc[1] == 1) {
+        ++tok1_hits;
+        const int32_t out2 = (acc.size() >= 3) ? tree.tokens[static_cast<size_t>(acc[2])] : bonus;
+        if (out2 == 3) ++tok2_is_3;
+      }
+    }
+
+    const double emp_p3 = (tok1_hits > 0) ? (static_cast<double>(tok2_is_3) / tok1_hits) : 0.0;
+    AXD_EXPECT(all_chains_unpruned && tok1_hits > 80000 && std::fabs(emp_p3 - 0.90) < 0.007,
+               "DFlash-1 T=1.0 dynamic tree builder preserves unpruned chain & exact 0.90 target probability");
+    std::printf(" [PASS] v0.7.5 DFlash-1 T=1.0 Unbiasedness (160K trials: emp_P(3|1)=%.4f vs 0.9000, unpruned=%d)\n",
+                emp_p3, all_chains_unpruned ? 1 : 0);
+  }
+
+  // 3) Live GPU CUDA Graph Key Isolation & Gemma 4 Layer-0 Bidirectional Image SWA (M=10 < 16)
+  int n_cuda_dev = 0;
+  if (cudaGetDeviceCount(&n_cuda_dev) == cudaSuccess && n_cuda_dev > 0) {
+    const char* prev_mb = std::getenv("AXD_MAX_BATCH");
+    const char* prev_ng = std::getenv("AXD_DISABLE_CUDA_GRAPH");
+    const std::string saved_mb = prev_mb ? std::string(prev_mb) : std::string();
+    const std::string saved_ng = prev_ng ? std::string(prev_ng) : std::string();
+
+    const auto syn = axd::ref::make_synthetic_gemma4_fitq(
+        2, 256, 512, 64, static_cast<uint32_t>(vx::GgmlType::FITQ_T4), /*swa_window=*/64, /*use_gpu_encoder=*/false);
+    axd::plan::PlanOptions po;
+    po.max_context = 512;
+    po.spec_window_m = 16;
+    po.kv_fp8_or_q8 = true;
+    const auto full_plan = axd::plan::build_split_plan(syn.spec, axd::plan::make_preset_card("rtx3090-24g"), po);
+
+    axd::engine::EngineConfig ecfg;
+    ecfg.device = 0;
+    ecfg.max_context = 512;
+
+    set_test_env_var("AXD_MAX_BATCH", "256");
+    set_test_env_var("AXD_DISABLE_CUDA_GRAPH", "1");
+    axd::engine::HybridDenseEngine eng_nograph(syn, full_plan, ecfg);
+
+    set_test_env_var("AXD_DISABLE_CUDA_GRAPH", nullptr);
+    axd::engine::HybridDenseEngine eng_graph(syn, full_plan, ecfg);
+
+    set_test_env_var("AXD_MAX_BATCH", saved_mb.empty() ? nullptr : saved_mb.c_str());
+    set_test_env_var("AXD_DISABLE_CUDA_GRAPH", saved_ng.empty() ? nullptr : saved_ng.c_str());
+
+    (void)cudaGetLastError();
+    const int32_t probe_toks[2] = {1, 2};
+    (void)eng_nograph.prefill(probe_toks, nullptr);
+    const cudaError_t probe_err = cudaGetLastError();
+    if (probe_err == cudaErrorNoKernelImageForDevice || probe_err == cudaErrorInvalidDeviceFunction) {
+      std::printf(" [SKIP] Live GPU kernel subtest skipped (no compatible kernel image for local device)\n");
+    } else {
+      AXD_EXPECT(probe_err == cudaSuccess, "Live GPU synthetic Gemma 4 prefill probe succeeded");
+
+      std::vector<int32_t> mm_prompt(5 + 252 + 1, 7);
+      for (int i = 0; i < 5; ++i) mm_prompt[static_cast<size_t>(i)] = 10 + i;
+      std::vector<float> img_emb(252 * 256, 0.05f);
+      for (size_t i = 0; i < img_emb.size(); ++i) {
+        img_emb[i] = 0.08f * std::sin(0.013f * static_cast<float>(i));
+      }
+      const axd::engine::MultimodalEmbedSpan mm_sp{5, 252, img_emb.data(), 256, img_emb.size()};
+      for (int rep = 0; rep < 2; ++rep) {
+        eng_nograph.reset_kv();
+        eng_graph.reset_kv();
+        const int32_t t_ng = eng_nograph.prefill(
+            mm_prompt, nullptr, std::span<const axd::engine::MultimodalEmbedSpan>(&mm_sp, 1));
+        const int32_t t_gr = eng_graph.prefill(
+            mm_prompt, nullptr, std::span<const axd::engine::MultimodalEmbedSpan>(&mm_sp, 1));
+        AXD_EXPECT(t_gr == t_ng, "Gemma 4 chunked multimodal prefill matches AXD_DISABLE_CUDA_GRAPH=1");
+      }
+
+      const int32_t txt_a[5] = {2, 19, 31, 44, 53};
+      const int32_t txt_b[5] = {61, 14, 27, 8, 39};
+      eng_nograph.reset_kv();
+      const int32_t ref_a = eng_nograph.prefill(txt_a, nullptr);
+      eng_nograph.reset_kv();
+      const int32_t ref_b = eng_nograph.prefill(txt_b, nullptr);
+
+      bool graph_matches_all = true;
+      for (int rep = 0; rep < 3; ++rep) {
+        eng_graph.reset_kv();
+        if (eng_graph.prefill(txt_a, nullptr) != ref_a) graph_matches_all = false;
+        eng_graph.reset_kv();
+        if (eng_graph.prefill(txt_b, nullptr) != ref_b) graph_matches_all = false;
+      }
+      AXD_EXPECT(graph_matches_all,
+                 "5-token final prefill never collides with 5-token skip_lm_head intermediate prefill CUDA Graph");
+
+      const int32_t tap_l0[1] = {0};
+      std::vector<uint16_t> tap_a(10 * 256, 0), tap_b(10 * 256, 0);
+      eng_nograph.configure_target_taps(tap_l0, [&](const uint16_t* d_taps, int, int cnt) {
+        (void)cudaMemcpy(tap_a.data(), d_taps, static_cast<size_t>(cnt) * 256 * sizeof(uint16_t), cudaMemcpyDeviceToHost);
+      });
+      const int32_t short_mm[10] = {3, 4, 9, 9, 9, 9, 9, 9, 5, 6};
+      std::vector<float> short_img_a(6 * 256, 0.0f);
+      for (size_t i = 0; i < short_img_a.size(); ++i) short_img_a[i] = 0.15f * std::cos(0.03f * static_cast<float>(i));
+      std::vector<float> short_img_b = short_img_a;
+      for (int d = 0; d < 256; ++d) short_img_b[5 * 256 + d] = -0.35f * std::sin(0.07f * static_cast<float>(d) + 1.0f);
+
+      const axd::engine::MultimodalEmbedSpan sp_a{2, 6, short_img_a.data(), 256, short_img_a.size()};
+      const axd::engine::MultimodalEmbedSpan sp_b{2, 6, short_img_b.data(), 256, short_img_b.size()};
+      eng_nograph.reset_kv();
+      (void)eng_nograph.prefill(short_mm, nullptr, std::span<const axd::engine::MultimodalEmbedSpan>(&sp_a, 1));
+
+      eng_nograph.configure_target_taps(tap_l0, [&](const uint16_t* d_taps, int, int cnt) {
+        (void)cudaMemcpy(tap_b.data(), d_taps, static_cast<size_t>(cnt) * 256 * sizeof(uint16_t), cudaMemcpyDeviceToHost);
+      });
+      eng_nograph.reset_kv();
+      (void)eng_nograph.prefill(short_mm, nullptr, std::span<const axd::engine::MultimodalEmbedSpan>(&sp_b, 1));
+      eng_nograph.configure_target_taps(tap_l0, {});
+
+      int diff_text_pos1 = 0;
+      int diff_img_pos2 = 0;
+      for (int d = 0; d < 256; ++d) {
+        if (tap_a[1 * 256 + d] != tap_b[1 * 256 + d]) ++diff_text_pos1;
+        if (tap_a[2 * 256 + d] != tap_b[2 * 256 + d]) ++diff_img_pos2;
+      }
+      AXD_EXPECT(diff_text_pos1 == 0 && diff_img_pos2 > 32,
+                 "Gemma 4 Layer-0 SWA attends bidirectionally inside image span [2,8) (even M<16) while keeping text pos 1 causal");
+      std::printf(" [PASS] v0.7.5 Live GPU CUDA Graph Isolation & Gemma 4 Bidir Image SWA (text_diff=%d, img0_diff=%d/256)\n",
+                  diff_text_pos1, diff_img_pos2);
+    }
+  }
+#endif
+
+  std::printf(" [PASS] v0.7.5 M=32 SpecTree, Gemma 4 Multimodal Chunking/SWA-1089 Mask & DFlash T>0 Unbiasedness\n");
+}
+
 }  // namespace
 
 int main() {
@@ -2179,6 +3189,9 @@ int main() {
     test_universal_ggml_kquant_dequant();
     test_universal_rope_templates_and_think_parser();
     test_v070_commercial_features();
+    test_v075_all28_ggml_mxfp4_and_rope_freqs();
+    test_v075_gemma4_chat_thinking_tools_and_defaults();
+    test_v075_m32_spectree_dflash_unbiased_and_mm_chunking();
 #if defined(AXD_HAVE_CUDA)
     test_specinfer_multibranch_unbiasedness();
     test_adaptive_relax_recycling_and_grammar_jump();

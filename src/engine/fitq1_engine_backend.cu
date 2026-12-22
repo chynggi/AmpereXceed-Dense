@@ -1251,17 +1251,21 @@ class Fitq1EngineBackend final : public EngineBackend {
     // Dynamic `max_batch` sizing using TRUE physical free VRAM (NVML on WDDM -> zero silent PCIe paging!).
     // On Full-VRAM multi-slot servers (`24GB+`), auto-scale batched prefill chunk up to `1024` tokens to halve
     // weight-read passes on simultaneous multi-request bursts (automatically halved if VRAM headroom is tight).
-    max_batch_ = (!any_offload_ && max_slots_ > 1) ? std::max(kPrefillChunkSize, 1024) : kPrefillChunkSize;
+    max_batch_ = (!any_offload_ && (max_slots_ > 1 || spec_.family == model::Family::Gemma4))
+                     ? std::max(kPrefillChunkSize, 1024)
+                     : kPrefillChunkSize;
     {
       const char* mb_env = std::getenv("AXD_MAX_BATCH");
       if (!mb_env || !*mb_env) mb_env = std::getenv("BXD_MAX_BATCH");
       if (!mb_env || !*mb_env) mb_env = std::getenv("VXD_MAX_BATCH");
+      int env_req = 0;
       if (mb_env && *mb_env) {
         char* endp = nullptr;
         const long parsed = std::strtol(mb_env, &endp, 10);
         if (endp != mb_env && parsed > 0) {
           const int clamped = static_cast<int>(std::clamp<long>(parsed, 64l, 4096l));
-          max_batch_ = std::min(max_batch_, std::max(64, (clamped / 64) * 64));
+          env_req = std::max(64, (clamped / 64) * 64);
+          max_batch_ = env_req;
         }
       }
       size_t free_vram_now = 0, total_vram_now = 0;
@@ -1276,6 +1280,10 @@ class Fitq1EngineBackend final : public EngineBackend {
              static_cast<size_t>(max_kv_dim_) * 2 +
              static_cast<size_t>(std::max(128, max_ffn_slice)) * 2) * sizeof(float) +
             static_cast<size_t>(std::max({spec_.n_embd, max_q_dim_, max_ffn_slice})) * 2;
+        if (env_req == 0 && !any_offload_ && spec_.family == model::Family::Gemma4 &&
+            free_vram_now > min_headroom + static_cast<size_t>(2048) * per_tok_bytes + (512ull << 20)) {
+          max_batch_ = std::max(max_batch_, 2048);
+        }
         if (plan_.hw.is_wddm && free_vram_now < (1400ull << 20) && max_batch_ > 256) {
           max_batch_ = 256;
         }
@@ -1286,6 +1294,7 @@ class Fitq1EngineBackend final : public EngineBackend {
         }
       }
     }
+    stats_.max_batch = max_batch_;
 
     bool any_attn_gate = false;
     for (int l = stage_.l_begin; l < stage_.l_end; ++l) {
@@ -1392,6 +1401,10 @@ class Fitq1EngineBackend final : public EngineBackend {
     }
 
     AXD_F1_CK(cudaMalloc(&d_positions_, mb * sizeof(int32_t)));
+    if (spec_.family == model::Family::Gemma4) {
+      AXD_F1_CK(cudaMalloc(&d_vision_block_id_, mb * sizeof(int32_t)));
+      h_vision_block_id_.resize(mb, -1);
+    }
     const size_t slot_buf_cap = std::max(bcap, mb);
     AXD_F1_CK(cudaMalloc(&d_slots_swa_, slot_buf_cap * sizeof(int32_t)));
     AXD_F1_CK(cudaMalloc(&d_slots_glob_, slot_buf_cap * sizeof(int32_t)));
@@ -1562,6 +1575,7 @@ class Fitq1EngineBackend final : public EngineBackend {
     gpu_sampler_.free_all();
     cf(d_kv_commit_descs_);
     cf(d_positions_); cf(d_slots_swa_); cf(d_slots_glob_); cf(d_tree_mask_);
+    cf(d_vision_block_id_); h_vision_block_id_.clear();
     cf(d_batch_seqs_swa_); cf(d_batch_seqs_glob_); cf(d_tok_seq_id_);
     cf(d_batch_commit_src_swa_); cf(d_batch_commit_dst_swa_);
     cf(d_batch_commit_src_glob_); cf(d_batch_commit_dst_glob_);
@@ -1834,11 +1848,13 @@ class Fitq1EngineBackend final : public EngineBackend {
   }
 
   void configure_target_taps(std::span<const int32_t> layer_ids,
-                             PrefillTapCallback on_prefill_chunk) override {
+                             PrefillTapCallback on_prefill_chunk,
+                             int min_prefill_tap_pos = 0) override {
     AXD_F1_CK(cudaSetDevice(cfg_.device));
     const bool same = (layer_ids.size() == tap_layer_ids_.size()) &&
                       std::equal(layer_ids.begin(), layer_ids.end(), tap_layer_ids_.begin());
     on_prefill_tap_chunk_ = std::move(on_prefill_chunk);
+    prefill_tap_min_pos_ = std::max(0, min_prefill_tap_pos);
     if (same && (layer_ids.empty() || d_tap_bf16_ != nullptr)) return;
     invalidate_cuda_graphs();
     tap_layer_ids_.assign(layer_ids.begin(), layer_ids.end());
@@ -1929,24 +1945,8 @@ class Fitq1EngineBackend final : public EngineBackend {
       vx::fail("Fitq1EngineBackend::prefill_slot: prompt length {} + seq_len {} exceeds max_context {}",
                prompt_tokens.size(), cur_seq, cfg_.max_context);
     }
-    for (const auto& sp : mm_spans) {
-      if (sp.num_tokens <= 0) continue;
-      if (!sp.embeds_f32) vx::fail("Fitq1EngineBackend::prefill_slot: null multimodal embeds_f32 span");
-      if (sp.hidden_size > 0 && sp.hidden_size != spec_.n_embd) {
-        vx::fail("Fitq1EngineBackend::prefill_slot: vision hidden_size {} != target n_embd {}",
-                 sp.hidden_size, spec_.n_embd);
-      }
-      const size_t need_elems = static_cast<size_t>(sp.num_tokens) * static_cast<size_t>(spec_.n_embd);
-      if (sp.num_elems > 0 && sp.num_elems < need_elems) {
-        vx::fail("Fitq1EngineBackend::prefill_slot: multimodal embeds buffer too small ({} < {})",
-                 sp.num_elems, need_elems);
-      }
-      if (sp.token_offset < 0 ||
-          static_cast<size_t>(sp.token_offset) + static_cast<size_t>(sp.num_tokens) > prompt_tokens.size()) {
-        vx::fail("Fitq1EngineBackend::prefill_slot: multimodal span [{}, {}) out of prompt bounds ({})",
-                 sp.token_offset, sp.token_offset + sp.num_tokens, prompt_tokens.size());
-      }
-    }
+    const size_t pf_cap = static_cast<size_t>(max_batch_);
+    validate_prefill_mm_spans(spec_.family, spec_.n_embd, prompt_tokens.size(), pf_cap, mm_spans);
     struct ActiveSlotGuard {
       int& target;
       int prev;
@@ -1964,19 +1964,21 @@ class Fitq1EngineBackend final : public EngineBackend {
       const char* e = std::getenv("AXD_DISABLE_SUPERCHUNK");
       return e && e[0] == '1';
     }();
+    const bool gemma4_mm = (spec_.family == model::Family::Gemma4 && !mm_spans.empty());
     bool used_sc = false;
-    if (!sc_disabled && !use_paged_kv_ && !kv_fp4_ && max_lora_rank_ == 0 && slot_id == 0 &&
+    if (!sc_disabled && !gemma4_mm && !use_paged_kv_ && !kv_fp4_ && max_lora_rank_ == 0 && slot_id == 0 &&
         stage_.l_begin == 0 && stage_.l_end == spec_.n_layer && any_offload_ &&
         total > static_cast<size_t>(micro_tile)) {
       used_sc = try_prefill_layer_first_superchunk(prompt_tokens, last_logits_out, mm_spans,
                                                    micro_tile, next_tok, keep_device_logits);
     }
 
-    const size_t pf_cap = static_cast<size_t>(max_batch_);
     std::vector<MultimodalEmbedSpan> chunk_spans;
-    for (size_t off = 0; !used_sc && off < total; off += pf_cap) {
-      const int chunk = static_cast<int>(std::min<size_t>(pf_cap, total - off));
-      const bool is_last = (off + chunk == total);
+    for (size_t off = 0; !used_sc && off < total; ) {
+      const size_t chunk_sz = plan_prefill_chunk_size(
+          spec_.family, off, total, cur_seq, pf_cap, /*l2_adaptive_pf_chunk=*/false, mm_spans);
+      const int chunk = static_cast<int>(chunk_sz);
+      const bool is_last = (off + chunk_sz == total);
       std::vector<int32_t> pos(static_cast<size_t>(chunk));
       std::vector<int32_t> sl_swa, sl_glob;
       if (use_paged_kv_) {
@@ -2046,10 +2048,14 @@ class Fitq1EngineBackend final : public EngineBackend {
         seq_len_ = cur_seq;
         max_seq_since_reset_ = cur_max_seq;
       }
-      if (on_prefill_tap_chunk_ && d_tap_bf16_ != nullptr) {
+      if (on_prefill_tap_chunk_ && d_tap_bf16_ != nullptr &&
+          (prefill_tap_min_pos_ <= 0 || (chunk_start_pos + chunk > prefill_tap_min_pos_))) {
         AXD_F1_CK(cudaStreamSynchronize(compute_stream_));
         const size_t tap_row_elems = tap_layer_ids_.size() * static_cast<size_t>(spec_.n_embd);
-        for (int sub = 0; sub < chunk; sub += kPrefillChunkSize) {
+        const int start_sub = (prefill_tap_min_pos_ > chunk_start_pos)
+                                  ? (prefill_tap_min_pos_ - chunk_start_pos)
+                                  : 0;
+        for (int sub = start_sub; sub < chunk; sub += kPrefillChunkSize) {
           const int n_sub = std::min(kPrefillChunkSize, chunk - sub);
           on_prefill_tap_chunk_(d_tap_bf16_ + static_cast<size_t>(sub) * tap_row_elems,
                                 chunk_start_pos + sub, n_sub);
@@ -2064,6 +2070,7 @@ class Fitq1EngineBackend final : public EngineBackend {
                                     cudaMemcpyDeviceToHost, compute_stream_));
         }
       }
+      off += chunk_sz;
     }
     AXD_F1_CK(cudaStreamSynchronize(compute_stream_));
     const auto t1 = std::chrono::steady_clock::now();
@@ -3400,7 +3407,8 @@ class Fitq1EngineBackend final : public EngineBackend {
                               bool* out_ffn_in_ready = nullptr,
                               const BatchRunArgs* batch_args = nullptr,
                               const int32_t* single_bt_swa = nullptr,
-                              const int32_t* single_bt_glob = nullptr) {
+                              const int32_t* single_bt_glob = nullptr,
+                              const int32_t* d_vision_block_id = nullptr) {
     const auto& ls = spec_.layers[static_cast<size_t>(l)];
     const auto& rt = layers_[static_cast<size_t>(l)];
 
@@ -3577,7 +3585,8 @@ class Fitq1EngineBackend final : public EngineBackend {
             ls.n_head, ls.n_head_kv, ls.head_dim,
             ls.attn_scale, ls.attn_softcap, ls.is_sliding, ls.sliding_window, ring_or_cap,
             d_pos, d_attn_slots, d_tree_mask, d_attn_out_,
-            d_layer_bt_single, d_layer_bt_single ? 1 : 0, d_prefix_len_ptr);
+            d_layer_bt_single, d_layer_bt_single ? 1 : 0, d_prefix_len_ptr,
+            ls.is_sliding ? d_vision_block_id : nullptr);
       }
     } else if (kv_int8_) {
       kern::gpu::launch_qkv_prep_and_cache_write<true>(
@@ -3609,7 +3618,8 @@ class Fitq1EngineBackend final : public EngineBackend {
             d_pos, d_attn_slots, d_tree_mask,
             d_attn_out_, k_scale_eff, v_scale_eff, d_prefix_len_ptr,
             can_fuse_comb_sg ? &defer_comb : nullptr,
-            d_layer_bt_single);
+            d_layer_bt_single,
+            ls.is_sliding ? d_vision_block_id : nullptr);
       }
     } else {
       kern::gpu::launch_qkv_prep_and_cache_write<false>(
@@ -3641,7 +3651,8 @@ class Fitq1EngineBackend final : public EngineBackend {
             d_pos, d_attn_slots, d_tree_mask,
             d_attn_out_, nullptr, nullptr, d_prefix_len_ptr,
             can_fuse_comb_sg ? &defer_comb : nullptr,
-            d_layer_bt_single);
+            d_layer_bt_single,
+            ls.is_sliding ? d_vision_block_id : nullptr);
       }
     }
 
@@ -3928,6 +3939,25 @@ class Fitq1EngineBackend final : public EngineBackend {
       }
     }
 
+    const int32_t* eff_d_vision_block_id = nullptr;
+    if (M >= 1 && spec_.family == model::Family::Gemma4 && !chunk_mm_spans.empty() &&
+        d_vision_block_id_ != nullptr && M <= static_cast<int>(h_vision_block_id_.size())) {
+      std::fill_n(h_vision_block_id_.data(), M, -1);
+      int next_bid = 0;
+      for (const auto& sp : chunk_mm_spans) {
+        if (sp.num_tokens > 0 && sp.embeds_f32 != nullptr &&
+            sp.token_offset >= 0 && sp.token_offset + sp.num_tokens <= M) {
+          std::fill_n(h_vision_block_id_.data() + sp.token_offset, sp.num_tokens, next_bid++);
+        }
+      }
+      if (next_bid > 0) {
+        AXD_F1_CK(cudaMemcpyAsync(d_vision_block_id_, h_vision_block_id_.data(),
+                                  static_cast<size_t>(M) * sizeof(int32_t),
+                                  cudaMemcpyHostToDevice, compute_stream_));
+        eff_d_vision_block_id = d_vision_block_id_;
+      }
+    }
+
     const bool prof_dec = dec_prof_enabled_ && !is_prefill_chunk && (stats_.decode_steps == 2);
     const bool prof_pf = pf_prof_enabled_ && is_prefill_chunk && (pf_prof_printed_ < 2);
     const bool prof_step = prof_dec || prof_pf;
@@ -4135,7 +4165,8 @@ class Fitq1EngineBackend final : public EngineBackend {
                              can_fuse_post_attn_ffn ? rt.d_ffn_gate_sign_in : nullptr,
                              can_fuse_post_attn_ffn ? rt.ffn_gate_rot_in : 1,
                              can_fuse_post_attn_ffn ? &ffn_in_ready : nullptr,
-                             batch_args, single_bt_swa, single_bt_glob);
+                             batch_args, single_bt_swa, single_bt_glob,
+                             eff_d_vision_block_id);
       dp_toc(dp_attn);
 
       // ---- 2. FFN Sub-Layer ----
@@ -4148,7 +4179,8 @@ class Fitq1EngineBackend final : public EngineBackend {
             d_x_, spec_.n_embd, d_ffn_accum_, spec_.n_embd, nullptr, 0,
             ls.has_post_ffn_norm ? rt.d_post_ffn_norm : nullptr,
             rt.d_layer_scalar, spec_.n_embd, post_eps, spec_.norm_add_unit_offset);
-        if (d_tap_bf16_ != nullptr && !tap_layer_ids_.empty()) {
+        if (d_tap_bf16_ != nullptr && !tap_layer_ids_.empty() &&
+            (!is_prefill_chunk || prefill_tap_min_pos_ <= 0 || (prefix_before + M > prefill_tap_min_pos_))) {
           const int num_taps = static_cast<int>(tap_layer_ids_.size());
           for (int ts = 0; ts < num_taps; ++ts) {
             if (tap_layer_ids_[static_cast<size_t>(ts)] == l) {
@@ -4355,7 +4387,8 @@ class Fitq1EngineBackend final : public EngineBackend {
       dp_toc(dp_post);
 
       // Capture DFlash Target Taps if enabled
-      if (d_tap_bf16_ != nullptr && !tap_layer_ids_.empty()) {
+      if (d_tap_bf16_ != nullptr && !tap_layer_ids_.empty() &&
+          (!is_prefill_chunk || prefill_tap_min_pos_ <= 0 || (prefix_before + M > prefill_tap_min_pos_))) {
         const int num_taps = static_cast<int>(tap_layer_ids_.size());
         for (int ts = 0; ts < num_taps; ++ts) {
           if (tap_layer_ids_[static_cast<size_t>(ts)] == l) {
@@ -4856,6 +4889,8 @@ class Fitq1EngineBackend final : public EngineBackend {
 
   Fitq1KvCommitDesc* d_kv_commit_descs_ = nullptr;
   int32_t* d_positions_ = nullptr;
+  int32_t* d_vision_block_id_ = nullptr;
+  std::vector<int32_t> h_vision_block_id_;
   int32_t* d_slots_swa_ = nullptr;
   int32_t* d_slots_glob_ = nullptr;
   uint32_t* d_tree_mask_ = nullptr;
@@ -4910,6 +4945,7 @@ class Fitq1EngineBackend final : public EngineBackend {
   uint16_t* d_tap_bf16_ = nullptr;
   size_t d_tap_alloc_bytes_ = 0;
   PrefillTapCallback on_prefill_tap_chunk_;
+  int prefill_tap_min_pos_ = 0;
 
   std::unique_ptr<vx::mistral5::fitq1_cpu::Fitq1DenseFfnCpuPool> cpu_pool_;
 

@@ -251,15 +251,15 @@ void print_usage() {
       "  axd kcheck [--device 0]\n"
       "      Run Ampere sm_86/sm_80 IMMA/dp4a/FITQ-128/FITQ 1.0/Batched Paged FlashAttn/FP4-KV/LoRA/PLE/Pipeline checks.\n"
       "  axd vision-check --mmproj <vision.gguf> --image <img.png|https://...> [--allow-remote-images] [--device 0]\n"
-      "                   [--vision-mode auto|vram|hybrid|stream] [--dump-f32 <out.bin>]\n"
-      "      Encode an image with the Vision Encoder, inspect VRAM/RAM tier placement & stats, or dump FP32 features.\n"
+      "                   [--vision-mode auto|vram|hybrid|stream] [--vision-tokens 280] [--dump-f32 <out.bin>]\n"
+      "      Encode an image with the Gemma 4 27L or Muse-Glimmer 50L Vision Encoder, inspect VRAM/RAM tier placement & stats, or dump FP32 features.\n"
       "  axd speedbench [--preset muse-glimmer-30b] [--ffn-type FITQ_T3P5] [--steps 16] [--device 0]\n"
       "      Live physical full-footprint throughput benchmark on hardware.\n"
       "  axd quantize <input.gguf> <output_fitq.gguf> [--attn-type FITQ_T4] [--ffn-type FITQ_T3P5]\n"
       "               [--global-ffn-type FITQ_T3P5] [--head-type FITQ_T4] [--device 0]\n"
       "      Native GPU-accelerated mixed-tier FITQ-128/VTQ-128 GGUF converter.\n"
       "  axd run --model <file.fitq|file.gguf> [--drafter <dflash2.gguf|suffix|none>]\n"
-      "          [--mmproj <vision.gguf>] [--vision-mode auto|vram|hybrid|stream] [--image <img.png>] [--allow-remote-images]\n"
+      "          [--mmproj <vision.gguf>] [--vision-mode auto|vram|hybrid|stream] [--vision-tokens 280] [--image <img.png>] [--allow-remote-images]\n"
       "          [--prompt \"...\" | --prompt-file <sparkdash.json>] [--chat|--no-chat]\n"
       "          [--reasoning-effort auto|low|medium|high|xhigh|none] [--max-tokens 128] [--ctx 4096]\n"
       "          [--temp 0.0] [--spec-m auto|16|32] [--vram-margin-mb 640] [--reps 1] [--cooldown-temp 0] [--cooldown-sec 0]\n"
@@ -277,7 +277,7 @@ void print_usage() {
       "           [--reasoning-effort auto|low|medium|high|none] [--lora <adapter.gguf>[:scale]] [--device 0 | --devices 0,1]\n"
       "      Interactive streaming terminal chat REPL with multi-turn KV prefix reuse and /clear,/stats,/temp,/save commands.\n"
       "  axd serve --model <file.fitq|file.gguf> [--drafter <dflash2.gguf|suffix|none>]\n"
-      "            [--mmproj <vision.gguf>] [--vision-mode auto|vram|hybrid|stream] [--allow-local-images] [--allow-remote-images]\n"
+      "            [--mmproj <vision.gguf>] [--vision-mode auto|vram|hybrid|stream] [--vision-tokens 280] [--allow-local-images] [--allow-remote-images]\n"
       "            [--host 127.0.0.1] [--port 8080] [--ctx 4096] [--max-slots 16] [--paged-kv-tokens 0] [--prefill-chunk 512]\n"
       "            [--spec-m auto|16|32] [--vram-margin-mb 640] [--relax 0.0] [--relax-prose 0.0] [--no-relax]\n"
       "            [--kv-mode auto|fp16|int8|fp4] [--lora <adapter.gguf>[:scale]]\n"
@@ -985,6 +985,8 @@ int cmd_vision_check(int argc, char** argv) {
   bool allow_remote_images = false;
   axd::vision::VisionOffloadMode vmode = axd::vision::VisionOffloadMode::Auto;
   int explicit_vram_layers = -1;
+  int vision_tokens = 0;
+  int reps = 1;
 
   for (int i = 2; i < argc; ++i) {
     const std::string_view a = argv[i];
@@ -996,9 +998,11 @@ int cmd_vision_check(int argc, char** argv) {
     else if (a == "--image") image_path = std::string(next());
     else if (a == "--dump-f32") dump_path = std::string(next());
     else if (a == "--device") device = std::stoi(std::string(next()));
+    else if (a == "--reps") reps = std::max(1, std::stoi(std::string(next())));
     else if (a == "--allow-remote-images") allow_remote_images = true;
     else if (a == "--vision-mode") vmode = axd::vision::parse_vision_offload_mode(next());
     else if (a == "--vision-vram-layers") explicit_vram_layers = std::stoi(std::string(next()));
+    else if (a == "--vision-tokens") vision_tokens = std::stoi(std::string(next()));
     else vx::fail("axd vision-check: unknown argument '{}'", a);
   }
   if (mmproj_path.empty()) vx::fail("axd vision-check: --mmproj <vision.gguf> is required");
@@ -1010,13 +1014,15 @@ int cmd_vision_check(int argc, char** argv) {
   vcfg.device = device;
   vcfg.offload_mode = vmode;
   vcfg.explicit_vram_layers = explicit_vram_layers;
+  vcfg.max_soft_tokens = vision_tokens;
   axd::vision::VisionEncoder venc(vmf, vcfg);
   const auto tl1 = std::chrono::steady_clock::now();
   std::printf("%s (loaded in %.2f s)\n", venc.format_summary().c_str(),
               std::chrono::duration<double>(tl1 - tl0).count());
 
   const auto rgb = axd::vision::load_image_from_source(image_path, true, allow_remote_images);
-  const auto res = venc.encode_rgb(rgb);
+  axd::vision::VisionEncodeResult res;
+  for (int r = 0; r < reps; ++r) res = venc.encode_rgb(rgb);
   double sum = 0.0, sq = 0.0;
   float mn = 1e30f, mx = -1e30f;
   for (float v : res.embeds_f32) {
@@ -1054,6 +1060,7 @@ int cmd_run(int argc, char** argv) {
   std::string mmproj_path;
   axd::vision::VisionOffloadMode vision_mode = axd::vision::VisionOffloadMode::Auto;
   int vision_vram_layers = -1;
+  int vision_tokens = 0;
   std::vector<std::string> image_paths;
   std::string prompt_text = "Write a fast binary search function in C++:";
   std::vector<std::string> prompt_files;
@@ -1098,6 +1105,7 @@ int cmd_run(int argc, char** argv) {
     else if (a == "--mmproj") mmproj_path = std::string(next());
     else if (a == "--vision-mode") vision_mode = axd::vision::parse_vision_offload_mode(next());
     else if (a == "--vision-vram-layers") vision_vram_layers = std::stoi(std::string(next()));
+    else if (a == "--vision-tokens") vision_tokens = std::stoi(std::string(next()));
     else if (a == "--image") image_paths.push_back(std::string(next()));
     else if (a == "--prompt") prompt_text = std::string(next());
     else if (a == "--prompt-file") prompt_files.push_back(std::string(next()));
@@ -1216,7 +1224,11 @@ int cmd_run(int argc, char** argv) {
   bool use_dflash = false;
 
   uint64_t drafter_vram_reserve = 0;
-  const bool use_companion = (!drafter_arg.empty() && drafter_arg != "suffix" && drafter_arg != "none");
+  const bool has_drafter_path = (!drafter_arg.empty() && drafter_arg != "suffix" && drafter_arg != "none");
+  const bool use_companion = (drafter_arg != "none") && (spec_m != 1) && has_drafter_path;
+  if (has_drafter_path && !use_companion) {
+    std::printf("[DRAFTER] --spec-m 1 disables speculative decoding; skipping drafter '%s'\n", drafter_arg.c_str());
+  }
   if (use_companion) {
     draft_mf = std::make_unique<vx::gguf::ModelFiles>(
         vx::gguf::ModelFiles::open(vx::platform::utf8_path(drafter_arg)));
@@ -1236,10 +1248,16 @@ int cmd_run(int argc, char** argv) {
   }
 
   uint64_t vision_vram_reserve = 0;
-  if (!mmproj_path.empty() && vision_mode == axd::vision::VisionOffloadMode::Vram) {
+  if (!mmproj_path.empty()) {
     std::error_code ec;
     const auto mm_sz = std::filesystem::file_size(vx::platform::utf8_path(mmproj_path), ec);
-    if (!ec && mm_sz > 0) vision_vram_reserve = mm_sz + (256ull * 1024 * 1024);
+    if (vision_mode == axd::vision::VisionOffloadMode::Vram) {
+      if (!ec && mm_sz > 0) vision_vram_reserve = mm_sz + (256ull * 1024 * 1024);
+    } else {
+      vision_vram_reserve = (model_spec.family == axd::model::Family::MuseGlimmer)
+                                ? (384ull * 1024 * 1024)
+                                : (320ull * 1024 * 1024);
+    }
   }
 
   axd::plan::PlanOptions popts;
@@ -1276,10 +1294,14 @@ int cmd_run(int argc, char** argv) {
   ecfg.cpu_threads = threads;
   ecfg.lora_adapters = load_lora_specs(lora_specs, model_spec);
   ecfg.reserved_vram_after_engine = drafter_vram_reserve + vision_vram_reserve;
-  if (!mmproj_path.empty() && vision_mode != axd::vision::VisionOffloadMode::Stream && vision_vram_reserve == 0) {
+  if (!mmproj_path.empty() && vision_mode != axd::vision::VisionOffloadMode::Stream &&
+      vision_mode != axd::vision::VisionOffloadMode::Vram) {
     std::error_code ec;
     const auto mm_sz = std::filesystem::file_size(vx::platform::utf8_path(mmproj_path), ec);
-    if (!ec && mm_sz > 0) ecfg.reserved_vram_after_engine += std::min<uint64_t>(mm_sz + (128ull << 20), 512ull << 20);
+    if (!ec && mm_sz > 0) {
+      const uint64_t desired_vis = std::min<uint64_t>(mm_sz + (128ull << 20), 512ull << 20);
+      if (desired_vis > vision_vram_reserve) ecfg.reserved_vram_after_engine += (desired_vis - vision_vram_reserve);
+    }
   }
   if (const char* ef = getenv_axd_vxd("AXD_EXACT_FP32", "VXD_EXACT_FP32"); ef && std::atoi(ef) != 0) {
     ecfg.exact_fp32_fitq = true;
@@ -1296,8 +1318,9 @@ int cmd_run(int argc, char** argv) {
   }
   auto& target_eng = *target_eng_ptr;
   const auto t_load1 = std::chrono::steady_clock::now();
-  std::printf("[ENGINE] Ready in %.2f s (pf_pinned=%d/%d, i8_unpacked=%d/%d)\n",
+  std::printf("[ENGINE] Ready in %.2f s (max_batch=%d, pf_pinned=%d/%d, i8_unpacked=%d/%d)\n",
               std::chrono::duration<double>(t_load1 - t_load0).count(),
+              target_eng.stats().max_batch,
               target_eng.stats().pf_pinned_layers, model_spec.n_layer,
               target_eng.stats().unpacked_i8_layers, model_spec.n_layer);
 
@@ -1356,6 +1379,10 @@ int cmd_run(int argc, char** argv) {
     vcfg.offload_mode = vision_mode;
     vcfg.explicit_vram_layers = vision_vram_layers;
     vcfg.vram_margin_bytes = vram_margin_bytes;
+    vcfg.max_soft_tokens = vision_tokens;
+    if (target_eng.spec().family == axd::model::Family::Gemma4) {
+      vcfg.max_soft_tokens_cap = target_eng.stats().max_batch;
+    }
     vision_eng = std::make_unique<axd::vision::VisionEncoder>(vmf, vcfg);
     if (vision_eng->spec().text_hidden_size != target_eng.spec().n_embd) {
       vx::fail("vision mmproj text_hidden_size ({}) != target n_embd ({})",
@@ -1383,10 +1410,19 @@ int cmd_run(int argc, char** argv) {
   }
 
   int32_t muse_start_id = -1, muse_eom_id = -1, muse_msg_id = -1;
+  axd::server::Gemma4ControlTokens g4_ctrl;
   if (model_spec.family == axd::model::Family::MuseGlimmer) {
     muse_start_id = tok.find_token_id("<|start|>");
     muse_eom_id = tok.find_token_id("<|eom|>");
     muse_msg_id = tok.find_token_id("<|message|>");
+  } else if (model_spec.family == axd::model::Family::Gemma4) {
+    g4_ctrl.channel_open_id = tok.find_token_id("<|channel>");
+    g4_ctrl.channel_close_id = tok.find_token_id("<channel|>");
+    g4_ctrl.tool_call_open_id = tok.find_token_id("<|tool_call>");
+    g4_ctrl.tool_call_close_id = tok.find_token_id("<tool_call|>");
+    g4_ctrl.tool_resp_open_id = tok.find_token_id("<|tool_response>");
+    g4_ctrl.tool_resp_close_id = tok.find_token_id("<tool_response|>");
+    g4_ctrl.quote_escape_id = tok.find_token_id("<|\"|>");
   }
   std::vector<int32_t> extra_eos = axd::server::collect_model_extra_eos(model_spec, tok);
   std::vector<int32_t> all_end_toks = extra_eos;
@@ -1449,10 +1485,13 @@ int cmd_run(int argc, char** argv) {
           fopts.template_hint = model_spec.chat_template_hint;
           formatted = axd::server::format_chat_messages(model_spec.family, msgs, fopts, &muse_init_chan);
         }
-      } else if (!cli_encoded_images.empty() && formatted.find("<|patch|>") == std::string::npos) {
-        std::string prefix;
-        for (size_t k = 0; k < cli_encoded_images.size(); ++k) prefix += "<|patch|>";
-        formatted = prefix + formatted;
+      } else if (!cli_encoded_images.empty()) {
+        const std::string_view raw_ph = (model_spec.family == axd::model::Family::Gemma4) ? "<|image|>" : "<|patch|>";
+        if (formatted.find(raw_ph) == std::string::npos) {
+          std::string prefix;
+          for (size_t k = 0; k < cli_encoded_images.size(); ++k) prefix.append(raw_ph);
+          formatted = prefix + formatted;
+        }
       }
 
       auto prompt_ids = tok.encode(formatted);
@@ -1521,7 +1560,19 @@ int cmd_run(int argc, char** argv) {
         mp.finish(ch);
         decoded_thinking += ch.reasoning_delta;
         decoded += ch.content_delta;
-      } else if (use_chat && !grammar && model_spec.family != axd::model::Family::Gemma4) {
+      } else if (model_spec.family == axd::model::Family::Gemma4 && use_chat && !grammar) {
+        axd::server::Gemma4OutputStreamParser gp(&tok, g4_ctrl, /*parse_channels=*/true);
+        axd::server::MuseParsedChunk ch;
+        for (int32_t tid : best_res.tokens) {
+          if (std::find(all_end_toks.begin(), all_end_toks.end(), tid) != all_end_toks.end()) break;
+          gp.push_token(tid, ch);
+          decoded_thinking += ch.reasoning_delta;
+          decoded += ch.content_delta;
+        }
+        gp.finish(ch);
+        decoded_thinking += ch.reasoning_delta;
+        decoded += ch.content_delta;
+      } else if (use_chat && !grammar) {
         const auto think_ids = axd::server::ThinkSpecialIds::resolve(tok);
         axd::server::ThinkTagStreamParser tp(false);
         axd::tok::StreamDecoder sdec(tok);
@@ -1603,6 +1654,7 @@ int cmd_serve(int argc, char** argv) {
   std::string mmproj_path;
   axd::vision::VisionOffloadMode vision_mode = axd::vision::VisionOffloadMode::Auto;
   int vision_vram_layers = -1;
+  int vision_tokens = 0;
   axd::server::ServerConfig srv_cfg;
   srv_cfg.host = "127.0.0.1";
   srv_cfg.port = 8080;
@@ -1635,6 +1687,7 @@ int cmd_serve(int argc, char** argv) {
     else if (a == "--mmproj") mmproj_path = std::string(next());
     else if (a == "--vision-mode") vision_mode = axd::vision::parse_vision_offload_mode(next());
     else if (a == "--vision-vram-layers") vision_vram_layers = std::stoi(std::string(next()));
+    else if (a == "--vision-tokens") vision_tokens = std::stoi(std::string(next()));
     else if (a == "--allow-local-images") srv_cfg.allow_local_images = true;
     else if (a == "--allow-remote-images") srv_cfg.allow_remote_images = true;
     else if (a == "--host") srv_cfg.host = std::string(next());
@@ -1723,7 +1776,11 @@ int cmd_serve(int argc, char** argv) {
   bool use_dflash = false;
 
   uint64_t drafter_vram_reserve = 0;
-  const bool use_companion = (!drafter_arg.empty() && drafter_arg != "suffix" && drafter_arg != "none");
+  const bool has_drafter_path = (!drafter_arg.empty() && drafter_arg != "suffix" && drafter_arg != "none");
+  const bool use_companion = (srv_cfg.default_spec_window > 1) && has_drafter_path;
+  if (has_drafter_path && !use_companion) {
+    std::printf("[DRAFTER] --spec-m 1 disables speculative decoding; skipping drafter '%s'\n", drafter_arg.c_str());
+  }
   if (use_companion) {
     draft_mf = std::make_unique<vx::gguf::ModelFiles>(
         vx::gguf::ModelFiles::open(vx::platform::utf8_path(drafter_arg)));
@@ -1743,10 +1800,16 @@ int cmd_serve(int argc, char** argv) {
   }
 
   uint64_t vision_vram_reserve = 0;
-  if (!mmproj_path.empty() && vision_mode == axd::vision::VisionOffloadMode::Vram) {
+  if (!mmproj_path.empty()) {
     std::error_code ec;
     const auto mm_sz = std::filesystem::file_size(vx::platform::utf8_path(mmproj_path), ec);
-    if (!ec && mm_sz > 0) vision_vram_reserve = mm_sz + (256ull * 1024 * 1024);
+    if (vision_mode == axd::vision::VisionOffloadMode::Vram) {
+      if (!ec && mm_sz > 0) vision_vram_reserve = mm_sz + (256ull * 1024 * 1024);
+    } else {
+      vision_vram_reserve = (model_spec.family == axd::model::Family::MuseGlimmer)
+                                ? (384ull * 1024 * 1024)
+                                : (320ull * 1024 * 1024);
+    }
   }
 
   axd::plan::PlanOptions popts;
@@ -1787,10 +1850,14 @@ int cmd_serve(int argc, char** argv) {
   ecfg.cpu_threads = threads;
   ecfg.lora_adapters = load_lora_specs(lora_specs, model_spec);
   ecfg.reserved_vram_after_engine = drafter_vram_reserve + vision_vram_reserve;
-  if (!mmproj_path.empty() && vision_mode != axd::vision::VisionOffloadMode::Stream && vision_vram_reserve == 0) {
+  if (!mmproj_path.empty() && vision_mode != axd::vision::VisionOffloadMode::Stream &&
+      vision_mode != axd::vision::VisionOffloadMode::Vram) {
     std::error_code ec;
     const auto mm_sz = std::filesystem::file_size(vx::platform::utf8_path(mmproj_path), ec);
-    if (!ec && mm_sz > 0) ecfg.reserved_vram_after_engine += std::min<uint64_t>(mm_sz + (128ull << 20), 512ull << 20);
+    if (!ec && mm_sz > 0) {
+      const uint64_t desired_vis = std::min<uint64_t>(mm_sz + (128ull << 20), 512ull << 20);
+      if (desired_vis > vision_vram_reserve) ecfg.reserved_vram_after_engine += (desired_vis - vision_vram_reserve);
+    }
   }
   if (const char* ef = getenv_axd_vxd("AXD_EXACT_FP32", "VXD_EXACT_FP32"); ef && std::atoi(ef) != 0) {
     ecfg.exact_fp32_fitq = true;
@@ -1807,8 +1874,9 @@ int cmd_serve(int argc, char** argv) {
   }
   auto& target_eng = *target_eng_ptr;
   const auto t_load1 = std::chrono::steady_clock::now();
-  std::printf("[ENGINE] Ready in %.2f s (pf_pinned=%d/%d, i8_unpacked=%d/%d)\n",
+  std::printf("[ENGINE] Ready in %.2f s (max_batch=%d, pf_pinned=%d/%d, i8_unpacked=%d/%d)\n",
               std::chrono::duration<double>(t_load1 - t_load0).count(),
+              target_eng.stats().max_batch,
               target_eng.stats().pf_pinned_layers, model_spec.n_layer,
               target_eng.stats().unpacked_i8_layers, model_spec.n_layer);
 
@@ -1844,6 +1912,10 @@ int cmd_serve(int argc, char** argv) {
     vcfg.offload_mode = vision_mode;
     vcfg.explicit_vram_layers = vision_vram_layers;
     vcfg.vram_margin_bytes = vram_margin_bytes;
+    vcfg.max_soft_tokens = vision_tokens;
+    if (target_eng.spec().family == axd::model::Family::Gemma4) {
+      vcfg.max_soft_tokens_cap = target_eng.stats().max_batch;
+    }
     vision_eng = std::make_unique<axd::vision::VisionEncoder>(vmf, vcfg);
     if (vision_eng->spec().text_hidden_size != target_eng.spec().n_embd) {
       vx::fail("vision mmproj text_hidden_size ({}) != target n_embd ({})",
@@ -1993,10 +2065,20 @@ int cmd_chat(int argc, char** argv) {
   axd::spec::ContinuousBatchScheduler sched(*target_eng, nullptr, dflash_eng.get());
   const auto extra_eos = axd::server::collect_model_extra_eos(model_spec, tok);
   const bool is_muse = (model_spec.family == axd::model::Family::MuseGlimmer);
+  const bool is_gemma4 = (model_spec.family == axd::model::Family::Gemma4);
   const int32_t m_start = is_muse ? tok.find_token_id("<|start|>") : -1;
   const int32_t m_eom = is_muse ? tok.find_token_id("<|eom|>") : -1;
   const int32_t m_msg = is_muse ? tok.find_token_id("<|message|>") : -1;
-  const int32_t g4_chan = (model_spec.family == axd::model::Family::Gemma4) ? tok.find_token_id("<channel|>") : -1;
+  axd::server::Gemma4ControlTokens g4_ctrl;
+  if (is_gemma4) {
+    g4_ctrl.channel_open_id = tok.find_token_id("<|channel>");
+    g4_ctrl.channel_close_id = tok.find_token_id("<channel|>");
+    g4_ctrl.tool_call_open_id = tok.find_token_id("<|tool_call>");
+    g4_ctrl.tool_call_close_id = tok.find_token_id("<tool_call|>");
+    g4_ctrl.tool_resp_open_id = tok.find_token_id("<|tool_response>");
+    g4_ctrl.tool_resp_close_id = tok.find_token_id("<tool_response|>");
+    g4_ctrl.quote_escape_id = tok.find_token_id("<|\"|>");
+  }
   const auto think_ids = axd::server::ThinkSpecialIds::resolve(tok);
 
   std::vector<axd::server::ChatMessage> history;
@@ -2105,12 +2187,14 @@ int cmd_chat(int argc, char** argv) {
 
     std::string acc_content, acc_reasoning;
     bool printed_think_hdr = false, printed_ans_hdr = false;
-    bool in_g4_think = (!is_muse && fopts.enable_thinking && g4_chan >= 0);
     axd::server::ThinkTagStreamParser think_parser(false);
     axd::tok::StreamDecoder sdec(tok);
     std::unique_ptr<axd::server::MuseOutputStreamParser> mparser;
+    std::unique_ptr<axd::server::Gemma4OutputStreamParser> g4parser;
     if (is_muse) {
       mparser = std::make_unique<axd::server::MuseOutputStreamParser>(tok, m_start, m_eom, m_msg, init_ch);
+    } else if (is_gemma4) {
+      g4parser = std::make_unique<axd::server::Gemma4OutputStreamParser>(&tok, g4_ctrl, /*parse_channels=*/true);
     }
 
     auto emit_r = [&](std::string_view r) {
@@ -2152,13 +2236,11 @@ int cmd_chat(int argc, char** argv) {
         emit_c(ch.content_delta);
         return true;
       }
-      if (in_g4_think) {
-        if (tid == g4_chan) {
-          emit_r(sdec.flush());
-          in_g4_think = false;
-          return true;
-        }
-        emit_r(sdec.push(tid, true));
+      if (g4parser) {
+        axd::server::MuseParsedChunk ch;
+        g4parser->push_token(tid, ch);
+        emit_r(ch.reasoning_delta);
+        emit_c(ch.content_delta);
         return true;
       }
       std::string r_d, c_d;
@@ -2179,16 +2261,18 @@ int cmd_chat(int argc, char** argv) {
       mparser->finish(tail);
       emit_r(tail.reasoning_delta);
       emit_c(tail.content_delta);
+    } else if (g4parser) {
+      axd::server::MuseParsedChunk tail;
+      g4parser->finish(tail);
+      emit_r(tail.reasoning_delta);
+      emit_c(tail.content_delta);
     } else {
       const std::string rem = sdec.flush();
-      if (in_g4_think) emit_r(rem);
-      else {
-        std::string r1, c1, r2, c2;
-        if (!rem.empty()) think_parser.push(rem, r1, c1);
-        think_parser.finish(r2, c2);
-        emit_r(r1 + r2);
-        emit_c(c1 + c2);
-      }
+      std::string r1, c1, r2, c2;
+      if (!rem.empty()) think_parser.push(rem, r1, c1);
+      think_parser.finish(r2, c2);
+      emit_r(r1 + r2);
+      emit_c(c1 + c2);
     }
 
     history.push_back(axd::server::ChatMessage{"assistant", acc_content, acc_reasoning, "", "", {}, {}});

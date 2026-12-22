@@ -137,7 +137,8 @@ class EngineBackend {
   virtual void prefetch_layer0_dma() = 0;
 
   virtual void configure_target_taps(std::span<const int32_t> layer_ids,
-                                     PrefillTapCallback on_prefill_chunk) = 0;
+                                     PrefillTapCallback on_prefill_chunk,
+                                     int min_prefill_tap_pos = 0) = 0;
   virtual const uint16_t* tap_buffer_bf16() const = 0;
   virtual int tap_concat_dim() const = 0;
 

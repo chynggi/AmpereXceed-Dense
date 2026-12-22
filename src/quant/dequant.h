@@ -1,6 +1,7 @@
 #pragma once
 // Reference dequantizers and host helpers for AmpereXceed-Dense:
-// Supports F32 (0), F16 (1), Q4_0 (2), Q8_0 (8), BF16 (30), and FITQ_T2..FITQ_T5 (58..63).
+// Supports all 28 standard GGML formats (F32, F16, BF16, Q4_0..Q8_1, Q1_0, Q2_0, Q2_K..Q8_K,
+// IQ1_S..IQ4_XS, TQ1_0, TQ2_0), MXFP4, GGML_NVFP4, FITQ_T2..FITQ_T5, and VTQ_T2..VTQ_T5.
 #include <cstddef>
 #include <cstdint>
 

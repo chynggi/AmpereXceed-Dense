@@ -13,7 +13,7 @@
 </p>
 
 **AmpereXceed-Dense (`axd`)**는 **NVIDIA Ampere (`sm_86` RTX 30시리즈 / A4000–A6000 및 `sm_80` A100 / CMP 170HX)** 전용 네이티브 C++20/CUDA 추론 엔진입니다.
-**공식 `FITQ 1.0` (`.fitq`)**, **`FITQ-128` / `VTQ-128` (`.gguf`)** 및 표준 GGML K-양자화 포맷을 모두 네이티브로 지원하며, **풀-VRAM 루프라인 극한 추론**, **연속 배칭(`C=1..32`) + 무복사 Paged Radix KV · 4-bit FP4-KV 상용 서빙**, **극한 3-Way 하이브리드 오프로딩**(`Static VRAM || Async PCIe H2D DMA || Multi-NUMA AVX2 CPU`)을 동시에 달성합니다.
+**공식 `FITQ 1.0` (`.fitq`)**, **`FITQ-128` / `VTQ-128` (`.gguf`)** 및 **표준 GGML 28종 전체 포맷 + `MXFP4`**를 호스트/GPU 네이티브로 지원하며, **풀-VRAM 루프라인 극한 추론**, **연속 배칭(`C=1..32`) + 무복사 Paged Radix KV · 4-bit FP4-KV 상용 서빙**, **Gemma 4 / Muse-Glimmer 네이티브 비전·Thinking·Tool Calling**, **극한 3-Way 하이브리드 오프로딩**(`Static VRAM || Async PCIe H2D DMA || Multi-NUMA AVX2 CPU`)을 동시에 달성합니다.
 
 - **24GB GeForce RTX 3090 (`sm_86`, 풀-VRAM)**에서 NVFP4급 이상 고품질 **[`Muse-Glimmer-1.5-30B-FITQ-4.5bpw`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-FITQ-4.5bpw)** (`15.70 GiB` VRAM, 실효 `4.84 bpw`)를 구동 시:
   - **다중 요청 연속 배칭 (`v0.7.1`, `C=1..16`, `390W` 정격 TDP)**: **100% 무손실 Batched `DFlash-2`**로 최대 **`1,305.26 tok/s` E2E / `1,929.65 tok/s` 순수 디코드** (`structured_c16`, `81.6 tok/s/user`, `parity=16/16`, `v0.7.0` 대비 **`+75.6%`**) 및 **`771.63 tok/s` E2E / `1,031.21 tok/s` 순수 디코드** (`code_c16`, **`+57.8%`**), **순수 AR `546.67 tok/s` E2E / `628.60 tok/s` 순수 디코드** (`C=1` 대비 **`14.3×`**, `parity=16/16`), **16-클라이언트 Keep-Alive SSE `383.09 tok/s`**, **4-bit `NVFP4+FWHT-32` Paged KV** `243.1 MiB`(16K 풀, INT8 대비 `-45.5%`) + 무복사 Radix 접두사 공유로 `C=8` **`716.98 tok/s`** 달성.
@@ -60,7 +60,7 @@ cmake -S . -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DAXD_CUDA_ARCH="86-real;80-real" -DAXD_WERROR=ON
 cmake --build build-cuda --parallel 8
 
-# 호스트 단위 테스트 (19/19) 및 실장비 GPU/CPU 커널 정합성 검증 (0 failures)
+# 호스트 단위 테스트 (24/24) 및 실장비 GPU/CPU 커널 정합성 검증 (0 failures)
 ./build-cuda/axd-host-tests
 ./build-cuda/axd kcheck --device 0
 ```
@@ -72,7 +72,7 @@ cmake -S . -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release `
   -DAXD_CUDA_ARCH="86-real;80-real" -DAXD_WERROR=ON
 cmake --build build-cuda --parallel 8
 
-# 호스트 단위 테스트 (19/19) 및 실장비 GPU/CPU 커널 정합성 검증 (0 failures)
+# 호스트 단위 테스트 (24/24) 및 실장비 GPU/CPU 커널 정합성 검증 (0 failures)
 .\build-cuda\axd-host-tests.exe
 .\build-cuda\axd.exe kcheck --device 0
 ```
@@ -121,7 +121,7 @@ python3 tools/fitq128/convert_hf_dflash_fitq.py \
   --drafter ./models/muse_glimmer_1_5_30b_dflash2_vtq_t4.gguf \
   --max-slots 16 --paged-kv-tokens 16384 --kv-mode int8 \
   --host 127.0.0.1 --port 8080 --ctx 8192 --no-relax --device 0
-  # 옵션: --kv-mode fp4 | --devices 0,1 | --lora adapter.gguf:0.8 | --allow-remote-images
+  # 옵션: --kv-mode fp4 | --devices 0,1 | --lora adapter.gguf:0.8 | --mmproj gemma4_mmproj.gguf --vision-tokens 280 | --allow-remote-images
 
 # 5. 다중 요청 연속 배칭 벤치마크 (sparkDash C=1..16, Best-of-3, 비트 일치 검증)
 ./build-cuda/axd bench-serve \
@@ -332,7 +332,11 @@ TTFT와 분리된 순수 프리필(`--prefill-only`, `sc_cap=4096, micro=256`, B
 - **멀티 GPU · 런타임 LoRA · Gemma 4 Small PLE · 범용 Dense 모델**:
   - **멀티 GPU 파이프라인 병렬화(`--devices 0,1,...`)**: GPU별 가용 VRAM 비례 레이어 샤딩 및 스테이지 간 활성 스트리밍(`max_logit_diff=0.00e+00`, `emb_cos=1.0000000` 검증).
   - **런타임 LoRA 어댑터(`--lora <adapter.gguf>[:scale]`)**: Attention(`Q/K/V/O`) 및 FFN(`Gate/Up/Down`) GPU `launch_lora_add` 통합, Windows 드라이브 문자 안전 파서, 분할 샤드 GGUF 지원.
-  - **Gemma 4 `E2B`/`E4B` Per-Layer Embeddings(`ple_dim`)** + SWA 비전 프리필 마스크 수정, 표준 GGML K-양자화/레거시 14종(`Q2_K..Q6_K`, `Q4_1..Q5_1`, `IQ4_NL/XS`), LayerNorm + GELU + 바이어스 + YaRN/LongRoPE 지원.
+  - **Gemma 4 네이티브 멀티모달 · 공식 Chat/Thinking/Tool Calling · 표준 GGML 28종 전체 코덱**:
+    - **Gemma 4 27L 네이티브 비전 인코더** (`--mmproj`, `--vision-tokens 70..1120`, `tools/fitq128/convert_hf_gemma4_mmproj.py`): 2D Axial RoPE(`head_dim=72`), 3×3 공간 풀링, RMS 무스케일 프로젝션 및 **`>1K` SWA 윈도우·청크 경계를 보존하는 이미지 내부 양방향 SWA FlashPrefill**(`d_vision_block_id`).
+    - **공식 Google Gemma 4 채팅 템플릿 · Thinking · 네이티브 Tool Calling**: `<|think|>`, `<|channel>thought\n...<channel|>`, `<|tool>declaration:...<tool|>`, 재귀 하강 `<|tool_call>call:...<tool_call|>` 파서, 동턴 에이전트 루프 KV 접두사 불변성, `0%`-누출 `Gemma4OutputStreamParser`, 기본 `max_tokens=4096`(`AXD_DEFAULT_MAX_TOKENS`).
+    - **`M=32` 와이드 SpecTree & DFlash v1/v2**: 최대 32노드 멀티-브랜치 투기 트리(`--spec-m 32`), `DFlash-2`(삼중선형 셀렉터 + `propose_chained_continuation`) 및 `DFlash v1`(`k_dflash1_build_proposal`) 통합, 무손실 `T>0` 비편향 동적 트리 빌더, `--spec-m 1` 드래프터 로드 생략 지원.
+    - **표준 GGML 28종 전체 포맷 + `MXFP4` (호스트 & Ampere `sm_86`/`sm_80` GPU)**: `F32, F16, BF16, Q4_0..Q8_1, Q1_0, Q2_0, Q2_K..Q8_K, IQ1_S..IQ4_XS, TQ1_0, TQ2_0, MXFP4` 전 포맷 L2-스트리밍 Warp-per-Row GEMV(`M=1..15`) + cuBLAS 텐서 코어 FP16 스트립 프리필(`M>=16`), ODR-프리 사전 업로드 GPU IQ LUT, Gemma 4 `E2B`/`E4B` PLE(`ple_dim`), `rope_freqs.weight`, Gemma 3/4 SWA RoPE 격리, LayerNorm + GELU + 바이어스 + YaRN/LongRoPE 완벽 지원.
 - **상용 OpenAI HTTP/1.1 서버 (`axd serve`) & 터미널 REPL (`axd chat`)**:
   - 영속 **HTTP/1.1 Keep-Alive**(Chunked Keep-Alive SSE 포함), 병렬 `n > 1` 선택지, GPU `logprobs`/`top_logprobs`(`0..20`), `/v1/completions` 다중 프롬프트 및 토큰 ID 배열, `POST /tokenize`, `POST /detokenize`, `GET /slots`, `GET /metrics`(Prometheus), `POST /v1/embeddings`(단일/배치, L2 정규화, float/base64).
   - **문법 제약 Tool Arguments**(강제 Tool Call JSON Schema 제약), `tools` + `response_format` 공존, Muse-Glimmer 1.5 `<atem:function_calls>` 및 `0%`-누출 `reasoning_content` 분리, 원격 비전 HTTP/HTTPS URL(`--allow-remote-images`, WinHTTP / 셸 없는 `execvp("curl")`), 내장 Web UI, 대화형 `axd chat` REPL.

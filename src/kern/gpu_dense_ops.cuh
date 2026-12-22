@@ -981,7 +981,8 @@ static __global__ void __launch_bounds__(256) k_flash_tree_attention_d128(
     const __half* __restrict__ k_scale_cache = nullptr,
     const __half* __restrict__ v_scale_cache = nullptr,
     const int32_t* __restrict__ prefix_len_ptr = nullptr,
-    const int32_t* __restrict__ block_table = nullptr) {
+    const int32_t* __restrict__ block_table = nullptr,
+    const int32_t* __restrict__ vision_block_id = nullptr) {
   constexpr int kWarps = 8;
   __shared__ alignas(16) float s_q[128];
   __shared__ alignas(16) int8_t s_q_i8[128];
@@ -1177,7 +1178,8 @@ static __global__ void __launch_bounds__(256) k_flash_tree_attention(
     const __half* __restrict__ k_scale_cache = nullptr,
     const __half* __restrict__ v_scale_cache = nullptr,
     const int32_t* __restrict__ prefix_len_ptr = nullptr,
-    const int32_t* __restrict__ block_table = nullptr) {
+    const int32_t* __restrict__ block_table = nullptr,
+    const int32_t* __restrict__ vision_block_id = nullptr) {
   constexpr int kWarps = 8;
   __shared__ alignas(16) float s_q[512];
   __shared__ alignas(16) int8_t s_q_i8[512];
@@ -1357,14 +1359,24 @@ static __global__ void __launch_bounds__(256) k_flash_tree_attention(
 
   // 2) Attend to in-window tokens `j in [0, M)`.
   const uint32_t mask_m = tree_mask ? tree_mask[m] : 0u;
+  const int vb_m = (vision_block_id != nullptr && tree_mask == nullptr) ? vision_block_id[m] : -1;
   for (int j = warp; j < M; j += kWarps) {
-    const bool visible = tree_mask ? (((mask_m >> j) & 1u) != 0u) : (j <= m);
-    if (visible && positions[j] >= min_pos) {
+    const int pj = positions[j];
+    bool visible = false;
+    if (tree_mask) {
+      visible = (((mask_m >> j) & 1u) != 0u) && (pj >= min_pos);
+    } else if (vision_block_id != nullptr) {
+      const int vb_j = vision_block_id[j];
+      visible = model::gemma4_flash_prefill_mask_allows(
+          pj, pos_m, min_pos, pj + 1, vb_m, vb_j, is_sliding, sliding_window);
+    } else {
+      visible = (j <= m) && (pj >= min_pos);
+    }
+    if (visible) {
       int slot;
       if (kv_slots) {
         slot = kv_slots[j];
       } else if (block_table) {
-        const int pj = positions[j];
         const int bid = block_table[pj >> 4];
         if (bid < 0) continue;
         slot = (bid << 4) + (pj & 15);
@@ -4222,7 +4234,8 @@ static __global__ void __launch_bounds__(WARPS * 32) k_flash_tree_attention_wide
     const __half* __restrict__ k_scale_cache = nullptr,
     const __half* __restrict__ v_scale_cache = nullptr,
     const int32_t* __restrict__ prefix_len_ptr = nullptr,
-    const int32_t* __restrict__ block_table = nullptr) {
+    const int32_t* __restrict__ block_table = nullptr,
+    const int32_t* __restrict__ vision_block_id = nullptr) {
   static_assert(HEAD_DIM == 256 || HEAD_DIM == 512, "k_flash_tree_attention_wide requires HEAD_DIM 256 or 512");
   constexpr int kWarps = WARPS;
   constexpr int kN4 = HEAD_DIM / 128;
@@ -5389,7 +5402,7 @@ inline void launch_flash_attention(
   }
   // 4) Unified Ampere sm_80/sm_86 Tensor-Core GQA Decode/SpecDecode/Tree FlashAttention (`1 <= M <= 32`, `D=128/256/512`):
   // Exact M=1 vs M=16 parity + 4x-32x GQA KV reuse + Split-KV (up to 16 splits) + Paged KV + 100% CUDA-Graph safe!
-  if (cached_cc >= 8 && (head_dim == 128 || head_dim == 256 || head_dim == 512) &&
+  if (d_vision_block_id == nullptr && cached_cc >= 8 && (head_dim == 128 || head_dim == 256 || head_dim == 512) &&
       M >= 1 && M <= 32 && d_positions != nullptr && n_head_kv > 0 && (n_head % n_head_kv == 0)) {
     const int gqa = n_head / n_head_kv;
     const int total_q = M * gqa;
@@ -5492,21 +5505,21 @@ inline void launch_flash_attention(
   }
 
   const dim3 attn_grid(static_cast<unsigned>(n_head), static_cast<unsigned>(M));
-  if (head_dim == 128) {
+  if (d_vision_block_id == nullptr && head_dim == 128) {
     k_flash_tree_attention_d128<KV_INT8><<<attn_grid, 256, 0, stream>>>(
         d_q, d_k_cache, d_v_cache, M, prefix_len, n_head, n_head_kv,
         attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
         d_positions, d_kv_slots, d_tree_mask, d_attn_out, d_k_scale, d_v_scale, d_prefix_len_ptr, d_block_table);
     return;
   }
-  if (head_dim == 256) {
+  if (d_vision_block_id == nullptr && head_dim == 256) {
     k_flash_tree_attention_wide<KV_INT8, 256, 8><<<attn_grid, 256, 0, stream>>>(
         d_q, d_k_cache, d_v_cache, M, prefix_len, n_head, n_head_kv,
         attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
         d_positions, d_kv_slots, d_tree_mask, d_attn_out, d_k_scale, d_v_scale, d_prefix_len_ptr, d_block_table);
     return;
   }
-  if (head_dim == 512) {
+  if (d_vision_block_id == nullptr && head_dim == 512) {
     k_flash_tree_attention_wide<KV_INT8, 512, 4><<<attn_grid, 128, 0, stream>>>(
         d_q, d_k_cache, d_v_cache, M, prefix_len, n_head, n_head_kv,
         attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
@@ -5516,7 +5529,8 @@ inline void launch_flash_attention(
   k_flash_tree_attention<KV_INT8><<<attn_grid, 256, 0, stream>>>(
       d_q, d_k_cache, d_v_cache, M, prefix_len, n_head, n_head_kv, head_dim,
       attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
-      d_positions, d_kv_slots, d_tree_mask, d_attn_out, d_k_scale, d_v_scale, d_prefix_len_ptr, d_block_table);
+      d_positions, d_kv_slots, d_tree_mask, d_attn_out, d_k_scale, d_v_scale, d_prefix_len_ptr, d_block_table,
+      d_vision_block_id);
 }
 
 // ---- 3c. Multi-Sequence Batched FlashAttention (Continuous Batching: Pure AR + Batched SpecDecode + Batched DFlash-2) ----
@@ -8424,7 +8438,8 @@ static __global__ void __launch_bounds__(256) k_flash_attention_fp4(
     float* __restrict__ attn_out,
     const int32_t* __restrict__ block_tables = nullptr,
     int block_table_stride = 0,
-    const int32_t* __restrict__ prefix_len_ptr = nullptr) {
+    const int32_t* __restrict__ prefix_len_ptr = nullptr,
+    const int32_t* __restrict__ vision_block_id = nullptr) {
   constexpr int kWarps = 8;
   __shared__ float s_q[512];
   __shared__ float s_max[kWarps];
@@ -8510,10 +8525,20 @@ static __global__ void __launch_bounds__(256) k_flash_attention_fp4(
         attend_slot_pinned(slot);
       }
       const uint32_t mask_m = tree_mask ? tree_mask[m] : 0u;
+      const int vb_m = (vision_block_id != nullptr && tree_mask == nullptr && seqs == nullptr) ? vision_block_id[m] : -1;
       for (int j = warp; j < sd.tok_count; j += kWarps) {
-        const bool visible = tree_mask ? (((mask_m >> j) & 1u) != 0u) : (j <= m_local);
         const int pos_j = positions ? positions[sd.tok_offset + j] : (sd.prefix_len + j);
-        if (visible && pos_j >= min_pos) {
+        bool visible = false;
+        if (tree_mask) {
+          visible = (((mask_m >> j) & 1u) != 0u) && (pos_j >= min_pos);
+        } else if (vision_block_id != nullptr && seqs == nullptr) {
+          const int vb_j = vision_block_id[j];
+          visible = model::gemma4_flash_prefill_mask_allows(
+              pos_j, pos_m, min_pos, pos_j + 1, vb_m, vb_j, is_sliding, sliding_window);
+        } else {
+          visible = (j <= m_local) && (pos_j >= min_pos);
+        }
+        if (visible) {
           int slot;
           if (kv_slots) {
             slot = kv_slots[sd.tok_offset + j];
@@ -8606,10 +8631,20 @@ static __global__ void __launch_bounds__(256) k_flash_attention_fp4(
     attend_slot(slot);
   }
   const uint32_t mask_m = tree_mask ? tree_mask[m] : 0u;
+  const int vb_m = (vision_block_id != nullptr && tree_mask == nullptr && seqs == nullptr) ? vision_block_id[m] : -1;
   for (int j = warp; j < sd.tok_count; j += kWarps) {
-    const bool visible = tree_mask ? (((mask_m >> j) & 1u) != 0u) : (j <= m_local);
     const int pos_j = positions ? positions[sd.tok_offset + j] : (sd.prefix_len + j);
-    if (visible && pos_j >= min_pos) {
+    bool visible = false;
+    if (tree_mask) {
+      visible = (((mask_m >> j) & 1u) != 0u) && (pos_j >= min_pos);
+    } else if (vision_block_id != nullptr && seqs == nullptr) {
+      const int vb_j = vision_block_id[j];
+      visible = model::gemma4_flash_prefill_mask_allows(
+          pos_j, pos_m, min_pos, pos_j + 1, vb_m, vb_j, is_sliding, sliding_window);
+    } else {
+      visible = (j <= m_local) && (pos_j >= min_pos);
+    }
+    if (visible) {
       int slot;
       if (kv_slots) {
         slot = kv_slots[sd.tok_offset + j];

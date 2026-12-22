@@ -150,20 +150,6 @@ struct alignas(16) DecodeStepMeta {
   uint32_t tree_mask[kMaxSpecWindow];
 };
 
-struct DecodeGraphKey {
-  int M = 0;
-  uint8_t has_slots_swa = 0;
-  uint8_t has_slots_glob = 0;
-  uint8_t has_tree_mask = 0;
-  uint8_t last_token_logits_only = 0;
-  uint8_t need_host_logits = 0;
-  uint8_t want_top20 = 0;
-  uint8_t has_taps = 0;
-  uint8_t vtq_gpu_embd = 0;
-  uint8_t long_rope_active = 0;
-  bool operator==(const DecodeGraphKey& o) const = default;
-};
-
 struct DecodeGraphEntry {
   DecodeGraphKey key;
   int seen = 0;
@@ -590,6 +576,8 @@ struct GgufEngineImpl {
   int max_kv_dim = 0;
   int max_n_ff = 0;
   int max_n_cpu = 0;
+  int32_t* d_vision_block_id = nullptr;
+  std::vector<int32_t> h_vision_block_id;
 
   float* d_x = nullptr;
   float* d_x_norm = nullptr;
@@ -694,6 +682,7 @@ struct GgufEngineImpl {
   uint16_t* d_tap_bf16 = nullptr;
   size_t d_tap_alloc_bytes = 0;
   PrefillTapCallback on_prefill_tap_chunk;
+  int prefill_tap_min_pos = 0;
 
   std::unique_ptr<kern::cpu::CpuFfnPool> cpu_pool;
 
@@ -857,6 +846,7 @@ struct GgufEngineImpl {
         max_batch = std::min(1024, promo_cap);
       }
     }
+    stats.max_batch = max_batch;
 
     // Host token embedding table copy + GPU output norm & head + optional Gemma 4 PLE
     embd_type = rw.token_embd.type;
@@ -962,11 +952,14 @@ struct GgufEngineImpl {
       rt.h_b_ffn_gate = lw.b_ffn_gate;
       rt.h_b_ffn_up = lw.b_ffn_up;
 
-      if (ls.needs_custom_rope_table() && ls.rope_dim > 0 && ls.rope_base > 0.0f) {
+      const bool use_layer_rf = model::layer_uses_rope_freqs(spec, ls) && !rw.rope_freqs.empty();
+      if ((ls.needs_custom_rope_table() || use_layer_rf) && ls.rope_dim > 0 && ls.rope_base > 0.0f) {
+        const std::span<const float> rf_span =
+            use_layer_rf ? std::span<const float>(rw.rope_freqs) : std::span<const float>{};
         std::vector<float> inv_s;
-        model::compute_rope_inv_freq(ls, 1, inv_s, rt.rope_mscale_short);
+        model::compute_rope_inv_freq(ls, 1, inv_s, rt.rope_mscale_short, rf_span);
         rt.d_rope_inv_freq_short = upload_fp32_vec(inv_s);
-        if (ls.rope_scaling_kind == model::RopeScalingKind::LongRoPE && !ls.rope_long_factor.empty()) {
+        if (!use_layer_rf && ls.rope_scaling_kind == model::RopeScalingKind::LongRoPE && !ls.rope_long_factor.empty()) {
           std::vector<float> inv_l;
           model::compute_rope_inv_freq(ls, ls.rope_llama3_orig_ctx + 1, inv_l, rt.rope_mscale_long);
           rt.d_rope_inv_freq_long = upload_fp32_vec(inv_l);
@@ -1610,6 +1603,10 @@ struct GgufEngineImpl {
     AXD_CU_CK(cudaMalloc(&d_slots_swa, mb * sizeof(int32_t)));
     AXD_CU_CK(cudaMalloc(&d_slots_glob, mb * sizeof(int32_t)));
     AXD_CU_CK(cudaMalloc(&d_tree_mask, static_cast<size_t>(max_decode_m) * sizeof(uint32_t)));
+    if (spec.family == model::Family::Gemma4) {
+      AXD_CU_CK(cudaMalloc(&d_vision_block_id, mb * sizeof(int32_t)));
+      h_vision_block_id.resize(mb, -1);
+    }
     if (max_slots > 1) {
       AXD_CU_CK(cudaMalloc(&d_batch_seqs_swa, static_cast<size_t>(kMaxBatchSlots) * sizeof(kern::gpu::BatchSeqDesc)));
       AXD_CU_CK(cudaMalloc(&d_batch_seqs_glob, static_cast<size_t>(kMaxBatchSlots) * sizeof(kern::gpu::BatchSeqDesc)));
@@ -1635,18 +1632,37 @@ struct GgufEngineImpl {
       AXD_CU_CK(cudaMalloc(&d_x_sum, mb * max_nb128 * sizeof(float)));
     }
     bool has_non_trellis_layer_weights = false;
+    bool any_iq_weights = false;
     auto is_generic_tc_type = [](uint32_t t) -> bool {
       return !vx::quant::fitq::is_fitq(static_cast<int>(t)) &&
              !vx::quant::vtq::is_vtq(static_cast<int>(t)) &&
              t != static_cast<uint32_t>(vx::GgmlType::F32);
     };
-    for (const auto& ls : spec.layers) {
-      if (is_generic_tc_type(ls.eff_wq_type()) || is_generic_tc_type(ls.eff_wk_type()) ||
-          is_generic_tc_type(ls.eff_wv_type()) || is_generic_tc_type(ls.eff_wo_type()) ||
-          (ls.has_ffn_gate && is_generic_tc_type(ls.eff_ffn_gate_type())) ||
-          is_generic_tc_type(ls.eff_ffn_up_type()) || is_generic_tc_type(ls.eff_ffn_down_type())) {
-        has_non_trellis_layer_weights = true;
-        break;
+    auto note_weight_type = [&](uint32_t t) {
+      if (is_generic_tc_type(t)) has_non_trellis_layer_weights = true;
+      if (kern::gpu::ggml_gpu::needs_iq_tables(t)) any_iq_weights = true;
+    };
+    note_weight_type(head_type);
+    if (has_ple) note_weight_type(ple_model_proj_type);
+    for (int l = stage.l_begin; l < stage.l_end; ++l) {
+      const auto& ls = spec.layers[l];
+      note_weight_type(ls.eff_wq_type());
+      note_weight_type(ls.eff_wk_type());
+      note_weight_type(ls.eff_wv_type());
+      if (ls.has_attn_gate) note_weight_type(ls.eff_wgate_type());
+      note_weight_type(ls.eff_wo_type());
+      if (ls.has_ffn_gate) note_weight_type(ls.eff_ffn_gate_type());
+      note_weight_type(ls.eff_ffn_up_type());
+      note_weight_type(ls.eff_ffn_down_type());
+      if (has_ple) {
+        note_weight_type(layers[l].ple_gate_type);
+        note_weight_type(layers[l].ple_proj_type);
+      }
+    }
+    if (any_iq_weights) {
+      // Pre-upload GGML IQ lookup tables to VRAM before any CUDA Graph capture.
+      if (!kern::gpu::ggml_gpu::ensure_ggml_tables_uploaded(cfg.device)) {
+        vx::fail("HybridDenseEngine: failed to upload GGML IQ LUTs to GPU {}", cfg.device);
       }
     }
     if (use_wmma_fp16) {
@@ -1806,6 +1822,7 @@ struct GgufEngineImpl {
     gpu_sampler.free_all();
     cf(d_kv_commit_descs);
     cf(d_positions); cf(d_slots_swa); cf(d_slots_glob); cf(d_tree_mask);
+    cf(d_vision_block_id); h_vision_block_id.clear();
     cf(d_batch_seqs_swa); cf(d_batch_seqs_glob); cf(d_tok_seq_id);
     cf(d_batch_commit_src_swa); cf(d_batch_commit_dst_swa);
     cf(d_batch_commit_src_glob); cf(d_batch_commit_dst_glob);
@@ -2290,14 +2307,14 @@ struct GgufEngineImpl {
                                 cudaMemcpyHostToDevice, compute_stream));
     }
 
-    const bool full_vram_decode = (!is_prefill_chunk) && (!any_non_sp_gpu_slice) &&
-                                  (!use_paged_kv) && (!kv_fp4) && (!has_ple) && (max_lora_rank == 0) &&
-                                  (stage.l_begin == 0 && stage.l_end == spec.n_layer) &&
-                                  (h_in_hidden_override == nullptr && h_out_hidden_override == nullptr) &&
-                                  chunk_mm_spans.empty() && (batch_args == nullptr) &&
-                                  (active_prefill_slot == 0) &&
-                                  (M >= 1 && M <= kMaxSpecWindow) &&
-                                  (h_step_meta_pin != nullptr && d_step_meta != nullptr);
+    const bool full_vram_decode =
+        can_use_full_vram_decode_graph(is_prefill_chunk, skip_lm_head, any_non_sp_gpu_slice,
+                                       !chunk_mm_spans.empty(), M,
+                                       (h_step_meta_pin != nullptr && d_step_meta != nullptr)) &&
+        (!use_paged_kv) && (!kv_fp4) && (!has_ple) && (max_lora_rank == 0) &&
+        (stage.l_begin == 0 && stage.l_end == spec.n_layer) &&
+        (h_in_hidden_override == nullptr && h_out_hidden_override == nullptr) &&
+        (batch_args == nullptr) && (active_prefill_slot == 0);
 
     const int32_t* eff_d_positions = d_positions;
     const int32_t* eff_d_slots_swa = h_slots_swa ? d_slots_swa : nullptr;
@@ -2332,6 +2349,25 @@ struct GgufEngineImpl {
       if (h_tree_mask) {
         AXD_CU_CK(cudaMemcpyAsync(d_tree_mask, h_tree_mask, static_cast<size_t>(M) * sizeof(uint32_t),
                                   cudaMemcpyHostToDevice, compute_stream));
+      }
+    }
+
+    const int32_t* eff_d_vision_block_id = nullptr;
+    if (M >= 1 && spec.family == model::Family::Gemma4 && !chunk_mm_spans.empty() &&
+        d_vision_block_id != nullptr && M <= static_cast<int>(h_vision_block_id.size())) {
+      std::fill_n(h_vision_block_id.data(), M, -1);
+      int next_bid = 0;
+      for (const auto& sp : chunk_mm_spans) {
+        if (sp.num_tokens > 0 && sp.embeds_f32 != nullptr &&
+            sp.token_offset >= 0 && sp.token_offset + sp.num_tokens <= M) {
+          std::fill_n(h_vision_block_id.data() + sp.token_offset, sp.num_tokens, next_bid++);
+        }
+      }
+      if (next_bid > 0) {
+        AXD_CU_CK(cudaMemcpyAsync(d_vision_block_id, h_vision_block_id.data(),
+                                  static_cast<size_t>(M) * sizeof(int32_t),
+                                  cudaMemcpyHostToDevice, compute_stream));
+        eff_d_vision_block_id = d_vision_block_id;
       }
     }
 
@@ -2631,7 +2667,8 @@ struct GgufEngineImpl {
                 ls.n_head, ls.n_head_kv, ls.head_dim,
                 ls.attn_scale, ls.attn_softcap, ls.is_sliding, ls.sliding_window, ring_or_cap,
                 eff_d_positions, d_attn_slots, eff_d_tree_mask, d_attn_out,
-                d_layer_bt_single, d_layer_bt_single ? 1 : 0, eff_d_prefix_ptr);
+                d_layer_bt_single, d_layer_bt_single ? 1 : 0, eff_d_prefix_ptr,
+                ls.is_sliding ? eff_d_vision_block_id : nullptr);
           }
           pt1(ls.is_sliding ? 4 : 5);
         } else if (kv_int8) {
@@ -2667,7 +2704,8 @@ struct GgufEngineImpl {
                 ls.attn_scale, ls.attn_softcap, ls.is_sliding, ls.sliding_window, ring_or_cap,
                 eff_d_positions, d_attn_slots, eff_d_tree_mask,
                 d_attn_out, layer_k_scale, layer_v_scale, eff_d_prefix_ptr,
-                nullptr, d_layer_bt_single);
+                nullptr, d_layer_bt_single,
+                ls.is_sliding ? eff_d_vision_block_id : nullptr);
           }
           pt1(ls.is_sliding ? 4 : 5);  // FlashAttn SWA(4) vs Global(5)
         } else {
@@ -2703,7 +2741,8 @@ struct GgufEngineImpl {
                 ls.attn_scale, ls.attn_softcap, ls.is_sliding, ls.sliding_window, ring_or_cap,
                 eff_d_positions, d_attn_slots, eff_d_tree_mask,
                 d_attn_out, nullptr, nullptr, eff_d_prefix_ptr,
-                nullptr, d_layer_bt_single);
+                nullptr, d_layer_bt_single,
+                ls.is_sliding ? eff_d_vision_block_id : nullptr);
           }
           pt1(ls.is_sliding ? 4 : 5);
         }
@@ -3089,7 +3128,8 @@ struct GgufEngineImpl {
               rt.d_ple_post_norm, rt.d_layer_scalar, spec.n_embd, post_eps, spec.norm_add_unit_offset);
         }
 
-        if (d_tap_bf16 != nullptr && !tap_layer_ids.empty()) {
+        if (d_tap_bf16 != nullptr && !tap_layer_ids.empty() &&
+            (!is_prefill_chunk || prefill_tap_min_pos <= 0 || (prefix_before + M > prefill_tap_min_pos))) {
           const int num_taps = static_cast<int>(tap_layer_ids.size());
           const int tap_tot = M * spec.n_embd;
           for (int ts = 0; ts < num_taps; ++ts) {
@@ -3170,20 +3210,13 @@ struct GgufEngineImpl {
     };
 
     if (full_vram_decode && !cuda_graph_disabled) {
-      DecodeGraphKey key{};
-      key.M = M;
-      key.has_slots_swa = h_slots_swa ? 1 : 0;
-      key.has_slots_glob = h_slots_glob ? 1 : 0;
-      key.has_tree_mask = h_tree_mask ? 1 : 0;
-      key.last_token_logits_only = last_token_logits_only ? 1 : 0;
-      key.need_host_logits = need_host_logits ? 1 : 0;
-      key.want_top20 = want_top20 ? 1 : 0;
-      key.has_taps = (d_tap_bf16 != nullptr && !tap_layer_ids.empty()) ? 1 : 0;
-      key.vtq_gpu_embd = gpu_vtq_deq ? 1 : 0;
-      key.long_rope_active = (!layers.empty() && layers[0].d_rope_inv_freq_long != nullptr &&
-                              (prefix_before + M) > spec.layers[0].rope_llama3_orig_ctx)
-                                 ? 1
-                                 : 0;
+      const bool long_rope = (!layers.empty() && layers[0].d_rope_inv_freq_long != nullptr &&
+                              (prefix_before + M) > spec.layers[0].rope_llama3_orig_ctx);
+      const DecodeGraphKey key = make_decode_graph_key(
+          M, h_slots_swa != nullptr, h_slots_glob != nullptr, h_tree_mask != nullptr,
+          last_token_logits_only, need_host_logits, want_top20,
+          (d_tap_bf16 != nullptr && !tap_layer_ids.empty()), gpu_vtq_deq,
+          /*kv_split_bucket=*/0, skip_lm_head, (eff_d_vision_block_id != nullptr), long_rope);
 
       DecodeGraphEntry* entry = nullptr;
       for (auto& g : decode_graphs) {
@@ -4182,24 +4215,8 @@ class GgufEngineBackend final : public EngineBackend {
       ~ActiveSlotReset() { ref = 0; }
     } slot_guard{impl_->active_prefill_slot};
     impl_->active_prefill_slot = slot_id;
-    for (const auto& sp : mm_spans) {
-      if (sp.num_tokens <= 0) continue;
-      if (!sp.embeds_f32) vx::fail("HybridDenseEngine::prefill: null multimodal embeds_f32 span");
-      if (sp.hidden_size > 0 && sp.hidden_size != impl_->spec.n_embd) {
-        vx::fail("HybridDenseEngine::prefill: vision hidden_size {} != target n_embd {}",
-                 sp.hidden_size, impl_->spec.n_embd);
-      }
-      const size_t need_elems = static_cast<size_t>(sp.num_tokens) * static_cast<size_t>(impl_->spec.n_embd);
-      if (sp.num_elems > 0 && sp.num_elems < need_elems) {
-        vx::fail("HybridDenseEngine::prefill: multimodal embeds buffer too small ({} < {})",
-                 sp.num_elems, need_elems);
-      }
-      if (sp.token_offset < 0 ||
-          static_cast<size_t>(sp.token_offset) + static_cast<size_t>(sp.num_tokens) > prompt_tokens.size()) {
-        vx::fail("HybridDenseEngine::prefill: multimodal span [{}, {}) out of prompt bounds ({})",
-                 sp.token_offset, sp.token_offset + sp.num_tokens, prompt_tokens.size());
-      }
-    }
+    const size_t pf_chunk_cap = static_cast<size_t>(impl_->max_batch);
+    validate_prefill_mm_spans(impl_->spec.family, impl_->spec.n_embd, prompt_tokens.size(), pf_chunk_cap, mm_spans);
     const auto t0 = std::chrono::steady_clock::now();
     if (impl_->pf_prof_enabled) {
       for (int i = 0; i < 15; ++i) impl_->pf_prof_ms[i] = 0.0;
@@ -4216,19 +4233,21 @@ class GgufEngineBackend final : public EngineBackend {
       const char* e = std::getenv("AXD_DISABLE_SUPERCHUNK");
       return e && e[0] == '1';
     }();
+    const bool gemma4_mm = (impl_->spec.family == model::Family::Gemma4 && !mm_spans.empty());
     bool used_superchunk = false;
-    if (!sc_disabled && !impl_->use_paged_kv && !impl_->kv_fp4 && !impl_->has_ple &&
+    if (!sc_disabled && !gemma4_mm && !impl_->use_paged_kv && !impl_->kv_fp4 && !impl_->has_ple &&
         impl_->max_lora_rank == 0 && slot_id == 0 &&
         impl_->stage.l_begin == 0 && impl_->stage.l_end == impl_->spec.n_layer &&
         impl_->any_non_sp_gpu_slice && total > static_cast<size_t>(micro_tile)) {
       used_superchunk = impl_->try_prefill_layer_first_superchunk(
           prompt_tokens, last_logits_out, mm_spans, micro_tile, next_tok);
     }
-    const size_t pf_chunk_cap = static_cast<size_t>(impl_->max_batch);
     std::vector<MultimodalEmbedSpan> chunk_spans;
-    for (size_t off = 0; !used_superchunk && off < total; off += pf_chunk_cap) {
-      const int chunk = static_cast<int>(std::min<size_t>(pf_chunk_cap, total - off));
-      const bool is_last = (off + chunk == total);
+    for (size_t off = 0; !used_superchunk && off < total; ) {
+      const size_t chunk_sz = plan_prefill_chunk_size(
+          impl_->spec.family, off, total, sl, pf_chunk_cap, /*l2_adaptive_pf_chunk=*/false, mm_spans);
+      const int chunk = static_cast<int>(chunk_sz);
+      const bool is_last = (off + chunk_sz == total);
       std::vector<int32_t> pos(static_cast<size_t>(chunk));
       std::vector<int32_t> sl_swa, sl_glob;
       if (impl_->use_paged_kv) {
@@ -4297,10 +4316,14 @@ class GgufEngineBackend final : public EngineBackend {
         impl_->seq_len = sl;
         impl_->max_seq_since_reset = impl_->slot_max_seq[0];
       }
-      if (impl_->on_prefill_tap_chunk && impl_->d_tap_bf16 != nullptr) {
+      if (impl_->on_prefill_tap_chunk && impl_->d_tap_bf16 != nullptr &&
+          (impl_->prefill_tap_min_pos <= 0 || (chunk_start_pos + chunk > impl_->prefill_tap_min_pos))) {
         AXD_CU_CK(cudaStreamSynchronize(impl_->compute_stream));
         const size_t tap_row_elems = impl_->tap_layer_ids.size() * static_cast<size_t>(impl_->spec.n_embd);
-        for (int sub = 0; sub < chunk; sub += kPrefillChunkSize) {
+        const int start_sub = (impl_->prefill_tap_min_pos > chunk_start_pos)
+                                  ? (impl_->prefill_tap_min_pos - chunk_start_pos)
+                                  : 0;
+        for (int sub = start_sub; sub < chunk; sub += kPrefillChunkSize) {
           const int n_sub = std::min(kPrefillChunkSize, chunk - sub);
           impl_->on_prefill_tap_chunk(impl_->d_tap_bf16 + static_cast<size_t>(sub) * tap_row_elems,
                                       chunk_start_pos + sub, n_sub);
@@ -4315,6 +4338,7 @@ class GgufEngineBackend final : public EngineBackend {
                                     cudaMemcpyDeviceToHost, impl_->compute_stream));
         }
       }
+      off += chunk_sz;
     }
     AXD_CU_CK(cudaStreamSynchronize(impl_->compute_stream));
 
@@ -5055,12 +5079,14 @@ class GgufEngineBackend final : public EngineBackend {
   }
 
   void configure_target_taps(std::span<const int32_t> layer_ids,
-                             PrefillTapCallback on_prefill_chunk) override {
+                             PrefillTapCallback on_prefill_chunk,
+                             int min_prefill_tap_pos = 0) override {
     AXD_CU_CK(cudaSetDevice(impl_->cfg.device));
     const bool same_layers =
         (layer_ids.size() == impl_->tap_layer_ids.size()) &&
         std::equal(layer_ids.begin(), layer_ids.end(), impl_->tap_layer_ids.begin());
     impl_->on_prefill_tap_chunk = std::move(on_prefill_chunk);
+    impl_->prefill_tap_min_pos = std::max(0, min_prefill_tap_pos);
     if (same_layers && (layer_ids.empty() || impl_->d_tap_bf16 != nullptr)) {
       return;
     }
@@ -5124,7 +5150,10 @@ class PipelineEngineBackend final : public EngineBackend {
                         const plan::SplitPlan& full_plan)
       : stages_(std::move(stages)), full_plan_(full_plan) {
     if (stages_.empty()) vx::fail("PipelineEngineBackend: empty stages");
-    hidden_bounce_.resize(static_cast<size_t>(kPrefillChunkSize) *
+    int min_mb = stages_.front()->stats().max_batch;
+    for (const auto& st : stages_) min_mb = std::min(min_mb, st->stats().max_batch);
+    stats_.max_batch = std::max(1, min_mb);
+    hidden_bounce_.resize(static_cast<size_t>(std::max(kPrefillChunkSize, stats_.max_batch)) *
                           static_cast<size_t>(stages_.front()->spec().n_embd));
   }
 
@@ -5222,10 +5251,13 @@ class PipelineEngineBackend final : public EngineBackend {
     const auto t0 = std::chrono::steady_clock::now();
     int32_t next_tok = 0;
     const int d = spec().n_embd;
+    const size_t pf_cap = static_cast<size_t>(std::max(1, stats_.max_batch));
+    validate_prefill_mm_spans(spec().family, d, prompt_tokens.size(), pf_cap, mm_spans);
     std::vector<float> buf_a, buf_b;
     std::vector<MultimodalEmbedSpan> chunk_mm;
-    for (size_t off = 0; off < prompt_tokens.size(); off += static_cast<size_t>(kPrefillChunkSize)) {
-      const size_t chunk = std::min<size_t>(static_cast<size_t>(kPrefillChunkSize), prompt_tokens.size() - off);
+    for (size_t off = 0; off < prompt_tokens.size(); ) {
+      const size_t chunk = plan_prefill_chunk_size(
+          spec().family, off, prompt_tokens.size(), slot_seq_len(slot_id), pf_cap, false, mm_spans);
       const bool is_last = (off + chunk == prompt_tokens.size());
       chunk_mm.clear();
       const int c_lo = static_cast<int>(off), c_hi = c_lo + static_cast<int>(chunk);
@@ -5252,6 +5284,7 @@ class PipelineEngineBackend final : public EngineBackend {
                                            is_final && keep_device_logits,
                                            is_final ? &next_tok : nullptr);
       }
+      off += chunk;
     }
     const auto t1 = std::chrono::steady_clock::now();
     stats_.prefill_tokens += prompt_tokens.size();
@@ -5346,7 +5379,7 @@ class PipelineEngineBackend final : public EngineBackend {
     return stages_.back()->sample_gpu_residual_row(row, t, mp, rmax, rZ, sub, u, rm, mw);
   }
   void prefetch_layer0_dma() override { stages_.front()->prefetch_layer0_dma(); }
-  void configure_target_taps(std::span<const int32_t>, PrefillTapCallback) override {}
+  void configure_target_taps(std::span<const int32_t>, PrefillTapCallback, int) override {}
   const uint16_t* tap_buffer_bf16() const override { return nullptr; }
   int tap_concat_dim() const override { return 0; }
   SharedHeadView shared_output_head() const override { return stages_.back()->shared_output_head(); }
@@ -5565,8 +5598,9 @@ void HybridDenseEngine::commit_tree_path(std::span<const int32_t> accepted_nodes
 void HybridDenseEngine::prefetch_layer0_dma() { backend_->prefetch_layer0_dma(); }
 
 void HybridDenseEngine::configure_target_taps(std::span<const int32_t> layer_ids,
-                                              PrefillTapCallback on_prefill_chunk) {
-  backend_->configure_target_taps(layer_ids, std::move(on_prefill_chunk));
+                                              PrefillTapCallback on_prefill_chunk,
+                                              int min_prefill_tap_pos) {
+  backend_->configure_target_taps(layer_ids, std::move(on_prefill_chunk), min_prefill_tap_pos);
 }
 
 const uint16_t* HybridDenseEngine::tap_buffer_bf16() const { return backend_->tap_buffer_bf16(); }

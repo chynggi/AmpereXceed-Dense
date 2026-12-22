@@ -12,7 +12,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT" /></a>
 </p>
 
-**AmpereXceed-Dense (`axd`)** is a native C++20/CUDA inference engine for **NVIDIA Ampere (`sm_86` RTX 30-Series / A4000–A6000 & `sm_80` A100 / CMP 170HX)**, built for **Full-VRAM Peak Roofline Serving**, **Continuous Batching (`C=1..32`) with Zero-Copy Paged Radix KV & 4-Bit FP4-KV**, and **Extreme 3-Way Hybrid Offloading** (`Static VRAM || Async PCIe H2D DMA || Multi-NUMA AVX2 CPU`) of **Muse-Glimmer-1.5-30B** and dense LLMs/VLMs in **Official `FITQ 1.0` (`.fitq`)**, **`FITQ-128` / `VTQ-128` (`.gguf`)**, and standard GGML K-quant formats.
+**AmpereXceed-Dense (`axd`)** is a native C++20/CUDA inference engine for **NVIDIA Ampere (`sm_86` RTX 30-Series / A4000–A6000 & `sm_80` A100 / CMP 170HX)**, built for **Full-VRAM Peak Roofline Serving**, **Continuous Batching (`C=1..32`) with Zero-Copy Paged Radix KV & 4-Bit FP4-KV**, **Native Gemma 4 & Muse-Glimmer Vision/Thinking/Tool Calling**, and **Extreme 3-Way Hybrid Offloading** (`Static VRAM || Async PCIe H2D DMA || Multi-NUMA AVX2 CPU`) across **Official `FITQ 1.0` (`.fitq`)**, **`FITQ-128` / `VTQ-128` (`.gguf`)**, and **all 28 standard GGML GGUF formats + `MXFP4`**.
 
 - On a **24 GB GeForce RTX 3090 (`sm_86`, Full-VRAM)** running **NVFP4-class+ [`Muse-Glimmer-1.5-30B-FITQ-4.5bpw`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-FITQ-4.5bpw)** (`15.70 GiB` VRAM, `Eff=4.84 bpw`):
   - **Multi-Request Continuous Batching (`v0.7.1`, `C=1..16`, `390W` stock TDP)**: up to **`1,305.26 tok/s` E2E / `1,929.65 tok/s` pure decode** (`structured_c16`, `81.6 tok/s/user`, `parity=16/16`, **`+75.6%`** over `v0.7.0`) & **`771.63 tok/s` E2E / `1,031.21 tok/s` pure decode** (`code_c16`, **`+57.8%`**) with **100% lossless Batched `DFlash-2`**, **`546.67 tok/s` E2E / `628.60 tok/s` pure decode** (**`14.3×`** vs `C=1`, `parity=16/16`) Pure AR, **`383.09 tok/s`** 16-client live HTTP/1.1 Keep-Alive SSE, and **`243.1 MiB`** 16K-token **4-bit `NVFP4+FWHT-32` Paged KV** (`-45.5%` vs INT8) with **`716.98 tok/s`** (`C=8`) via Zero-Copy Radix Prefix Sharing.
@@ -59,7 +59,7 @@ cmake -S . -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DAXD_CUDA_ARCH="86-real;80-real" -DAXD_WERROR=ON
 cmake --build build-cuda --parallel 8
 
-# Host unit tests (19/19) & live GPU/CPU kernel parity check (0 failures)
+# Host unit tests (24/24) & live GPU/CPU kernel parity check (0 failures)
 ./build-cuda/axd-host-tests
 ./build-cuda/axd kcheck --device 0
 ```
@@ -71,7 +71,7 @@ cmake -S . -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release `
   -DAXD_CUDA_ARCH="86-real;80-real" -DAXD_WERROR=ON
 cmake --build build-cuda --parallel 8
 
-# Host unit tests (19/19) & live GPU/CPU kernel parity check (0 failures)
+# Host unit tests (24/24) & live GPU/CPU kernel parity check (0 failures)
 .\build-cuda\axd-host-tests.exe
 .\build-cuda\axd.exe kcheck --device 0
 ```
@@ -120,7 +120,7 @@ python3 tools/fitq128/convert_hf_dflash_fitq.py \
   --drafter ./models/muse_glimmer_1_5_30b_dflash2_vtq_t4.gguf \
   --max-slots 16 --paged-kv-tokens 16384 --kv-mode int8 \
   --host 127.0.0.1 --port 8080 --ctx 8192 --no-relax --device 0
-  # Optional: --kv-mode fp4 | --devices 0,1 | --lora adapter.gguf:0.8 | --allow-remote-images
+  # Optional: --kv-mode fp4 | --devices 0,1 | --lora adapter.gguf:0.8 | --mmproj gemma4_mmproj.gguf --vision-tokens 280 | --allow-remote-images
 
 # 5. Multi-Request Continuous Batching Benchmark (sparkDash C=1..16, Best-of-3, Bit-Exact Parity)
 ./build-cuda/axd bench-serve \
@@ -331,7 +331,11 @@ Pure prefill separated from TTFT (`--prefill-only`, `sc_cap=4096, micro=256`, Be
 - **Multi-GPU, LoRA, Gemma 4 Small PLE & Universal Dense Models**:
   - **Multi-GPU Pipeline Parallelism (`--devices 0,1,...`)**: proportional VRAM layer sharding with bit-exact inter-stage activation streaming (verified `max_logit_diff=0.00e+00`, `emb_cos=1.0000000`).
   - **Runtime LoRA Adapters (`--lora <adapter.gguf>[:scale]`)**: GPU `launch_lora_add` on Attention (`Q/K/V/O`) and FFN (`Gate/Up/Down`) with Windows drive-letter-safe CLI parsing and multi-shard split GGUF support.
-  - **Gemma 4 `E2B`/`E4B` Per-Layer Embeddings (`ple_dim`)** + SWA vision prefill mask fix, plus 14 standard GGML K-quant / legacy quant formats (`Q2_K..Q6_K`, `Q4_1..Q5_1`, `IQ4_NL/XS`), LayerNorm + GELU + biases + YaRN/LongRoPE.
+  - **Gemma 4 Full Multimodal, Native Chat/Thinking/Tools & All-28 GGML Codecs**:
+    - **Native Gemma 4 27L Vision Encoder** (`--mmproj`, `--vision-tokens 70..1120`, `tools/fitq128/convert_hf_gemma4_mmproj.py`) with 2D axial RoPE (`head_dim=72`), 3×3 spatial pooling, RMS-no-scale projection, and **bidirectional intra-image SWA FlashPrefill** (`d_vision_block_id`) preserving `>1K` SWA window bounds and chunk-boundary integrity.
+    - **Official Gemma 4 Chat Template, Thinking & Native Tool Calling**: `<|think|>`, `<|channel>thought\n...<channel|>`, `<|tool>declaration:...<tool|>`, recursive-descent `<|tool_call>call:...<tool_call|>` parser, same-turn agentic loop KV prefix preservation, `0%`-leak `Gemma4OutputStreamParser`, and default `max_tokens=4096` (`AXD_DEFAULT_MAX_TOKENS`).
+    - **`M=32` Wide SpecTree & DFlash v1/v2**: Supports up to 32-node multi-branch speculative trees (`--spec-m 32`), both `DFlash-2` (trilinear selector + `propose_chained_continuation`) and `DFlash v1` (`k_dflash1_build_proposal`), lossless `T>0` unbiased dynamic tree builder, and `--spec-m 1` drafter-load bypass.
+    - **All 28 Standard GGML GGUF Formats + `MXFP4` (Host + Ampere `sm_86`/`sm_80` GPU)**: `F32, F16, BF16, Q4_0..Q8_1, Q1_0, Q2_0, Q2_K..Q8_K, IQ1_S..IQ4_XS, TQ1_0, TQ2_0, MXFP4` with L2-streaming warp-per-row GEMV (`M=1..15`), cuBLAS Tensor Core FP16 strip prefill (`M>=16`), ODR-free pre-uploaded GPU IQ LUTs, Gemma 4 `E2B`/`E4B` PLE (`ple_dim`), `rope_freqs.weight`, Gemma 3/4 SWA RoPE isolation, LayerNorm + GELU + biases + YaRN/LongRoPE.
 - **Commercial OpenAI HTTP/1.1 Server (`axd serve`) & Terminal REPL (`axd chat`)**:
   - Persistent **HTTP/1.1 Keep-Alive** (including chunked Keep-Alive SSE), parallel `n > 1` choices, GPU `logprobs`/`top_logprobs` (`0..20`), `/v1/completions` multi-prompt & token-ID arrays, `POST /tokenize`, `POST /detokenize`, `GET /slots`, `GET /metrics` (Prometheus), and `POST /v1/embeddings` (single/batch, L2-norm, float/base64).
   - **Constrained Tool Arguments** (JSON Schema grammar on forced tool calls), `tools` + `response_format` coexistence, Muse-Glimmer 1.5 `<atem:function_calls>` & `0%`-leak `reasoning_content` separation, remote Vision HTTP/HTTPS URLs (`--allow-remote-images`, WinHTTP / shell-free `execvp("curl")`), built-in Web UI, and interactive `axd chat` REPL.

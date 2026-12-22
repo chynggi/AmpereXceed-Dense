@@ -27,6 +27,7 @@
 #include "kern/arch_policy.cuh"
 #include "kern/cublas_loader.h"
 #include "kern/fitq_sp.cuh"
+#include "kern/gpu_ggml_dequant_sm86.cuh"
 #include "kern/gpu_vtq_sm70.cuh"
 #include "quant/fitq.h"
 #include "quant/vtq.h"
@@ -4762,6 +4763,18 @@ inline void launch_dense_linear_segs_cuda(cudaStream_t stream, uint32_t type,
         return;
       default:
         break;
+    }
+  }
+  if (ggml_gpu::is_standard_ggml_gpu_type(type)) {
+    if (!exact_fp32 && allow_tc && M >= 16 && d_w_unpack_scratch != nullptr && unpack_scratch_bytes > 0) {
+      drain_prefill_overlap_if_pending(stream, d_w_unpack_scratch);
+    }
+    // Always pass d_x_f16 = nullptr here so FWHT/Quadpair-rotated `d_x_rot_f16` from FITQ/VTQ is never
+    // aliased as raw FP16; dispatch_ggml_standard_linear_sm86 casts clean `d_x` into scratch safely.
+    if (ggml_gpu::dispatch_ggml_standard_linear_sm86(
+            stream, type, d_w, rb, N, K, d_x, ldx, /*d_x_f16=*/nullptr, M, out_segs, accumulate,
+            exact_fp32, allow_tc, d_w_unpack_scratch, unpack_scratch_bytes)) {
+      return;
     }
   }
   if (!exact_fp32 && allow_tc && M >= 16 && d_w_unpack_scratch != nullptr && unpack_scratch_bytes > 0) {

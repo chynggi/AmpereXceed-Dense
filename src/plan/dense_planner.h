@@ -12,12 +12,40 @@
 //      so GPU filters active GeGLU channels and CPU only reads `up + down^T` slabs for active neurons (`~30-45%`)!
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
+#include "core/error.h"
 #include "model/dense_model.h"
 #include "probe/probe.h"
 
 namespace axd::plan {
+
+enum class ParallelPref : uint8_t {
+  Auto = 0,
+  TensorParallel = 1,
+  Pipeline = 2,
+};
+
+enum class TpLinkMode : uint8_t {
+  Auto = 0,
+  P2P = 1,
+  Host = 2,
+};
+
+inline ParallelPref parse_parallel_pref(std::string_view s) {
+  if (s == "auto" || s.empty()) return ParallelPref::Auto;
+  if (s == "tp" || s == "tp2" || s == "tensor") return ParallelPref::TensorParallel;
+  if (s == "pp" || s == "pipeline") return ParallelPref::Pipeline;
+  vx::fail("Unknown --parallel '{}' (expected auto, tp, or pp)", s);
+}
+
+inline TpLinkMode parse_tp_link_mode(std::string_view s) {
+  if (s == "auto" || s.empty()) return TpLinkMode::Auto;
+  if (s == "p2p" || s == "nvlink") return TpLinkMode::P2P;
+  if (s == "host" || s == "ring") return TpLinkMode::Host;
+  vx::fail("Unknown --tp-link '{}' (expected auto, p2p, or host)", s);
+}
 
 struct HardwareEnvelope {
   std::string gpu_name = "NVIDIA GeForce RTX 3060 (sm_86)";
@@ -43,8 +71,13 @@ struct PlanOptions {
   bool kv_fp8_or_q8 = true;              // v0.2 default ON: INT8 KV (+fp16 head scale) rescues ~650+ MiB VRAM!
   bool kv_fp4 = false;                   // NVFP4-E2M1 + FWHT-32 4-bit KV cache (-44.6% VRAM vs INT8, -72% vs FP16!)
   bool unified_global_kv = true;
-  std::vector<int> devices;              // Pipeline-parallel GPU ordinals (empty/1 = single GPU, >=2 = Multi-GPU PP!)
-  std::vector<uint64_t> device_vram_free_bytes; // Optional per-device usable VRAM for multi-GPU layer sharding
+  std::vector<int> devices;              // Multi-GPU CUDA ordinals (empty/1 = single GPU, 2 = TP=2 or PP, >2 = PP)
+  std::vector<uint64_t> device_vram_free_bytes; // Optional per-device usable VRAM for multi-GPU sharding
+  ParallelPref parallel_pref = ParallelPref::Auto;
+  TpLinkMode tp_link_mode = TpLinkMode::Auto;
+  int tp_world = 1;                      // 1 = single GPU or PP, 2 = 2-GPU Tensor Parallelism (`TP=2`)
+  bool tp_nvlink = false;                // True when TP=2 peers communicate over fast NVLink (>= 50 GB/s)
+  bool tp_keep_full_head_on_rank0 = false;  // True when Rank 0 retains full [0, n_vocab) LM head for TP=1 DFlash sharing
   uint64_t drafter_vram_bytes = 160ull * 1024 * 1024;  // Compact 1-2L DFlash2/MTP head or 0 for Suffix/Self-Spec
   uint64_t vision_vram_bytes = 0;                      // Optional VRAM reserve for VisionEncoder (--mmproj)
   uint64_t wddm_margin_bytes = 640ull * 1024 * 1024;   // Single physical GDDR6 guard above NVML free VRAM (no double-count!)
@@ -113,9 +146,62 @@ struct SplitPlan {
 
   std::vector<LayerSlicePlan> layers;
   std::vector<int> layer_device;         // Pipeline-parallel CUDA device ordinal per layer (size == n_layer)
+  int tp_world = 1;                      // 1 = single GPU or PP, 2 = 2-GPU Tensor Parallelism (`TP=2`)
+  bool tp_nvlink = false;
+  std::string tp_link_label = "single-gpu";
   int paged_kv_global_blocks = 0;        // Dynamic paged block pool count for global layers (16 tok/block)
   int paged_kv_swa_blocks = 0;           // Dynamic paged block pool count for SWA layers (16 tok/block)
 };
+
+struct GpuCandidate {
+  int device_id = 0;
+  std::string name;
+  int cc_major = 0;
+  int cc_minor = 0;
+  int sm_count = 0;
+  uint64_t vram_total_bytes = 0;
+  uint64_t vram_free_bytes = 0;
+  double hbm_bw_gbs = 0.0;
+  bool is_wddm = false;
+};
+
+struct GpuPairLink {
+  int dev_a = 0;
+  int dev_b = 0;
+  bool p2p_supported = false;
+  bool p2p_atomic = false;
+  bool nvlink_active = false;
+  int nvlink_lanes = 0;
+  double p2p_bi_gbs = 0.0;
+  vx::probe::PairTopo topo = vx::probe::PairTopo::Sys;
+};
+
+struct TopologySelection {
+  std::vector<int> devices;
+  int tp_world = 1;
+  bool tp_p2p = false;
+  bool tp_nvlink = false;
+  std::string link_label = "single-gpu";
+  std::string reason;
+};
+
+enum class DrafterTopologyKind {
+  AutoLegacy = 0,
+  None = 1,
+  Companion = 2,
+  DFlashTp1 = 3,
+  DFlashTp2 = 4,
+};
+
+TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model,
+                                              const std::vector<GpuCandidate>& gpus,
+                                              const std::vector<GpuPairLink>& links,
+                                              const PlanOptions& base_opts,
+                                              uint64_t drafter_vram_tp1 = 0,
+                                              uint64_t drafter_vram_tp2 = 0,
+                                              bool allow_tp2 = true,
+                                              DrafterTopologyKind drafter_kind = DrafterTopologyKind::AutoLegacy,
+                                              bool tp_link_force_p2p = false);
 
 HardwareEnvelope envelope_from_probe(const vx::probe::Result& pr, int gpu_idx = 0);
 uint64_t query_physical_free_vram_bytes(int gpu_idx = 0, std::string_view pci_bus_id = {});

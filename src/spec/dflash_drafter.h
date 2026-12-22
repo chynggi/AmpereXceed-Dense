@@ -206,8 +206,27 @@ class DFlashDrafter {
                      bool want_proposals = false);
 
  private:
+  struct SingleRankTag {};
+  DFlashDrafter(SingleRankTag,
+                const vx::gguf::ModelFiles& mf,
+                engine::HybridDenseEngine& target,
+                int device,
+                int tp_rank,
+                int max_context,
+                int max_slots);
+
+  void ingest_batch_indexed_taps_single(const uint16_t* d_taps_bf16,
+                                        std::span<const BatchTapIngestItem> items,
+                                        bool sync_after);
+  void propose_batch_single(std::span<const BatchDraftRequest> reqs,
+                            std::vector<BatchDraftResult>& outs,
+                            bool want_proposals,
+                            bool record_stats);
+
   struct Impl;
   std::unique_ptr<Impl> impl_;
+  std::unique_ptr<DFlashDrafter> peer_r1_;
+  int total_max_slots_ = 1;
 };
 
 }  // namespace axd::spec

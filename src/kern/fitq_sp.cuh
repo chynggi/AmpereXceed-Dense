@@ -668,11 +668,10 @@ __device__ __forceinline__ void fitq_sp8_decode(
 #pragma unroll
       for (int st = 0; st < 4; ++st) {
         const int bit = bo0 + 6 * st;
-        uint32_t x;
-        if (bit < 32) x = __funnelshift_l(c1, c0, static_cast<unsigned>(bit));
-        else if (bit == 32) x = c1;
-        else x = __funnelshift_l(c2, c1, static_cast<unsigned>(bit - 32));
-        x >>= 8;
+        const bool hi_seg = (bit >= 32);
+        const uint32_t lo_w = hi_seg ? c2 : c1;
+        const uint32_t hi_w = hi_seg ? c1 : c0;
+        const uint32_t x = __funnelshift_l(lo_w, hi_w, static_cast<unsigned>(bit & 31)) >> 8;
         const uint32_t A = x * k_fitq0(st);
         const uint32_t t = (A >> 4) & 0x0F0F0F0Fu;
         const uint32_t cv = A + t - (t << 4);

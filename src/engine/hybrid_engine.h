@@ -15,6 +15,7 @@
 #include <functional>
 #include <memory>
 #include <span>
+#include <string>
 #include <vector>
 
 #include "core/error.h"
@@ -37,7 +38,10 @@ inline constexpr int kMaxBatchTokens = 256;
 
 struct EngineConfig {
   int device = 0;
-  std::vector<int> devices;     // Optional Multi-GPU Pipeline Parallelism ordinals (empty = single `device`)
+  std::vector<int> devices;     // Optional Multi-GPU CUDA ordinals (empty = single `device`; 2 = TP=2 or PP; >2 = PP)
+  plan::ParallelPref parallel_pref = plan::ParallelPref::Auto;
+  plan::TpLinkMode tp_link_mode = plan::TpLinkMode::Auto;
+  bool tp_keep_full_head_on_rank0 = false;  // Retain full [0, n_vocab) LM head on Rank 0 for TP=1 DFlash sharing
   int max_context = 4096;
   int max_slots = 1;            // Number of concurrent KV cache slots (1..32; >1 enables Continuous Batching)
   int paged_kv_pool_tokens = 0; // >0 with max_slots > 1 enables Dynamic Paged KV + Zero-Copy Radix Prefix Sharing
@@ -157,6 +161,8 @@ struct MultimodalEmbedSpan {
 
 struct DecodeGraphKey {
   int M = 0;
+  int batch_n_seqs = 1;
+  int batch_max_seq_toks = 0;
   uint8_t has_slots_swa = 0;
   uint8_t has_slots_glob = 0;
   uint8_t has_tree_mask = 0;
@@ -169,6 +175,11 @@ struct DecodeGraphKey {
   uint8_t skip_lm_head = 0;
   uint8_t has_vision_bidir = 0;
   uint8_t long_rope_active = 0;
+  uint8_t keep_device_logits = 0;
+  uint8_t kv_fp4 = 0;
+  uint8_t is_batch = 0;
+  uint8_t use_paged_kv = 0;
+  uint64_t batch_split_sig = 0;
   bool operator==(const DecodeGraphKey& o) const = default;
 };
 
@@ -194,9 +205,18 @@ inline DecodeGraphKey make_decode_graph_key(int M,
                                             uint8_t kv_split_bucket,
                                             bool skip_lm_head,
                                             bool has_vision_bidir,
-                                            bool long_rope_active = false) noexcept {
+                                            bool long_rope_active = false,
+                                            bool keep_device_logits = false,
+                                            bool kv_fp4 = false,
+                                            bool is_batch = false,
+                                            bool use_paged_kv = false,
+                                            int batch_n_seqs = 1,
+                                            int batch_max_seq_toks = 0,
+                                            uint64_t batch_split_sig = 0) noexcept {
   DecodeGraphKey key{};
   key.M = M;
+  key.batch_n_seqs = batch_n_seqs;
+  key.batch_max_seq_toks = batch_max_seq_toks;
   key.has_slots_swa = has_slots_swa ? 1 : 0;
   key.has_slots_glob = has_slots_glob ? 1 : 0;
   key.has_tree_mask = has_tree_mask ? 1 : 0;
@@ -209,6 +229,11 @@ inline DecodeGraphKey make_decode_graph_key(int M,
   key.skip_lm_head = skip_lm_head ? 1 : 0;
   key.has_vision_bidir = has_vision_bidir ? 1 : 0;
   key.long_rope_active = long_rope_active ? 1 : 0;
+  key.keep_device_logits = keep_device_logits ? 1 : 0;
+  key.kv_fp4 = kv_fp4 ? 1 : 0;
+  key.is_batch = is_batch ? 1 : 0;
+  key.use_paged_kv = use_paged_kv ? 1 : 0;
+  key.batch_split_sig = batch_split_sig;
   return key;
 }
 
@@ -292,6 +317,7 @@ inline size_t plan_prefill_chunk_size(model::Family family,
 using PrefillTapCallback = std::function<void(const uint16_t* d_taps_bf16, int start_pos, int num_tokens)>;
 
 class EngineBackend;
+class DualRankExecutor;
 
 class HybridDenseEngine {
  public:
@@ -439,7 +465,17 @@ class HybridDenseEngine {
 
   // Read-only VRAM LM head view & raw host token embedding helper for zero-duplicate DFlash sharing.
   SharedHeadView shared_output_head() const;
+  SharedHeadView shared_output_head_rank(int rank) const;
+  SharedHeadView shared_output_head_shard(int rank, int* out_v0 = nullptr) const;
   void dequant_token_embedding(int32_t token_id, float* out_f32, float scale) const;
+
+  // Multi-GPU Tensor Parallelism (`TP=2`) introspection accessors:
+  int tp_world() const;
+  int tp_device(int rank) const;
+  bool tp_p2p_active() const;
+  std::string tp_link_label() const;
+  DualRankExecutor* tp2_executor() const;
+  const uint16_t* tap_buffer_bf16_rank(int rank) const;
 
  private:
   std::unique_ptr<EngineBackend> backend_;

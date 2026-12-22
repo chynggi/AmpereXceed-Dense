@@ -279,10 +279,91 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   const uint64_t free_safe = (hw.vram_free_bytes > margin) ? (hw.vram_free_bytes - margin) : (hw.vram_free_bytes / 2);
   p.usable_vram_budget = std::min(cap_total, free_safe);
 
-  // Multi-GPU Pipeline Parallelism (`opts.devices.size() > 1`): sum usable VRAM across all selected GPUs and
-  // assign contiguous layer ranges proportionally to each GPU's free VRAM capacity (reserving head on the last GPU).
+  // Multi-GPU Mode Resolution (`opts.devices.size() > 1`):
+  //   - `TP=2`: When `opts.tp_world == 2` (or `opts.devices.size() == 2 && opts.parallel_pref != ParallelPref::Pipeline`
+  //     and symmetric per-GPU VRAM fits the 2-way sharded model cleanly), compute exact per-GPU VRAM ledger!
+  //   - `PP`: Otherwise sum usable VRAM across all selected GPUs and assign contiguous layer ranges proportionally.
+  p.tp_world = 1;
+  p.tp_nvlink = false;
+  p.tp_link_label = "single-gpu";
   p.layer_device.assign(static_cast<size_t>(m.n_layer), opts.devices.empty() ? 0 : opts.devices[0]);
-  if (opts.devices.size() > 1) {
+
+  const bool explicit_tp2 = (opts.tp_world == 2) ||
+                            (opts.devices.size() == 2 && opts.parallel_pref == ParallelPref::TensorParallel);
+  const bool distinct_pair = (opts.devices.size() == 2 && opts.devices[0] != opts.devices[1]);
+  const bool auto_try_tp2 = (!explicit_tp2 && distinct_pair && m.is_fitq1_container &&
+                             opts.parallel_pref == ParallelPref::Auto);
+  bool use_tp2 = explicit_tp2;
+
+  if (auto_try_tp2) {
+    // Check if the 2 GPUs have symmetric-enough free VRAM (>= 70% ratio) to fit the 2-way sharded model 100% in VRAM!
+    uint64_t min_avail = p.usable_vram_budget;
+    bool symmetric_ok = true;
+    if (opts.device_vram_free_bytes.size() >= 2) {
+      const uint64_t r0 = opts.device_vram_free_bytes[0];
+      const uint64_t r1 = opts.device_vram_free_bytes[1];
+      if (r0 > 0 && r1 > 0) {
+        const uint64_t lo = std::min(r0, r1);
+        const uint64_t hi = std::max(r0, r1);
+        if (static_cast<double>(lo) / static_cast<double>(hi) < 0.70) symmetric_ok = false;
+      }
+      for (size_t g = 0; g < 2; ++g) {
+        const uint64_t raw_g = opts.device_vram_free_bytes[g];
+        if (raw_g > 0) {
+          const uint64_t av = (raw_g > margin) ? (raw_g - margin) : (raw_g / 2);
+          min_avail = std::min(min_avail, av);
+        }
+      }
+    }
+    const uint64_t est_half_weights =
+        (m.bytes_attn_total + m.bytes_ffn_total) / 2ull +
+        (opts.tp_keep_full_head_on_rank0 ? m.bytes_head : (m.bytes_head / 2ull)) +
+        m.bytes_norms;
+    const uint64_t est_ws = (m.is_fitq1_container ? (416ull << 20) : (272ull << 20)) +
+                            ((opts.max_slots > 1) ? (128ull << 20) : 0ull) + opts.vision_vram_bytes;
+    const double elem_b = opts.kv_fp4 ? 0.5625 : (opts.kv_fp8_or_q8 ? 1.03125 : 2.0);
+    uint64_t est_kv_half = 0;
+    const int ctx0 = std::max(64, opts.max_context);
+    const int slots0 = std::clamp(opts.max_slots, 1, 32);
+    const int spad0 = std::max(32, opts.spec_window_m) + 8;
+    for (int l = 0; l < m.n_layer; ++l) {
+      const auto& ls = m.layers[static_cast<size_t>(l)];
+      const bool kv_sh = (ls.n_head_kv >= 2 && (ls.n_head_kv % 2) == 0);
+      const uint64_t rows0 = (slots0 > 1 && opts.paged_kv_pool_tokens > 0)
+                                 ? (static_cast<uint64_t>((std::max(ctx0, opts.paged_kv_pool_tokens) + 15) / 16) * 16ull +
+                                    static_cast<uint64_t>(slots0 * spad0))
+                                 : (static_cast<uint64_t>(ls.is_sliding ? (ls.sliding_window + 512 + spad0) : (ctx0 + spad0)) *
+                                    static_cast<uint64_t>(slots0));
+      const int kvd_eff = kv_sh ? (ls.kv_dim() / 2) : ls.kv_dim();
+      est_kv_half += static_cast<uint64_t>(std::ceil(static_cast<double>(rows0) * 2.0 * kvd_eff * elem_b));
+    }
+    const uint64_t est_total_per_gpu = est_half_weights + est_ws + est_kv_half +
+                                       ((opts.spec_window_m > 1) ? opts.drafter_vram_bytes : 0ull);
+    if (symmetric_ok && est_total_per_gpu <= min_avail) {
+      use_tp2 = true;
+    }
+  }
+
+  if (use_tp2) {
+    p.tp_world = 2;
+    p.tp_nvlink = opts.tp_nvlink;
+    if (opts.tp_link_mode == TpLinkMode::Host) p.tp_link_label = "PCIe-Host-LL128";
+    else if (opts.tp_nvlink) p.tp_link_label = "NVLink-LL128";
+    else if (opts.tp_link_mode == TpLinkMode::P2P) p.tp_link_label = "PCIe-P2P-LL128";
+    else p.tp_link_label = "TP2-Auto-LL128";
+    if (opts.device_vram_free_bytes.size() >= 2) {
+      uint64_t min_avail = UINT64_MAX;
+      for (size_t g = 0; g < 2; ++g) {
+        const uint64_t raw_g = opts.device_vram_free_bytes[g];
+        if (raw_g > 0) {
+          const uint64_t av = (raw_g > margin) ? (raw_g - margin) : (raw_g / 2);
+          min_avail = std::min(min_avail, av);
+        }
+      }
+      if (min_avail != UINT64_MAX) p.usable_vram_budget = min_avail;
+    }
+  } else if (opts.devices.size() > 1) {
+    p.tp_link_label = "Pipeline-PP";
     const size_t ng = opts.devices.size();
     std::vector<uint64_t> dev_avail(ng, p.usable_vram_budget);
     uint64_t total_multi_vram = 0;
@@ -351,7 +432,9 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
                                  : (ctx + spec_pad);
       layer_tok_rows = static_cast<uint64_t>(eff_tokens) * static_cast<uint64_t>(slots);
     }
-    kv_opt += static_cast<uint64_t>(std::ceil(static_cast<double>(layer_tok_rows) * 2.0 * ls.kv_dim() * elem_bytes));
+    const bool tp2_kv_sharded = (p.tp_world == 2) && (ls.n_head_kv >= 2) && ((ls.n_head_kv % 2) == 0);
+    const int eff_kv_dim = tp2_kv_sharded ? (ls.kv_dim() / 2) : ls.kv_dim();
+    kv_opt += static_cast<uint64_t>(std::ceil(static_cast<double>(layer_tok_rows) * 2.0 * eff_kv_dim * elem_bytes));
   }
   p.kv_cache_vram_bytes = kv_opt;
   p.naive_kv_cache_bytes = kv_naive;
@@ -359,12 +442,18 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   // 3. Exact Activation + Prefill/DMA Staging Workspace (accounts for 256-512 token prefill buffers + 2-slot prefill/DMA ping-pong!).
   uint64_t max_l_ffn = 0;
   for (uint64_t fb : m.layer_ffn_bytes) max_l_ffn = std::max(max_l_ffn, fb);
+  const uint64_t tp_ring_ws = (p.tp_world == 2) ? (48ull * 1024 * 1024) : 0ull;
   const uint64_t batch_ws_extra = (slots > 1) ? (128ull * 1024 * 1024) : 0ull;
   const uint64_t base_ws =
-      (m.is_fitq1_container ? (368ull * 1024 * 1024) : (224ull * 1024 * 1024)) + batch_ws_extra + opts.vision_vram_bytes;
+      (m.is_fitq1_container ? (368ull * 1024 * 1024) : (224ull * 1024 * 1024)) +
+      batch_ws_extra + tp_ring_ws + opts.vision_vram_bytes;
   p.drafter_vram_bytes = (opts.spec_window_m > 1) ? opts.drafter_vram_bytes : 0;
+  const uint64_t eff_head_bytes =
+      (p.tp_world == 2 && !opts.tp_keep_full_head_on_rank0) ? ((m.bytes_head + 1ull) / 2ull) : m.bytes_head;
+  const uint64_t eff_attn_bytes = (p.tp_world == 2) ? ((m.bytes_attn_total + 1ull) / 2ull) : m.bytes_attn_total;
+  const uint64_t eff_ffn_bytes = (p.tp_world == 2) ? ((m.bytes_ffn_total + 1ull) / 2ull) : m.bytes_ffn_total;
   const uint64_t all_vram_needed = p.kv_cache_vram_bytes + base_ws + p.drafter_vram_bytes +
-                                   m.bytes_head + m.bytes_norms + m.bytes_attn_total + m.bytes_ffn_total;
+                                   eff_head_bytes + m.bytes_norms + eff_attn_bytes + eff_ffn_bytes;
   const bool fits_all_vram = (all_vram_needed <= p.usable_vram_budget);
 
   // Reserve exact 2-layer prefill CPU-stream + decode DMA ping-pong buffers when model spills to host RAM:
@@ -391,26 +480,27 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   }
 
   // Pin Head + Norms + All Attention layers in VRAM.
-  const uint64_t head_and_norms = m.bytes_head + m.bytes_norms;
+  const uint64_t head_and_norms = eff_head_bytes + m.bytes_norms;
   if (consume_vram(head_and_norms)) {
     p.pinned_head_vram_bytes = head_and_norms;
   } else {
     p.pinned_head_vram_bytes = m.bytes_norms;
     consume_vram(std::min(rem_vram, m.bytes_norms));
-    p.host_avx2_ram_bytes += m.bytes_head;
+    p.host_avx2_ram_bytes += eff_head_bytes;
   }
 
   std::vector<int> attn_order;
   for (int l = 0; l < m.n_layer; ++l) if (!m.layers[l].is_sliding) attn_order.push_back(l);
   for (int l = 0; l < m.n_layer; ++l) if (m.layers[l].is_sliding) attn_order.push_back(l);
   for (int l : attn_order) {
-    if (consume_vram(m.layer_attn_bytes[l])) {
+    const uint64_t ab_l = (p.tp_world == 2) ? ((m.layer_attn_bytes[l] + 1ull) / 2ull) : m.layer_attn_bytes[l];
+    if (consume_vram(ab_l)) {
       p.layers[l].attn_in_vram = true;
-      p.pinned_attn_vram_bytes += m.layer_attn_bytes[l];
+      p.pinned_attn_vram_bytes += ab_l;
       ++p.attn_layers_in_vram;
     } else {
       p.layers[l].attn_in_vram = false;
-      p.host_avx2_ram_bytes += m.layer_attn_bytes[l];
+      p.host_avx2_ram_bytes += ab_l;
     }
   }
 
@@ -501,7 +591,7 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
                                : auto_dma_share;
 
   // Compute how much VRAM we can devote to full VRAM blocks while reserving `1/3` gate bytes for any CPU-routed blocks!
-  uint64_t total_ffn_bytes = m.bytes_ffn_total;
+  uint64_t total_ffn_bytes = eff_ffn_bytes;
   double vram_frac = 1.0;
   if (total_ffn_bytes > rem_vram) {
     if (use_vram_gate_router) {
@@ -521,8 +611,9 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
     auto& lp = p.layers[l];
     const int tot = lp.total_ffn_blocks128;
     const int align = layer_eff_align[static_cast<size_t>(l)];
+    const uint64_t fbytes_eff = (p.tp_world == 2) ? ((m.layer_ffn_bytes[l] + 1ull) / 2ull) : m.layer_ffn_bytes[l];
     if (layer_atomic_unsplit[static_cast<size_t>(l)]) {
-      const uint64_t fbytes = m.layer_ffn_bytes[l];
+      const uint64_t fbytes = fbytes_eff;
       const int nff = m.layers[l].n_ff;
       if (fbytes <= rem_vram) {
         rem_vram -= fbytes;
@@ -551,7 +642,7 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
       }
       continue;
     }
-    const uint64_t b_per_blk = (tot > 0) ? (m.layer_ffn_bytes[l] / static_cast<uint64_t>(tot)) : 0;
+    const uint64_t b_per_blk = (tot > 0) ? (fbytes_eff / static_cast<uint64_t>(tot)) : 0;
     const uint64_t gate_b_per_blk = b_per_blk / 3;
 
     int v_blk = (static_cast<int>(std::floor(tot * vram_frac + 1e-9)) / align) * align;
@@ -619,7 +710,8 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   uint64_t max_single_layer_cpu = 0;
   for (int l = 0; l < m.n_layer; ++l) {
     const int tot = p.layers[l].total_ffn_blocks128;
-    const uint64_t b_per_blk = (tot > 0) ? (m.layer_ffn_bytes[l] / static_cast<uint64_t>(tot)) : 0;
+    const uint64_t fbytes_eff = (p.tp_world == 2) ? ((m.layer_ffn_bytes[l] + 1ull) / 2ull) : m.layer_ffn_bytes[l];
+    const uint64_t b_per_blk = (tot > 0) ? (fbytes_eff / static_cast<uint64_t>(tot)) : 0;
     max_single_layer_cpu = std::max(max_single_layer_cpu, static_cast<uint64_t>(p.layers[l].cpu_ffn_blocks128) * b_per_blk);
   }
   const uint64_t exact_pp = ((dma_blks_sum > 0) ? (2ull * max_single_layer_dma) : 0ull) +
@@ -638,7 +730,8 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
     auto& lp = p.layers[l];
     const int tot = lp.total_ffn_blocks128;
     const int align = layer_eff_align[static_cast<size_t>(l)];
-    const uint64_t b_per_blk = (tot > 0) ? (m.layer_ffn_bytes[l] / static_cast<uint64_t>(tot)) : 0;
+    const uint64_t fbytes_eff = (p.tp_world == 2) ? ((m.layer_ffn_bytes[l] + 1ull) / 2ull) : m.layer_ffn_bytes[l];
+    const uint64_t b_per_blk = (tot > 0) ? (fbytes_eff / static_cast<uint64_t>(tot)) : 0;
     const uint64_t gate_b = b_per_blk / 3;
     if (b_per_blk == 0) continue;
 
@@ -709,7 +802,11 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
                               std::max(10.0, hw.gddr_bw_gbs) * 1000.0;
   const double gpu_ffn_ms = std::max(0.0, p.est_gpu_compute_ms - attn_head_ms);
   // Zero-copy spin-doorbell (`2.6 us` measured on 2970WX + RTX 3060!) * 60 layers = only `0.16 ms` total sync overhead!
-  const double sync_overhead_ms = (p.host_avx2_active_bytes > 0) ? (m.n_layer * 0.004) : 0.15;
+  const double tp_ar_comm_ms =
+      (p.tp_world == 2)
+          ? (p.tp_nvlink ? (m.n_layer * 0.008) : (m.n_layer * 0.025))
+          : 0.0;
+  const double sync_overhead_ms = ((p.host_avx2_active_bytes > 0) ? (m.n_layer * 0.004) : 0.15) + tp_ar_comm_ms;
 
   p.est_ar_step_ms = std::max(attn_head_ms + std::max(gpu_ffn_ms, p.est_cpu_avx2_ms), p.est_pcie_dma_ms) + sync_overhead_ms;
   p.est_ar_tok_s = 1000.0 / std::max(0.1, p.est_ar_step_ms);
@@ -735,11 +832,114 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   } else if (hw.cc_major == 7) {
     eff_tc_tops = 52.0;   // Turing TU104 (Tesla T4): 65 TFLOPS FP16 Tensor Core peak
   }
+  const double eff_total_tops = eff_tc_tops * ((p.tp_world == 2) ? 1.80 : 1.0);
   const double prefill_4k_ops = 2.0 * static_cast<double>(m.total_params()) * 4096.0;
-  const double prefill_compute_s = prefill_4k_ops / (eff_tc_tops * 1e12) + 0.12;
+  const double prefill_compute_s = prefill_4k_ops / (eff_total_tops * 1e12) + 0.12;
   p.est_prefill_tok_s = 4096.0 / (std::max(prefill_compute_s, prefill_h2d_s) + 0.02);
 
   return p;
+}
+
+TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model,
+                                              const std::vector<GpuCandidate>& gpus,
+                                              const std::vector<GpuPairLink>& links,
+                                              const PlanOptions& base_opts,
+                                              uint64_t drafter_vram_tp1,
+                                              uint64_t drafter_vram_tp2,
+                                              bool allow_tp2,
+                                              DrafterTopologyKind drafter_kind,
+                                              bool tp_link_force_p2p) {
+  TopologySelection sel;
+  if (gpus.empty()) {
+    sel.devices = {0};
+    sel.reason = "no probed GPUs; defaulting to device 0";
+    return sel;
+  }
+
+  auto make_hw = [&](const GpuCandidate& g) {
+    HardwareEnvelope hw;
+    hw.gpu_name = g.name;
+    hw.cc_major = g.cc_major;
+    hw.cc_minor = g.cc_minor;
+    hw.is_wddm = g.is_wddm;
+    hw.vram_total_bytes = g.vram_total_bytes;
+    hw.vram_free_bytes = g.vram_free_bytes;
+    hw.gddr_bw_gbs = (g.hbm_bw_gbs > 10.0) ? g.hbm_bw_gbs : 500.0;
+    return hw;
+  };
+
+  // Pick strongest single-GPU baseline.
+  size_t best_single = 0;
+  for (size_t i = 1; i < gpus.size(); ++i) {
+    if (gpus[i].vram_free_bytes > gpus[best_single].vram_free_bytes ||
+        (gpus[i].vram_free_bytes == gpus[best_single].vram_free_bytes &&
+         gpus[i].hbm_bw_gbs > gpus[best_single].hbm_bw_gbs)) {
+      best_single = i;
+    }
+  }
+  sel.devices = {gpus[best_single].device_id};
+  sel.tp_world = 1;
+  sel.link_label = "single-gpu";
+  sel.reason = "single GPU selected";
+
+  if (!allow_tp2 || gpus.size() < 2) return sel;
+
+  auto find_link = [&](int a, int b) -> const GpuPairLink* {
+    for (const auto& lk : links) {
+      if ((lk.dev_a == a && lk.dev_b == b) || (lk.dev_a == b && lk.dev_b == a)) return &lk;
+    }
+    return nullptr;
+  };
+
+  double best_pair_score = -1.0;
+  TopologySelection best_pair{};
+  for (size_t i = 0; i < gpus.size(); ++i) {
+    for (size_t j = i + 1; j < gpus.size(); ++j) {
+      const auto& ga = gpus[i];
+      const auto& gb = gpus[j];
+      const uint64_t lo_vram = std::min(ga.vram_free_bytes, gb.vram_free_bytes);
+      const uint64_t hi_vram = std::max(ga.vram_free_bytes, gb.vram_free_bytes);
+      if (hi_vram == 0 || (static_cast<double>(lo_vram) / static_cast<double>(hi_vram)) < 0.70) continue;
+
+      const GpuPairLink* lk = find_link(ga.device_id, gb.device_id);
+      const bool p2p_ok = lk ? lk->p2p_supported : false;
+      const bool nv_ok = lk ? (lk->nvlink_active || lk->p2p_bi_gbs >= 50.0) : false;
+      if (tp_link_force_p2p && !p2p_ok) continue;
+
+      const bool dflash_shards =
+          (drafter_kind == DrafterTopologyKind::DFlashTp2) ||
+          (drafter_kind == DrafterTopologyKind::AutoLegacy && drafter_vram_tp2 > 0 && drafter_vram_tp2 < drafter_vram_tp1);
+      PlanOptions po = base_opts;
+      po.devices = {ga.device_id, gb.device_id};
+      po.device_vram_free_bytes = {ga.vram_free_bytes, gb.vram_free_bytes};
+      po.tp_world = 2;
+      po.tp_nvlink = nv_ok;
+      po.tp_keep_full_head_on_rank0 =
+          (drafter_kind == DrafterTopologyKind::DFlashTp1) ||
+          (drafter_kind == DrafterTopologyKind::DFlashTp2 && !p2p_ok);
+      po.drafter_vram_bytes = (dflash_shards && p2p_ok) ? drafter_vram_tp2 : drafter_vram_tp1;
+
+      try {
+        const auto sp = build_split_plan(model, make_hw(ga), po);
+        if (sp.ffn_vram_ratio < 0.999) continue;
+        const double bw_score = std::min(ga.hbm_bw_gbs, gb.hbm_bw_gbs) * (nv_ok ? 2.0 : (p2p_ok ? 1.85 : 1.75));
+        if (bw_score > best_pair_score) {
+          best_pair_score = bw_score;
+          best_pair.devices = {ga.device_id, gb.device_id};
+          best_pair.tp_world = 2;
+          best_pair.tp_p2p = p2p_ok;
+          best_pair.tp_nvlink = nv_ok;
+          best_pair.link_label = nv_ok ? "NVLink-LL128" : (p2p_ok ? "PCIe-P2P-LL128" : "PCIe-Host-LL128");
+          best_pair.reason = std::format("2x TP=2 Full-VRAM ({}, {:.1f} GiB free/GPU)",
+                                         best_pair.link_label, lo_vram / 1073741824.0);
+        }
+      } catch (...) {
+        continue;
+      }
+    }
+  }
+  if (best_pair_score > 0.0) return best_pair;
+  return sel;
 }
 
 std::string format_split_plan(const model::DenseModelSpec& m, const SplitPlan& p) {
@@ -757,7 +957,7 @@ std::string format_split_plan(const model::DenseModelSpec& m, const SplitPlan& p
 
   std::string out;
   out += std::format("================================================================================\n");
-  out += std::format(" AmpereXceed-Dense v0.7 (`axd`) sm_86 / sm_80 Full-VRAM & 3-Way Offload Plan\n");
+  out += std::format(" AmpereXceed-Dense v0.8 (`axd`) sm_86 / sm_80 Full-VRAM & 3-Way Offload Plan\n");
   out += std::format("================================================================================\n");
   out += std::format(" Model          : {} ({}, {}, {:.2f}B params, {} layers)\n",
                      m.name, model::family_name(m.family), model::act_name(m.act),
@@ -774,8 +974,13 @@ std::string format_split_plan(const model::DenseModelSpec& m, const SplitPlan& p
                        vx::ggml_type_name(m.global_ffn_type), m.effective_bpw(), gib(m.total_model_bytes()));
   }
   const int n_dev = std::max(1, static_cast<int>(p.opts.devices.size()));
-  if (n_dev > 1) {
-    out += std::format(" Target GPU     : {}x {} | Usable {:.2f} / {:.2f} GiB ({})\n",
+  if (p.tp_world == 2) {
+    out += std::format(" Target GPU     : 2x {} [TP=2 {}] | Usable {:.2f} GiB/GPU ({:.2f} GiB total, {})\n",
+                       p.hw.gpu_name, p.tp_link_label, gib(p.usable_vram_budget),
+                       gib(p.usable_vram_budget * 2ull),
+                       p.hw.is_wddm ? "WDDM Guard" : "Linux TCC/HBM2");
+  } else if (n_dev > 1) {
+    out += std::format(" Target GPU     : {}x {} [PP] | Usable {:.2f} / {:.2f} GiB ({})\n",
                        n_dev, p.hw.gpu_name, gib(p.usable_vram_budget),
                        gib(p.hw.vram_total_bytes * static_cast<uint64_t>(n_dev)),
                        p.hw.is_wddm ? "WDDM Guard" : "Linux TCC/HBM2");
@@ -787,7 +992,8 @@ std::string format_split_plan(const model::DenseModelSpec& m, const SplitPlan& p
   out += std::format(" Bandwidths     : HBM/GDDR {:.1f} GB/s | PCIe H2D {:.2f} GB/s | NUMA[{}] INT8-AVX2 {:.1f} GB/s ({} cores)\n",
                      p.hw.gddr_bw_gbs, p.hw.pcie_h2d_bw_gbs, numa_str, p.hw.cpu_avx2_bw_gbs, p.hw.cpu_workers);
   out += std::format("--------------------------------------------------------------------------------\n");
-  out += std::format(" VRAM Allocation Ledger ({:.2f} / {:.2f} GiB used):\n",
+  out += std::format(" VRAM Allocation Ledger{} ({:.2f} / {:.2f} GiB used):\n",
+                     (p.tp_world == 2) ? " [per GPU]" : "",
                      gib(p.total_vram_used_bytes), gib(p.usable_vram_budget));
   const char* kv_lbl = p.opts.kv_fp4 ? "FP4" : (p.opts.kv_fp8_or_q8 ? "INT8" : "FP16");
   const int disp_slots = std::clamp(p.opts.max_slots, 1, 32);

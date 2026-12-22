@@ -114,6 +114,7 @@ if(AXD_CUDA)
     src/kern/gpu_fitq1.cu
     src/engine/hybrid_engine.cu
     src/engine/fitq1_engine_backend.cu
+    src/engine/fitq1_tp2_backend.cu
     src/vision/vision_encoder.cu
     src/spec/dflash_drafter.cu
     src/spec/speculative.cpp

@@ -1871,7 +1871,26 @@ struct alignas(16) FlashPrefillSm86D128Smem {
 };
 static_assert(sizeof(FlashPrefillSm86D128Smem) == 49152, "FlashPrefillSm86D128Smem must be exact 48 KiB");
 
-template <bool KV_INT8 = false, bool HEAD_GROUPED = false>
+__device__ __forceinline__ uint4 fp4x8_to_half8_scaled(uint32_t packed8, __half2 sc2) {
+  static constexpr uint16_t kFp4ToF16[16] = {
+      0x0000u, 0x3800u, 0x3C00u, 0x3E00u, 0x4000u, 0x4200u, 0x4400u, 0x4600u,
+      0x8000u, 0xB800u, 0xBC00u, 0xBE00u, 0xC000u, 0xC200u, 0xC400u, 0xC600u};
+  union { uint4 u4; __half2 h2[4]; } out;
+  auto pair_h2 = [&](uint32_t b) -> __half2 {
+    const uint32_t u = static_cast<uint32_t>(kFp4ToF16[b & 15u]) |
+                       (static_cast<uint32_t>(kFp4ToF16[(b >> 4) & 15u]) << 16);
+    __half2 h;
+    *reinterpret_cast<uint32_t*>(&h) = u;
+    return __hmul2(h, sc2);
+  };
+  out.h2[0] = pair_h2(packed8);
+  out.h2[1] = pair_h2(packed8 >> 8);
+  out.h2[2] = pair_h2(packed8 >> 16);
+  out.h2[3] = pair_h2(packed8 >> 24);
+  return out.u4;
+}
+
+template <bool KV_INT8 = false, bool HEAD_GROUPED = false, bool KV_FP4 = false>
 static __global__ void __launch_bounds__(256, 2) k_flash_prefill_m16n8k16_d128_sm86(
     const float* __restrict__ q,
     const void* __restrict__ k_cache_raw,
@@ -1983,9 +2002,16 @@ static __global__ void __launch_bounds__(256, 2) k_flash_prefill_m16n8k16_d128_s
         }
         const int slot = block_table ? ((bid << 4) + (t & 15)) : (is_sliding ? (t % kv_ring_cap) : t);
         const size_t head_idx = static_cast<size_t>(slot) * n_head_kv + hkv;
-        const size_t elem_off = head_idx * kD + kv_d8;
-        dst.s[u] = __ldg(&sc_ptr[head_idx]);
-        dst.r[u] = __ldg(reinterpret_cast<const uint2*>(static_cast<const int8_t*>(raw_ptr) + elem_off));
+        if constexpr (KV_FP4) {
+          const size_t byte_off = head_idx * (kD >> 1) + (kv_d8 >> 1);
+          const size_t sc_idx = head_idx * (kD >> 5) + (kv_d8 >> 5);
+          dst.s[u] = __ldg(&sc_ptr[sc_idx]);
+          dst.r[u] = make_uint2(__ldg(reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(raw_ptr) + byte_off)), 0u);
+        } else {
+          const size_t elem_off = head_idx * kD + kv_d8;
+          dst.s[u] = __ldg(&sc_ptr[head_idx]);
+          dst.r[u] = __ldg(reinterpret_cast<const uint2*>(static_cast<const int8_t*>(raw_ptr) + elem_off));
+        }
       }
     }
   };
@@ -1994,8 +2020,14 @@ static __global__ void __launch_bounds__(256, 2) k_flash_prefill_m16n8k16_d128_s
     for (int u = 0; u < 2; ++u) {
       const int k = (tid >> 4) + u * 16;
       const int t = t_tile + k;
-      const uint4 kv4 = (t < cta_t_end) ? int8x8_to_half8_scaled(src.r[u], __half2half2(src.s[u]))
-                                        : make_uint4(0u, 0u, 0u, 0u);
+      uint4 kv4 = make_uint4(0u, 0u, 0u, 0u);
+      if (t < cta_t_end) {
+        if constexpr (KV_FP4) {
+          kv4 = fp4x8_to_half8_scaled(src.r[u].x, __half2half2(src.s[u]));
+        } else {
+          kv4 = int8x8_to_half8_scaled(src.r[u], __half2half2(src.s[u]));
+        }
+      }
       *reinterpret_cast<uint4*>(sm.kv[stage] + fa86_a128_16B(k, kv_c8)) = kv4;
     }
   };
@@ -2019,7 +2051,7 @@ static __global__ void __launch_bounds__(256, 2) k_flash_prefill_m16n8k16_d128_s
   };
 
   if (t_begin < cta_t_end) {
-    if constexpr (KV_INT8) {
+    if constexpr (KV_INT8 || KV_FP4) {
       RawKvI8 k0;
       issue_kv_i8(t_begin, k_cache_raw, k_scale_cache, k0);
       store_kv_i8(0, t_begin, k0);
@@ -2033,7 +2065,7 @@ static __global__ void __launch_bounds__(256, 2) k_flash_prefill_m16n8k16_d128_s
   for (int t0 = t_begin; t0 < cta_t_end; t0 += kBK) {
     // 1. Issue V[t0] DRAM loads BEFORE Q*K^T so V latency hides completely behind all 32 Q*K^T MMAs!
     RawKvI8 v_raw;
-    if constexpr (KV_INT8) {
+    if constexpr (KV_INT8 || KV_FP4) {
       issue_kv_i8(t0, v_cache_raw, v_scale_cache, v_raw);
     } else {
       issue_kv_f16_async(1, t0, v_cache_raw);
@@ -2089,7 +2121,7 @@ static __global__ void __launch_bounds__(256, 2) k_flash_prefill_m16n8k16_d128_s
     }
 
     // 3. Unpack V[t0] into sm.kv[1] (disjoint from sm.kv[0] -> NO __syncthreads() needed yet!).
-    if constexpr (KV_INT8) {
+    if constexpr (KV_INT8 || KV_FP4) {
       store_kv_i8(1, t0, v_raw);
     }
 
@@ -2199,7 +2231,7 @@ static __global__ void __launch_bounds__(256, 2) k_flash_prefill_m16n8k16_d128_s
     row_m_lo = new_m_lo; row_l_lo = row_l_lo * alpha_lo + pa_sum;
     row_m_hi = new_m_hi; row_l_hi = row_l_hi * alpha_hi + pb_sum;
 
-    if constexpr (!KV_INT8) {
+    if constexpr (!KV_INT8 && !KV_FP4) {
       asm volatile("cp.async.wait_group 0;\n" ::: "memory");
     }
     __syncthreads();  // Barrier #1: V[t0] ready in sm.kv[1], and all warps done reading sm.kv[0]!
@@ -2208,7 +2240,7 @@ static __global__ void __launch_bounds__(256, 2) k_flash_prefill_m16n8k16_d128_s
     const bool has_next = (t0 + kBK < cta_t_end);
     RawKvI8 k_raw;
     if (has_next) {
-      if constexpr (KV_INT8) {
+      if constexpr (KV_INT8 || KV_FP4) {
         issue_kv_i8(t0 + kBK, k_cache_raw, k_scale_cache, k_raw);
       } else {
         issue_kv_f16_async(0, t0 + kBK, k_cache_raw);
@@ -2255,7 +2287,7 @@ static __global__ void __launch_bounds__(256, 2) k_flash_prefill_m16n8k16_d128_s
     }
 
     if (has_next) {
-      if constexpr (KV_INT8) {
+      if constexpr (KV_INT8 || KV_FP4) {
         store_kv_i8(0, t0 + kBK, k_raw);
       } else {
         asm volatile("cp.async.wait_group 0;\n" ::: "memory");
@@ -2312,7 +2344,7 @@ struct alignas(16) FlashPrefillSm86D256Smem {
 };
 static_assert(sizeof(FlashPrefillSm86D256Smem) == 49152, "FlashPrefillSm86D256Smem must be exact 48 KiB (2 CTAs/SM on sm_86)");
 
-template <bool KV_INT8 = false, bool HEAD_GROUPED = false, bool IS_BATCH = false>
+template <bool KV_INT8 = false, bool HEAD_GROUPED = false, bool IS_BATCH = false, bool KV_FP4 = false>
 static __global__ void __launch_bounds__(128, 2) k_flash_prefill_m16n8k16_d256_sm86(
     const float* __restrict__ q,
     const void* __restrict__ k_cache_raw,
@@ -2463,12 +2495,19 @@ static __global__ void __launch_bounds__(128, 2) k_flash_prefill_m16n8k16_d256_s
       uint4 kv4 = make_uint4(0u, 0u, 0u, 0u);
       if (slot >= 0) {
         const size_t head_idx = static_cast<size_t>(slot) * n_head_kv + hkv;
-        const size_t elem_off = head_idx * kD + v_d8;
-        if constexpr (KV_INT8) {
+        if constexpr (KV_FP4) {
+          const size_t byte_off = head_idx * (kD >> 1) + (v_d8 >> 1);
+          const size_t sc_idx = head_idx * (kD >> 5) + (v_d8 >> 5);
+          const __half2 ks2 = __half2half2(__ldg(&k_scale_cache[sc_idx]));
+          const uint32_t rk = __ldg(reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(k_cache_raw) + byte_off));
+          kv4 = fp4x8_to_half8_scaled(rk, ks2);
+        } else if constexpr (KV_INT8) {
+          const size_t elem_off = head_idx * kD + v_d8;
           const __half2 ks2 = __half2half2(__ldg(&k_scale_cache[head_idx]));
           const uint2 rk = __ldg(reinterpret_cast<const uint2*>(static_cast<const int8_t*>(k_cache_raw) + elem_off));
           kv4 = int8x8_to_half8_scaled(rk, ks2);
         } else {
+          const size_t elem_off = head_idx * kD + v_d8;
           kv4 = __ldg(reinterpret_cast<const uint4*>(static_cast<const __half*>(k_cache_raw) + elem_off));
         }
       }
@@ -2526,12 +2565,19 @@ static __global__ void __launch_bounds__(128, 2) k_flash_prefill_m16n8k16_d256_s
       uint4 vv4 = make_uint4(0u, 0u, 0u, 0u);
       if (slot >= 0) {
         const size_t head_idx = static_cast<size_t>(slot) * n_head_kv + hkv;
-        const size_t elem_off = head_idx * kD + v_d8;
-        if constexpr (KV_INT8) {
+        if constexpr (KV_FP4) {
+          const size_t byte_off = head_idx * (kD >> 1) + (v_d8 >> 1);
+          const size_t sc_idx = head_idx * (kD >> 5) + (v_d8 >> 5);
+          const __half2 vs2 = __half2half2(__ldg(&v_scale_cache[sc_idx]));
+          const uint32_t rv = __ldg(reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(v_cache_raw) + byte_off));
+          vv4 = fp4x8_to_half8_scaled(rv, vs2);
+        } else if constexpr (KV_INT8) {
+          const size_t elem_off = head_idx * kD + v_d8;
           const __half2 vs2 = __half2half2(__ldg(&v_scale_cache[head_idx]));
           const uint2 rv = __ldg(reinterpret_cast<const uint2*>(static_cast<const int8_t*>(v_cache_raw) + elem_off));
           vv4 = int8x8_to_half8_scaled(rv, vs2);
         } else {
+          const size_t elem_off = head_idx * kD + v_d8;
           vv4 = __ldg(reinterpret_cast<const uint4*>(static_cast<const __half*>(v_cache_raw) + elem_off));
         }
       }
@@ -2716,7 +2762,7 @@ struct alignas(16) FlashPrefillSm86D512Smem {
 };
 static_assert(sizeof(FlashPrefillSm86D512Smem) == 98304, "FlashPrefillSm86D512Smem must be exact 96 KiB (<= 99 KiB sm_86 opt-in)");
 
-template <bool KV_INT8 = false, bool HEAD_GROUPED = false, bool IS_BATCH = false>
+template <bool KV_INT8 = false, bool HEAD_GROUPED = false, bool IS_BATCH = false, bool KV_FP4 = false>
 static __global__ void __launch_bounds__(256, 1) k_flash_prefill_m16n8k16_d512_sm86(
     const float* __restrict__ q,
     const void* __restrict__ k_cache_raw,
@@ -2860,12 +2906,19 @@ static __global__ void __launch_bounds__(256, 1) k_flash_prefill_m16n8k16_d512_s
       uint4 kv4 = make_uint4(0u, 0u, 0u, 0u);
       if (slot >= 0) {
         const size_t head_idx = static_cast<size_t>(slot) * n_head_kv + hkv;
-        const size_t elem_off = head_idx * kD + v_d8;
-        if constexpr (KV_INT8) {
+        if constexpr (KV_FP4) {
+          const size_t byte_off = head_idx * (kD >> 1) + (v_d8 >> 1);
+          const size_t sc_idx = head_idx * (kD >> 5) + (v_d8 >> 5);
+          const __half2 ks2 = __half2half2(__ldg(&k_scale_cache[sc_idx]));
+          const uint32_t rk = __ldg(reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(k_cache_raw) + byte_off));
+          kv4 = fp4x8_to_half8_scaled(rk, ks2);
+        } else if constexpr (KV_INT8) {
+          const size_t elem_off = head_idx * kD + v_d8;
           const __half2 ks2 = __half2half2(__ldg(&k_scale_cache[head_idx]));
           const uint2 rk = __ldg(reinterpret_cast<const uint2*>(static_cast<const int8_t*>(k_cache_raw) + elem_off));
           kv4 = int8x8_to_half8_scaled(rk, ks2);
         } else {
+          const size_t elem_off = head_idx * kD + v_d8;
           kv4 = __ldg(reinterpret_cast<const uint4*>(static_cast<const __half*>(k_cache_raw) + elem_off));
         }
       }
@@ -2935,12 +2988,19 @@ static __global__ void __launch_bounds__(256, 1) k_flash_prefill_m16n8k16_d512_s
       uint4 vv4 = make_uint4(0u, 0u, 0u, 0u);
       if (slot >= 0) {
         const size_t head_idx = static_cast<size_t>(slot) * n_head_kv + hkv;
-        const size_t elem_off = head_idx * kD + v_d8;
-        if constexpr (KV_INT8) {
+        if constexpr (KV_FP4) {
+          const size_t byte_off = head_idx * (kD >> 1) + (v_d8 >> 1);
+          const size_t sc_idx = head_idx * (kD >> 5) + (v_d8 >> 5);
+          const __half2 vs2 = __half2half2(__ldg(&v_scale_cache[sc_idx]));
+          const uint32_t rv = __ldg(reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(v_cache_raw) + byte_off));
+          vv4 = fp4x8_to_half8_scaled(rv, vs2);
+        } else if constexpr (KV_INT8) {
+          const size_t elem_off = head_idx * kD + v_d8;
           const __half2 vs2 = __half2half2(__ldg(&v_scale_cache[head_idx]));
           const uint2 rv = __ldg(reinterpret_cast<const uint2*>(static_cast<const int8_t*>(v_cache_raw) + elem_off));
           vv4 = int8x8_to_half8_scaled(rv, vs2);
         } else {
+          const size_t elem_off = head_idx * kD + v_d8;
           vv4 = __ldg(reinterpret_cast<const uint4*>(static_cast<const __half*>(v_cache_raw) + elem_off));
         }
       }
@@ -3278,7 +3338,7 @@ struct alignas(16) FlashSpecSm86D256Smem {
 };
 static_assert(sizeof(FlashSpecSm86D256Smem) == 49536, "FlashSpecSm86D256Smem must be 49,536 B (2 CTAs/SM on sm_86)");
 
-template <bool KV_INT8 = false, bool IS_BATCH = false>
+template <bool KV_INT8 = false, bool IS_BATCH = false, bool KV_FP4 = false>
 static __global__ void __launch_bounds__(128, 2) k_flash_tc_spec_batch_d256_sm86(
     const float* __restrict__ q,
     const void* __restrict__ k_cache_raw,
@@ -3461,12 +3521,19 @@ static __global__ void __launch_bounds__(128, 2) k_flash_tc_spec_batch_d256_sm86
       uint4 kv4 = make_uint4(0u, 0u, 0u, 0u);
       if (slot >= 0) {
         const size_t head_idx = static_cast<size_t>(slot) * n_head_kv + hkv;
-        const size_t elem_off = head_idx * kD + v_d8;
-        if constexpr (KV_INT8) {
+        if constexpr (KV_FP4) {
+          const size_t byte_off = head_idx * (kD >> 1) + (v_d8 >> 1);
+          const size_t sc_idx = head_idx * (kD >> 5) + (v_d8 >> 5);
+          const __half2 ks2 = __half2half2(__ldg(&k_scale_cache[sc_idx]));
+          const uint32_t rk = __ldg(reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(k_cache_raw) + byte_off));
+          kv4 = fp4x8_to_half8_scaled(rk, ks2);
+        } else if constexpr (KV_INT8) {
+          const size_t elem_off = head_idx * kD + v_d8;
           const __half2 ks2 = __half2half2(__ldg(&k_scale_cache[head_idx]));
           const uint2 rk = __ldg(reinterpret_cast<const uint2*>(static_cast<const int8_t*>(k_cache_raw) + elem_off));
           kv4 = int8x8_to_half8_scaled(rk, ks2);
         } else {
+          const size_t elem_off = head_idx * kD + v_d8;
           kv4 = __ldg(reinterpret_cast<const uint4*>(static_cast<const __half*>(k_cache_raw) + elem_off));
         }
       }
@@ -3526,12 +3593,19 @@ static __global__ void __launch_bounds__(128, 2) k_flash_tc_spec_batch_d256_sm86
       uint4 vv4 = make_uint4(0u, 0u, 0u, 0u);
       if (slot >= 0) {
         const size_t head_idx = static_cast<size_t>(slot) * n_head_kv + hkv;
-        const size_t elem_off = head_idx * kD + v_d8;
-        if constexpr (KV_INT8) {
+        if constexpr (KV_FP4) {
+          const size_t byte_off = head_idx * (kD >> 1) + (v_d8 >> 1);
+          const size_t sc_idx = head_idx * (kD >> 5) + (v_d8 >> 5);
+          const __half2 vs2 = __half2half2(__ldg(&v_scale_cache[sc_idx]));
+          const uint32_t rv = __ldg(reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(v_cache_raw) + byte_off));
+          vv4 = fp4x8_to_half8_scaled(rv, vs2);
+        } else if constexpr (KV_INT8) {
+          const size_t elem_off = head_idx * kD + v_d8;
           const __half2 vs2 = __half2half2(__ldg(&v_scale_cache[head_idx]));
           const uint2 rv = __ldg(reinterpret_cast<const uint2*>(static_cast<const int8_t*>(v_cache_raw) + elem_off));
           vv4 = int8x8_to_half8_scaled(rv, vs2);
         } else {
+          const size_t elem_off = head_idx * kD + v_d8;
           vv4 = __ldg(reinterpret_cast<const uint4*>(static_cast<const __half*>(v_cache_raw) + elem_off));
         }
       }
@@ -3775,7 +3849,7 @@ struct alignas(16) FlashSpecSm86D512Smem {
 };
 static_assert(sizeof(FlashSpecSm86D512Smem) == 65920, "FlashSpecSm86D512Smem must be 65,920 B (<= 99 KiB sm_86 opt-in)");
 
-template <bool KV_INT8 = false, bool IS_BATCH = false>
+template <bool KV_INT8 = false, bool IS_BATCH = false, bool KV_FP4 = false>
 static __global__ void __launch_bounds__(128, 1) k_flash_tc_spec_batch_d512_sm86(
     const float* __restrict__ q,
     const void* __restrict__ k_cache_raw,
@@ -3961,12 +4035,19 @@ static __global__ void __launch_bounds__(128, 1) k_flash_tc_spec_batch_d512_sm86
       uint4 kv4 = make_uint4(0u, 0u, 0u, 0u);
       if (slot >= 0) {
         const size_t head_idx = static_cast<size_t>(slot) * n_head_kv + hkv;
-        const size_t elem_off = head_idx * kD + v_d8;
-        if constexpr (KV_INT8) {
+        if constexpr (KV_FP4) {
+          const size_t byte_off = head_idx * (kD >> 1) + (v_d8 >> 1);
+          const size_t sc_idx = head_idx * (kD >> 5) + (v_d8 >> 5);
+          const __half2 ks2 = __half2half2(__ldg(&k_scale_cache[sc_idx]));
+          const uint32_t rk = __ldg(reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(k_cache_raw) + byte_off));
+          kv4 = fp4x8_to_half8_scaled(rk, ks2);
+        } else if constexpr (KV_INT8) {
+          const size_t elem_off = head_idx * kD + v_d8;
           const __half2 ks2 = __half2half2(__ldg(&k_scale_cache[head_idx]));
           const uint2 rk = __ldg(reinterpret_cast<const uint2*>(static_cast<const int8_t*>(k_cache_raw) + elem_off));
           kv4 = int8x8_to_half8_scaled(rk, ks2);
         } else {
+          const size_t elem_off = head_idx * kD + v_d8;
           kv4 = __ldg(reinterpret_cast<const uint4*>(static_cast<const __half*>(k_cache_raw) + elem_off));
         }
       }
@@ -4038,12 +4119,19 @@ static __global__ void __launch_bounds__(128, 1) k_flash_tc_spec_batch_d512_sm86
       uint4 vv4 = make_uint4(0u, 0u, 0u, 0u);
       if (slot >= 0) {
         const size_t head_idx = static_cast<size_t>(slot) * n_head_kv + hkv;
-        const size_t elem_off = head_idx * kD + v_d8;
-        if constexpr (KV_INT8) {
+        if constexpr (KV_FP4) {
+          const size_t byte_off = head_idx * (kD >> 1) + (v_d8 >> 1);
+          const size_t sc_idx = head_idx * (kD >> 5) + (v_d8 >> 5);
+          const __half2 vs2 = __half2half2(__ldg(&v_scale_cache[sc_idx]));
+          const uint32_t rv = __ldg(reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(v_cache_raw) + byte_off));
+          vv4 = fp4x8_to_half8_scaled(rv, vs2);
+        } else if constexpr (KV_INT8) {
+          const size_t elem_off = head_idx * kD + v_d8;
           const __half2 vs2 = __half2half2(__ldg(&v_scale_cache[head_idx]));
           const uint2 rv = __ldg(reinterpret_cast<const uint2*>(static_cast<const int8_t*>(v_cache_raw) + elem_off));
           vv4 = int8x8_to_half8_scaled(rv, vs2);
         } else {
+          const size_t elem_off = head_idx * kD + v_d8;
           vv4 = __ldg(reinterpret_cast<const uint4*>(static_cast<const __half*>(v_cache_raw) + elem_off));
         }
       }
@@ -8685,6 +8773,166 @@ static __global__ void __launch_bounds__(256) k_flash_attention_fp4(
       dst[(g << 5) + lane] = fwht32_lane(val * inv_sum, lane);
     }
   }
+}
+
+// Unified Ampere Tensor-Core FP4-KV FlashPrefill (`D=128/256/512`, single & batched) + Register-Pinned Decode Fallback:
+// Unlocks 5x-6x faster 4K/16K/32K prefill under `--kv-mode fp4` (128K Gemma 4 31B in 24GB VRAM)!
+inline void launch_flash_attention_fp4(
+    cudaStream_t stream,
+    const float* d_q,
+    const uint8_t* d_k_fp4, const uint8_t* d_v_fp4,
+    const __half* d_k_sc, const __half* d_v_sc,
+    const BatchSeqDesc* d_seqs, const int32_t* d_tok_seq_id,
+    int n_seqs, int max_seq_toks,
+    int M, int prefix_len,
+    int n_head, int n_head_kv, int head_dim,
+    float attn_scale, float softcap,
+    bool is_sliding, int sliding_window, int kv_ring_cap,
+    const int32_t* d_positions, const int32_t* d_kv_slots,
+    const uint32_t* d_tree_mask, float* d_attn_out,
+    const int32_t* d_block_tables = nullptr, int block_table_stride = 0,
+    const int32_t* d_prefix_len_ptr = nullptr,
+    const int32_t* d_vision_block_id = nullptr) {
+  const AxdGpuDevInfo ginfo = axd_current_gpu_info();
+  const int cached_cc = ginfo.cc_major;
+  const int cached_max_smem = ginfo.max_smem;
+  const size_t cached_l2_bytes = ginfo.l2_bytes;
+  auto finish_fwht32 = [&]() {
+    const int total_heads = M * n_head;
+    if (total_heads > 0) {
+      k_fwht32_heads_inplace<<<static_cast<unsigned>((total_heads + 7) / 8), 256, 0, stream>>>(
+          d_attn_out, total_heads, head_dim);
+    }
+  };
+
+  if (d_seqs != nullptr) {
+    // Batched multi-sequence FP4-KV Tensor-Core Prefill (`D=256/512`):
+    if (cached_cc >= 8 && d_tree_mask == nullptr && n_seqs >= 1 && max_seq_toks > 32 &&
+        n_head_kv > 0 && (n_head % n_head_kv == 0)) {
+      const int gqa = n_head / n_head_kv;
+      if (head_dim == 256 && cached_max_smem >= static_cast<int>(sizeof(FlashPrefillSm86D256Smem))) {
+        static AxdSmemAttrCache fp4_bpf_d256{};
+        if (axd_configure_smem_attr(k_flash_prefill_m16n8k16_d256_sm86<false, false, true, true>,
+                                    static_cast<int>(sizeof(FlashPrefillSm86D256Smem)), fp4_bpf_d256, stream)) {
+          const int tiles_per_seq = (max_seq_toks * gqa + 63) / 64;
+          const dim3 grid(static_cast<unsigned>(n_head_kv), static_cast<unsigned>(n_seqs * tiles_per_seq));
+          k_flash_prefill_m16n8k16_d256_sm86<false, false, true, true><<<grid, 128, sizeof(FlashPrefillSm86D256Smem), stream>>>(
+              d_q, d_k_fp4, d_v_fp4, n_seqs, tiles_per_seq, d_seqs,
+              n_head, n_head_kv, attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+              d_attn_out, d_k_sc, d_v_sc, d_block_tables, block_table_stride, nullptr);
+          finish_fwht32();
+          return;
+        }
+      }
+      if (head_dim == 512 && cached_max_smem >= static_cast<int>(sizeof(FlashPrefillSm86D512Smem))) {
+        static AxdSmemAttrCache fp4_bpf_d512{};
+        if (axd_configure_smem_attr(k_flash_prefill_m16n8k16_d512_sm86<false, false, true, true>,
+                                    static_cast<int>(sizeof(FlashPrefillSm86D512Smem)), fp4_bpf_d512, stream)) {
+          const int tiles_per_seq = (max_seq_toks * gqa + 63) / 64;
+          const dim3 grid(static_cast<unsigned>(n_head_kv), static_cast<unsigned>(n_seqs * tiles_per_seq));
+          k_flash_prefill_m16n8k16_d512_sm86<false, false, true, true><<<grid, 256, sizeof(FlashPrefillSm86D512Smem), stream>>>(
+              d_q, d_k_fp4, d_v_fp4, n_seqs, tiles_per_seq, d_seqs,
+              n_head, n_head_kv, attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+              d_attn_out, d_k_sc, d_v_sc, d_block_tables, block_table_stride);
+          finish_fwht32();
+          return;
+        }
+      }
+    }
+  } else {
+    // Single-sequence FP4-KV Tensor-Core Prefill (`D=128/256/512`):
+    const bool prefill_eligible =
+        ((M >= 16) || (M >= 1 && d_vision_block_id != nullptr)) &&
+        d_tree_mask == nullptr && d_kv_slots == nullptr && d_prefix_len_ptr == nullptr &&
+        n_head_kv > 0 && (n_head % n_head_kv == 0) && cached_cc >= 8;
+    if (prefill_eligible) {
+      const int gqa = n_head / n_head_kv;
+      const int eff_kv_span = is_sliding ? std::min(prefix_len + M, sliding_window + M) : (prefix_len + M);
+      const size_t layer_kv_bytes = static_cast<size_t>(eff_kv_span) * static_cast<size_t>(n_head_kv) *
+                                    static_cast<size_t>(head_dim);  // ~0.5B K + 0.5B V
+      const bool use_head_grouped = (!is_sliding) && (n_head_kv > 1) && (layer_kv_bytes > cached_l2_bytes);
+      if (head_dim == 512 && d_vision_block_id == nullptr &&
+          cached_max_smem >= static_cast<int>(sizeof(FlashPrefillSm86D512Smem))) {
+        static AxdSmemAttrCache fp4_pf_d512_ng{}, fp4_pf_d512_hg{};
+        const unsigned n_qt = static_cast<unsigned>((M * gqa + 63) / 64);
+        if (use_head_grouped &&
+            axd_configure_smem_attr(k_flash_prefill_m16n8k16_d512_sm86<false, true, false, true>,
+                                    static_cast<int>(sizeof(FlashPrefillSm86D512Smem)), fp4_pf_d512_hg, stream)) {
+          const dim3 grid(n_qt, static_cast<unsigned>(n_head_kv));
+          k_flash_prefill_m16n8k16_d512_sm86<false, true, false, true><<<grid, 256, sizeof(FlashPrefillSm86D512Smem), stream>>>(
+              d_q, d_k_fp4, d_v_fp4, M, prefix_len, nullptr, n_head, n_head_kv,
+              attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+              d_attn_out, d_k_sc, d_v_sc, d_block_tables, 0);
+          finish_fwht32();
+          return;
+        }
+        if (axd_configure_smem_attr(k_flash_prefill_m16n8k16_d512_sm86<false, false, false, true>,
+                                    static_cast<int>(sizeof(FlashPrefillSm86D512Smem)), fp4_pf_d512_ng, stream)) {
+          const dim3 grid(static_cast<unsigned>(n_head_kv), n_qt);
+          k_flash_prefill_m16n8k16_d512_sm86<false, false, false, true><<<grid, 256, sizeof(FlashPrefillSm86D512Smem), stream>>>(
+              d_q, d_k_fp4, d_v_fp4, M, prefix_len, nullptr, n_head, n_head_kv,
+              attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+              d_attn_out, d_k_sc, d_v_sc, d_block_tables, 0);
+          finish_fwht32();
+          return;
+        }
+      }
+      if (head_dim == 256 && cached_max_smem >= static_cast<int>(sizeof(FlashPrefillSm86D256Smem))) {
+        static AxdSmemAttrCache fp4_pf_d256_ng{}, fp4_pf_d256_hg{};
+        const unsigned n_qt = static_cast<unsigned>((M * gqa + 63) / 64);
+        if (use_head_grouped && d_vision_block_id == nullptr &&
+            axd_configure_smem_attr(k_flash_prefill_m16n8k16_d256_sm86<false, true, false, true>,
+                                    static_cast<int>(sizeof(FlashPrefillSm86D256Smem)), fp4_pf_d256_hg, stream)) {
+          const dim3 grid(n_qt, static_cast<unsigned>(n_head_kv));
+          k_flash_prefill_m16n8k16_d256_sm86<false, true, false, true><<<grid, 128, sizeof(FlashPrefillSm86D256Smem), stream>>>(
+              d_q, d_k_fp4, d_v_fp4, M, prefix_len, nullptr, n_head, n_head_kv,
+              attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+              d_attn_out, d_k_sc, d_v_sc, d_block_tables, 0, nullptr);
+          finish_fwht32();
+          return;
+        }
+        if (axd_configure_smem_attr(k_flash_prefill_m16n8k16_d256_sm86<false, false, false, true>,
+                                    static_cast<int>(sizeof(FlashPrefillSm86D256Smem)), fp4_pf_d256_ng, stream)) {
+          const dim3 grid(static_cast<unsigned>(n_head_kv), n_qt);
+          k_flash_prefill_m16n8k16_d256_sm86<false, false, false, true><<<grid, 128, sizeof(FlashPrefillSm86D256Smem), stream>>>(
+              d_q, d_k_fp4, d_v_fp4, M, prefix_len, nullptr, n_head, n_head_kv,
+              attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+              d_attn_out, d_k_sc, d_v_sc, d_block_tables, 0, d_vision_block_id);
+          finish_fwht32();
+          return;
+        }
+      }
+      if (head_dim == 128 && d_vision_block_id == nullptr) {
+        static AxdSmemAttrCache fp4_pf_d128_ng{}, fp4_pf_d128_hg{};
+        const unsigned n_qt = static_cast<unsigned>((M * gqa + 127) / 128);
+        if (use_head_grouped) {
+          (void)axd_configure_smem_attr(k_flash_prefill_m16n8k16_d128_sm86<false, true, true>, 0, fp4_pf_d128_hg, stream);
+          const dim3 grid(n_qt, static_cast<unsigned>(n_head_kv));
+          k_flash_prefill_m16n8k16_d128_sm86<false, true, true><<<grid, 256, 0, stream>>>(
+              d_q, d_k_fp4, d_v_fp4, M, prefix_len, n_head, n_head_kv,
+              attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+              d_attn_out, d_k_sc, d_v_sc, d_block_tables);
+        } else {
+          (void)axd_configure_smem_attr(k_flash_prefill_m16n8k16_d128_sm86<false, false, true>, 0, fp4_pf_d128_ng, stream);
+          const dim3 grid(static_cast<unsigned>(n_head_kv), n_qt);
+          k_flash_prefill_m16n8k16_d128_sm86<false, false, true><<<grid, 256, 0, stream>>>(
+              d_q, d_k_fp4, d_v_fp4, M, prefix_len, n_head, n_head_kv,
+              attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+              d_attn_out, d_k_sc, d_v_sc, d_block_tables);
+        }
+        finish_fwht32();
+        return;
+      }
+    }
+  }
+
+  const dim3 fp4_attn_grid(static_cast<unsigned>(n_head), static_cast<unsigned>(M));
+  k_flash_attention_fp4<<<fp4_attn_grid, 256, 0, stream>>>(
+      d_q, d_k_fp4, d_v_fp4, d_k_sc, d_v_sc, d_seqs, d_tok_seq_id,
+      M, prefix_len, n_head, n_head_kv, head_dim,
+      attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+      d_positions, d_kv_slots, d_tree_mask, d_attn_out,
+      d_block_tables, block_table_stride, d_prefix_len_ptr, d_vision_block_id);
 }
 
 // ---- 9. Runtime LoRA Adapter Kernels (`y += scale * (x @ A^T) @ B^T`) ----

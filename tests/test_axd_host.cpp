@@ -15,6 +15,8 @@
 #include "kern/cpu_fitq_avx2.h"
 #include "model/dense_model.h"
 #include "model/lora.h"
+#include "multi/collective_policy.h"
+#include "multi/exec_topology.h"
 #include "plan/dense_planner.h"
 #include "platform/platform.h"
 #include "quant/dequant.h"
@@ -23,10 +25,13 @@
 #include "kern/fitq_sp.cuh"
 #include "server/openai_server.h"
 #include "spec/adaptive_relax.h"
+#include "spec/batch_cohort_policy.h"
 #include "spec/dflash_act_state.h"
 #include "spec/json_grammar.h"
+#include "spec/paged_attn_policy.h"
 #include "spec/prose.h"
 #include "spec/token_recycling.h"
+#include "spec/topk_lse_policy.h"
 #include "tokenizer/tokenizer.h"
 #include "vision/vision_image.h"
 #if defined(AXD_HAVE_CUDA)
@@ -3364,6 +3369,149 @@ void test_v075_m32_spectree_dflash_unbiased_and_mm_chunking() {
   std::printf(" [PASS] v0.7.5 M=32 SpecTree, Gemma 4 Multimodal Chunking/SWA-1089 Mask & DFlash T>0 Unbiasedness\n");
 }
 
+void test_v080_tp2_topology_and_hyper_policies() {
+  // 1) ExecTopologyDesc & CollectivePolicy across 1x / 2x NVLink / 2x PCIe P2P / 2x Host-Ring / Bulk Prefill
+  {
+    using namespace axd::multi;
+    std::vector<TopologyCardSpec> cards(2);
+    cards[0] = TopologyCardSpec{0, 82, 86, 0, false, false, 24.0, 24.5, 1.0};
+    cards[1] = TopologyCardSpec{1, 82, 86, 0, false, false, 24.0, 24.5, 1.0};
+
+    vx::probe::PairTopologyInfo p2p_pair{};
+    p2p_pair.dev_a = 0; p2p_pair.dev_b = 1;
+    p2p_pair.topo = vx::probe::PairTopo::Pix;
+    p2p_pair.p2p_supported = true;
+    p2p_pair.p2p_bi_gbs = 24.0;
+    const auto d_p2p = build_exec_topology_desc(cards, {p2p_pair}, 0, ParallelMode::TensorParallel);
+    AXD_EXPECT(d_p2p.link_kind == CommLinkKind::PcieP2P &&
+                   classify_topology(d_p2p) == TopologyClass::DualPcieP2P &&
+                   d_p2p.supports_p2p_ll128() && !d_p2p.is_fast_p2p(),
+               "2x RTX 3090 PCIe P2P classified as DualPcieP2P");
+    const auto cp_p2p = plan_dense_collective(d_p2p, 16, 6656, false, false, false);
+    AXD_EXPECT(cp_p2p.path == CollectivePath::PcieP2pLl128 && cp_p2p.use_low_precision_wire &&
+                   cp_p2p.use_direct_push && cp_p2p.cta_cap <= 16,
+               "PCIe P2P M=16 D=6656 dispatches PcieP2pLl128 with CTA cap <= 16");
+
+    vx::probe::PairTopologyInfo host_pair = p2p_pair;
+    host_pair.p2p_supported = false;
+    host_pair.acs_warning = true;
+    const auto d_host = build_exec_topology_desc(cards, {host_pair}, 0, ParallelMode::TensorParallel);
+    AXD_EXPECT(d_host.link_kind == CommLinkKind::HostMailbox &&
+                   classify_topology(d_host) == TopologyClass::DualHostMailbox,
+               "ACS-blocked 2x RTX 3090 falls back to DualHostMailbox");
+    const auto cp_host = plan_dense_collective(d_host, 16, 6656, false, false, false);
+    AXD_EXPECT(cp_host.path == CollectivePath::HostRingLl128 && !cp_host.use_direct_push &&
+                   cp_host.use_low_precision_wire,
+               "HostMailbox M=16 D=6656 dispatches HostRingLl128");
+
+    const auto cp_bulk = plan_dense_collective(d_p2p, 512, 6656, false, false, false);
+    AXD_EXPECT(cp_bulk.path == CollectivePath::BulkRowScaledF16 && cp_bulk.use_direct_push,
+               "Prefill M=512 D=6656 (>2M elems) dispatches BulkRowScaledF16");
+
+    vx::probe::PairTopologyInfo nvl_pair = p2p_pair;
+    nvl_pair.topo = vx::probe::PairTopo::NvLink;
+    nvl_pair.nvlink_active = true;
+    nvl_pair.p2p_bi_gbs = 100.0;
+    const auto d_nvl = build_exec_topology_desc(cards, {nvl_pair}, 0, ParallelMode::TensorParallel);
+    AXD_EXPECT(d_nvl.link_kind == CommLinkKind::NvLinkMesh && d_nvl.is_fast_p2p() &&
+                   classify_topology(d_nvl) == TopologyClass::DualNvLink,
+               "2x RTX 3090 NVLink classified as DualNvLink");
+    const auto cp_nvl = plan_dense_collective(d_nvl, 16, 6656, false, false, false);
+    AXD_EXPECT(cp_nvl.path == CollectivePath::NvLinkLl128Push && cp_nvl.use_direct_push,
+               "NVLink M=16 D=6656 dispatches NvLinkLl128Push");
+  }
+
+  // 2) select_optimal_gpu_topology & build_split_plan TP=2 for Muse-Glimmer-30B on 2x RTX 3090
+  {
+    auto mspec = axd::model::make_preset_spec("muse-glimmer-30b");
+    mspec.is_fitq1_container = true;
+    const auto hw3090 = axd::plan::make_preset_card("rtx3090-24g");
+
+    axd::plan::PlanOptions po{};
+    po.max_context = 32768;
+    po.spec_window_m = 16;
+    po.kv_fp8_or_q8 = true;
+    po.drafter_vram_bytes = 1500ull << 20;
+    po.devices = {0, 1};
+    po.device_vram_free_bytes = {23000ull << 20, 23000ull << 20};
+    po.parallel_pref = axd::plan::ParallelPref::Auto;
+    po.tp_keep_full_head_on_rank0 = true;
+
+    const auto sp_tp2 = axd::plan::build_split_plan(mspec, hw3090, po);
+    AXD_EXPECT(sp_tp2.tp_world == 2 && sp_tp2.ffn_vram_ratio > 0.999 &&
+                   sp_tp2.host_pinned_dma_bytes == 0 && sp_tp2.host_avx2_ram_bytes == 0,
+               "2x RTX 3090 FITQ1 Muse-Glimmer 32K + DFlash auto-selects Full-VRAM TP=2");
+    const std::string fmt = axd::plan::format_split_plan(mspec, sp_tp2);
+    AXD_EXPECT(fmt.find("TP=2") != std::string::npos, "format_split_plan reports TP=2 mode");
+
+    std::vector<axd::plan::GpuCandidate> gpus = {
+        {0, "RTX 3090", 8, 6, 82, 24ull << 30, 23000ull << 20, 850.0, false},
+        {1, "RTX 3090", 8, 6, 82, 24ull << 30, 23000ull << 20, 850.0, false},
+    };
+    axd::plan::GpuPairLink lk{0, 1, false, false, false, 0, 0.0, vx::probe::PairTopo::Phb};
+    const auto sel_host = axd::plan::select_optimal_gpu_topology(
+        mspec, gpus, {lk}, po, 1500ull << 20, 0, true, axd::plan::DrafterTopologyKind::DFlashTp1, false);
+    AXD_EXPECT(sel_host.tp_world == 2 && sel_host.devices.size() == 2 && sel_host.link_label == "PCIe-Host-LL128",
+               "select_optimal_gpu_topology picks 2x TP=2 Host-LL128 when P2P unavailable and not forced");
+    const auto sel_force_p2p = axd::plan::select_optimal_gpu_topology(
+        mspec, gpus, {lk}, po, 1500ull << 20, 0, true, axd::plan::DrafterTopologyKind::DFlashTp1, true);
+    AXD_EXPECT(sel_force_p2p.tp_world == 1,
+               "select_optimal_gpu_topology falls back to single GPU when P2P forced but unsupported");
+
+    // Asymmetric 12G + 24G rejected for TP=2
+    gpus[0].vram_free_bytes = 11500ull << 20;
+    const auto sel_asym = axd::plan::select_optimal_gpu_topology(
+        mspec, gpus, {lk}, po, 1500ull << 20, 0, true, axd::plan::DrafterTopologyKind::DFlashTp1, false);
+    AXD_EXPECT(sel_asym.tp_world == 1 && sel_asym.devices.size() == 1 && sel_asym.devices[0] == 1,
+               "Asymmetric 12G+24G skips TP=2 and picks stronger 24G single card");
+  }
+
+  // 3) PagedAttn SWA Ring Safety (Codex R4 M>=1 fix!), TopK-64 Online-LSE Shard Merge, & Batch Cohort Policy
+  {
+    // Exact boundary: swa=2048, ring_cap=2048, prefix=2047 -> live_hist=2047.
+    // M=1 needs 2047 + 1 = 2048 <= 2048 (safe); M=2 needs 2047 + 2 = 2049 > 2048 (UNSAFE for BOTH linear and tree!).
+    AXD_EXPECT(axd::spec::paged_attn_swa_tree_ring_safe(false, false, false, true, 2048, 2048, 1, 2047),
+               "SWA ring safety accepts M=1 when ring_cap == sliding_window");
+    AXD_EXPECT(!axd::spec::paged_attn_swa_tree_ring_safe(false, false, false, true, 2048, 2048, 2, 2047),
+               "SWA ring safety catches linear M=2 ring overwrite (Codex R4 fix)");
+    AXD_EXPECT(!axd::spec::paged_attn_swa_tree_ring_safe(true, false, false, true, 2048, 2048, 16, 2047),
+               "SWA ring safety catches tree M=16 ring overwrite");
+    AXD_EXPECT(axd::spec::paged_attn_swa_tree_ring_safe(true, false, false, true, 2048, 2048 + 16, 16, 2047),
+               "SWA ring safety accepts M=16 with >= 16 ring slack");
+
+    // Distributed online-LSE shard merge exactness
+    using namespace axd::spec::ds;
+    const float logits[4] = {1.5f, 3.0f, -0.5f, 2.25f};
+    TopKLseStats s0{3.0f, 2u, std::exp(1.5 - 3.0) + 1.0};
+    TopKLseStats s1{2.25f, 2u, std::exp(-0.5 - 2.25) + 1.0};
+    const TopKLseStats shards[2] = {s0, s1};
+    const auto merged = merge_online_lse_shards(shards, 2);
+    double ref_sum = 0.0;
+    for (float x : logits) ref_sum += std::exp(static_cast<double>(x) - 3.0);
+    AXD_EXPECT(merged.nfin == 4u && std::fabs(merged.max_sc - 3.0f) < 1e-6f &&
+                   std::fabs(merged.sum_exp - ref_sum) < 1e-12,
+               "merge_online_lse_shards matches global log-sum-exp to 1e-12");
+
+    const uint64_t pk_hi = topk_pack_key(2.5f, 100);
+    const uint64_t pk_lo = topk_pack_key(2.5f, 200);
+    AXD_EXPECT(pk_hi > pk_lo && std::fabs(topk_unpack_score(pk_hi) - 2.5f) < 1e-6f &&
+                   topk_unpack_tok_id(pk_hi) == 100 && topk_unpack_tok_id(pk_lo) == 200,
+               "topk_pack_key breaks equal-score ties in favor of lower token_id and roundtrips cleanly");
+
+    const auto buckets = axd::spec::build_vram_aware_graph_buckets(128, 16, 4ull << 30);
+    AXD_EXPECT(!buckets.empty() && buckets.front() == 1 && buckets.back() == 128 && buckets.size() >= 10,
+               "build_vram_aware_graph_buckets generates dense rich CB buckets on VRAM-rich GPU");
+
+    const std::vector<axd::spec::SlotDraftBudget> sb = {{0, 4}, {1, 6}, {2, 16}, {3, 14}};
+    const auto cohorts = axd::spec::partition_mixed_k_cohorts(sb, true, 4);
+    AXD_EXPECT(cohorts.size() == 2 && cohorts[0].block_b == 6 && cohorts[1].block_b == 16 &&
+                   cohorts[0].slot_indices.size() == 2 && cohorts[1].slot_indices.size() == 2,
+               "partition_mixed_k_cohorts splits wide-spread slots into 2 tight cohorts");
+  }
+
+  std::printf(" [PASS] v0.8.0 TP=2 Topology/Collective Policy, Planner Ledger, SWA Ring Safety, TopK-LSE & Batch Cohorts\n");
+}
+
 }  // namespace
 
 int main() {
@@ -3390,6 +3538,7 @@ int main() {
     test_v075_all28_ggml_mxfp4_and_rope_freqs();
     test_v075_gemma4_chat_thinking_tools_and_defaults();
     test_v075_m32_spectree_dflash_unbiased_and_mm_chunking();
+    test_v080_tp2_topology_and_hyper_policies();
 #if defined(AXD_HAVE_CUDA)
     test_specinfer_multibranch_unbiasedness();
     test_adaptive_relax_recycling_and_grammar_jump();

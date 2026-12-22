@@ -173,6 +173,89 @@ std::vector<int> parse_int_csv(std::string_view csv) {
   return out;
 }
 
+void parse_devices_arg(std::string_view arg, std::vector<int>& out_devs, bool& out_auto) {
+  if (arg == "auto") {
+    out_devs.clear();
+    out_auto = true;
+    return;
+  }
+  out_auto = false;
+  out_devs = parse_int_csv(arg);
+}
+
+#if defined(AXD_HAVE_CUDA)
+void resolve_auto_devices(const axd::model::DenseModelSpec& model_spec,
+                          const vx::probe::Result& pr,
+                          const axd::plan::PlanOptions& base_opts,
+                          axd::plan::ParallelPref parallel_pref,
+                          axd::plan::TpLinkMode tp_link_mode,
+                          uint64_t drafter_vram_tp1,
+                          bool use_dflash,
+                          std::vector<int>& devices_list,
+                          int& primary_device,
+                          bool& out_tp_nvlink) {
+  out_tp_nvlink = false;
+  if (pr.gpus.size() >= 2) {
+    std::vector<int> all_ids;
+    std::vector<double> solo_h2d;
+    std::vector<axd::plan::GpuCandidate> cands;
+    for (const auto& g : pr.gpus) {
+      if (!g.error.empty()) continue;
+      all_ids.push_back(g.index);
+      const auto env = axd::plan::envelope_from_probe(pr, g.index);
+      solo_h2d.push_back(env.pcie_h2d_bw_gbs);
+      axd::plan::GpuCandidate c;
+      c.device_id = g.index;
+      c.name = g.name;
+      c.cc_major = g.cc_major;
+      c.cc_minor = g.cc_minor;
+      c.sm_count = g.sm_count;
+      c.vram_total_bytes = g.vram_total;
+      c.vram_free_bytes = env.vram_free_bytes;
+      c.hbm_bw_gbs = env.gddr_bw_gbs;
+      c.is_wddm = env.is_wddm;
+      cands.push_back(std::move(c));
+    }
+    if (all_ids.size() >= 2) {
+      const auto mp = vx::probe::probe_multi_topology(all_ids, pr.gpus, solo_h2d);
+      std::vector<axd::plan::GpuPairLink> links;
+      for (const auto& pi : mp.pairs) {
+        axd::plan::GpuPairLink lk;
+        lk.dev_a = pi.dev_a;
+        lk.dev_b = pi.dev_b;
+        lk.p2p_supported = pi.p2p_supported;
+        lk.p2p_atomic = pi.p2p_atomic_supported;
+        lk.nvlink_active = pi.nvlink_active;
+        lk.nvlink_lanes = pi.nvlink_lanes;
+        lk.p2p_bi_gbs = pi.p2p_bi_gbs;
+        lk.topo = pi.topo;
+        links.push_back(lk);
+      }
+      const bool allow_tp2 =
+          model_spec.is_fitq1_container && (parallel_pref != axd::plan::ParallelPref::Pipeline);
+      const auto sel = axd::plan::select_optimal_gpu_topology(
+          model_spec, cands, links, base_opts,
+          drafter_vram_tp1, 0, allow_tp2,
+          use_dflash ? axd::plan::DrafterTopologyKind::DFlashTp1 : axd::plan::DrafterTopologyKind::None,
+          tp_link_mode == axd::plan::TpLinkMode::P2P);
+      if (!sel.devices.empty()) {
+        devices_list = sel.devices;
+        primary_device = devices_list[0];
+        out_tp_nvlink = sel.tp_nvlink;
+        std::printf("[TOPO] --devices auto -> GPUs [");
+        for (size_t i = 0; i < devices_list.size(); ++i) std::printf("%s%d", i ? "," : "", devices_list[i]);
+        std::printf("] (%s)\n", sel.reason.c_str());
+        return;
+      }
+    }
+  }
+  if (!pr.gpus.empty()) {
+    primary_device = pr.gpus[0].index;
+    devices_list = {primary_device};
+  }
+}
+#endif
+
 std::vector<axd::model::LoraAdapter> load_lora_specs(const std::vector<std::string>& specs,
                                                      const axd::model::DenseModelSpec& model_spec) {
   std::vector<axd::model::LoraAdapter> out;
@@ -237,7 +320,7 @@ axd::plan::SplitPlan build_companion_drafter_plan(const axd::model::DenseModelSp
 
 void print_usage() {
   std::printf(
-      "AmpereXceed-Dense (`axd` v0.7.0) - Ampere sm_86/sm_80 Extreme 3-Way Offload + Continuous Batching + Paged/Radix KV + FP4-KV + FITQ 1.0/FITQ-128 + DFlash-2 + Vision + LoRA Engine\n"
+      "AmpereXceed-Dense (`axd` v0.8.0) - Ampere sm_86/sm_80 Multi-GPU TP=2 + 3-Way Offload + Continuous Batching + Paged/Radix KV + FP4-KV + FITQ 1.0/FITQ-128 + DP=2 DFlash-2 + Vision + LoRA Engine\n"
       "\n"
       "Commands:\n"
       "  axd probe\n"
@@ -245,9 +328,10 @@ void print_usage() {
       "  axd plan [--model <file.fitq|file.gguf> | --preset muse-glimmer-30b|gemma4-31b|gemma4-12b|qwen3-32b|llama3-70b]\n"
       "           [--card live|rtx3060-12g|rtx3070-8g|rtx3080-10g|rtx3090-24g|all-sm86|v100-16g|all-volta]\n"
       "           [--attn-type FITQ_T4] [--ffn-type FITQ_T3P5] [--global-ffn-type FITQ_T3P5]\n"
-      "           [--ctx 32768] [--spec-m 16] [--max-slots 1] [--paged-kv-tokens 0] [--devices 0,1]\n"
+      "           [--ctx 32768] [--spec-m 16] [--max-slots 1] [--paged-kv-tokens 0] [--devices auto|0,1]\n"
+      "           [--parallel auto|tp|pp] [--tp-link auto|p2p|host]\n"
       "           [--drafter-mib 1380] [--vram-margin-mb 640] [--geglu-skip 0.0] [--kv-mode auto|fp16|int8|fp4]\n"
-      "      Compute exact Full-VRAM, Multi-GPU Pipeline, or 3-Way Hybrid Offload + DFlash-2 split & roofline tok/s.\n"
+      "      Compute exact Full-VRAM, Multi-GPU TP=2 / Pipeline, or 3-Way Hybrid Offload + DFlash-2 split & roofline tok/s.\n"
       "  axd kcheck [--device 0]\n"
       "      Run Ampere sm_86/sm_80 IMMA/dp4a/FITQ-128/FITQ 1.0/Batched Paged FlashAttn/FP4-KV/LoRA/PLE/Pipeline checks.\n"
       "  axd vision-check --mmproj <vision.gguf> --image <img.png|https://...> [--allow-remote-images] [--device 0]\n"
@@ -264,24 +348,24 @@ void print_usage() {
       "          [--reasoning-effort auto|low|medium|high|xhigh|none] [--max-tokens 128] [--ctx 4096]\n"
       "          [--temp 0.0] [--spec-m auto|16|32] [--vram-margin-mb 640] [--reps 1] [--cooldown-temp 0] [--cooldown-sec 0]\n"
       "          [--relax 0.0] [--relax-prose 0.0] [--no-relax] [--kv-mode auto|fp16|int8|fp4]\n"
-      "          [--lora <adapter.gguf>[:scale]] [--device 0 | --devices 0,1]\n"
-      "      Run end-to-end Full-VRAM / Multi-GPU / 3-Way Hybrid Offload + DFlash-2 + Vision inference / sparkDash benchmark.\n"
+      "          [--lora <adapter.gguf>[:scale]] [--device 0 | --devices auto|0,1] [--parallel auto|tp|pp] [--tp-link auto|p2p|host]\n"
+      "      Run end-to-end Full-VRAM / Multi-GPU TP=2 / 3-Way Hybrid Offload + DFlash-2 + Vision inference / sparkDash benchmark.\n"
       "  axd bench-serve --model <file.fitq|file.gguf> --prompt-file <structured_c16.json|code_c16.json>\n"
       "                  [--drafter <dflash2.gguf|none>] [--concurrency 1,4,8,16] [--max-slots 16]\n"
       "                  [--paged-kv-tokens 0] [--prefill-chunk 512] [--max-tokens 256] [--ctx 4096]\n"
       "                  [--temp 0.0] [--reps 3] [--kv-mode auto|fp16|int8|fp4] [--verify-parity]\n"
-      "                  [--lora <adapter.gguf>[:scale]] [--device 0 | --devices 0,1]\n"
+      "                  [--lora <adapter.gguf>[:scale]] [--device 0 | --devices auto|0,1] [--parallel auto|tp|pp] [--tp-link auto|p2p|host]\n"
       "      Benchmark Continuous Batching + Chunked Prefill + Paged/Radix KV + Lossless Batched DFlash-2.\n"
       "  axd chat --model <file.fitq|file.gguf> [--drafter <dflash2.gguf|suffix|none>] [--system \"...\"]\n"
       "           [--temp 0.7] [--max-tokens 1024] [--ctx 8192] [--kv-mode auto|fp16|int8|fp4]\n"
-      "           [--reasoning-effort auto|low|medium|high|none] [--lora <adapter.gguf>[:scale]] [--device 0 | --devices 0,1]\n"
+      "           [--reasoning-effort auto|low|medium|high|none] [--lora <adapter.gguf>[:scale]] [--device 0 | --devices auto|0,1] [--parallel auto|tp|pp] [--tp-link auto|p2p|host]\n"
       "      Interactive streaming terminal chat REPL with multi-turn KV prefix reuse and /clear,/stats,/temp,/save commands.\n"
       "  axd serve --model <file.fitq|file.gguf> [--drafter <dflash2.gguf|suffix|none>]\n"
       "            [--mmproj <vision.gguf>] [--vision-mode auto|vram|hybrid|stream] [--vision-tokens 280] [--allow-local-images] [--allow-remote-images]\n"
       "            [--host 127.0.0.1] [--port 8080] [--ctx 4096] [--max-slots 16] [--paged-kv-tokens 0] [--prefill-chunk 512]\n"
       "            [--spec-m auto|16|32] [--vram-margin-mb 640] [--relax 0.0] [--relax-prose 0.0] [--no-relax]\n"
       "            [--kv-mode auto|fp16|int8|fp4] [--lora <adapter.gguf>[:scale]]\n"
-      "            [--model-id <name>] [--api-key <token>] [--geglu-skip 0.0] [--device 0 | --devices 0,1]\n"
+      "            [--model-id <name>] [--api-key <token>] [--geglu-skip 0.0] [--device 0 | --devices auto|0,1] [--parallel auto|tp|pp] [--tp-link auto|p2p|host]\n"
       "      Start OpenAI-compatible HTTP/1.1 Keep-Alive + SSE Continuous Batching server\n"
       "      (/v1/chat/completions, /v1/completions, /v1/embeddings, /v1/models, /tokenize, /detokenize, /slots, /metrics + Web UI).\n");
 }
@@ -309,6 +393,7 @@ int cmd_plan(int argc, char** argv) {
   axd::plan::PlanOptions popts;
   popts.drafter_vram_bytes = 1380ull * 1024 * 1024;  // Official 5L DFlash-2 FITQ_T3P5 + Q8_0 Selector (~1.35 GiB)
 
+  bool plan_devices_auto = false;
   for (int i = 2; i < argc; ++i) {
     const std::string_view a = argv[i];
     auto next = [&]() -> std::string_view {
@@ -332,7 +417,9 @@ int cmd_plan(int argc, char** argv) {
     else if (a == "--kv-mode") apply_kv_mode_str(next(), popts.kv_fp8_or_q8, popts.kv_fp4);
     else if (a == "--max-slots") popts.max_slots = std::max(1, std::stoi(std::string(next())));
     else if (a == "--paged-kv-tokens") popts.paged_kv_pool_tokens = std::max(0, std::stoi(std::string(next())));
-    else if (a == "--devices") popts.devices = parse_int_csv(next());
+    else if (a == "--devices") parse_devices_arg(next(), popts.devices, plan_devices_auto);
+    else if (a == "--parallel") popts.parallel_pref = axd::plan::parse_parallel_pref(next());
+    else if (a == "--tp-link") popts.tp_link_mode = axd::plan::parse_tp_link_mode(next());
     else if (a == "--no-dma") popts.enable_pcie_dma_overlap = false;
     else if (a == "--no-cpu") popts.enable_cpu_avx2_overlap = false;
     else if (a == "--dma-ratio") popts.dma_share_override = std::stod(std::string(next()));
@@ -360,13 +447,28 @@ int cmd_plan(int argc, char** argv) {
   std::vector<axd::plan::HardwareEnvelope> cards;
   if (card == "live") {
     vx::probe::Options o;
+    if (!plan_devices_auto && !popts.devices.empty()) o.devices = popts.devices;
     auto pr = vx::probe::probe_host(o);
 #if defined(AXD_HAVE_CUDA)
     vx::probe::probe_gpus(pr, o);
+    if (plan_devices_auto) {
+      int pdev = 0;
+      bool nv = false;
+      resolve_auto_devices(mspec, pr, popts, popts.parallel_pref, popts.tp_link_mode,
+                           popts.drafter_vram_bytes, popts.drafter_vram_bytes > 0,
+                           popts.devices, pdev, nv);
+      popts.tp_nvlink = nv;
+    } else if (popts.devices.size() == 2 && popts.parallel_pref != axd::plan::ParallelPref::Pipeline) {
+      popts.tp_nvlink = vx::probe::all_pairs_nvlink(popts.devices);
+    }
 #else
     vx::probe::probe_gpus_driver_fallback(pr, o);
 #endif
-    if (!pr.gpus.empty()) cards.push_back(axd::plan::envelope_from_probe(pr, 0));
+    for (int d : popts.devices) {
+      popts.device_vram_free_bytes.push_back(axd::plan::envelope_from_probe(pr, d).vram_free_bytes);
+    }
+    const int pdev0 = popts.devices.empty() ? 0 : popts.devices[0];
+    if (!pr.gpus.empty()) cards.push_back(axd::plan::envelope_from_probe(pr, pdev0));
     else cards.push_back(axd::plan::make_preset_card("v100-16g"));
   } else if (card == "all-volta") {
     for (std::string_view slug : {"t4-16g", "v100-16g", "v100-32g"}) {
@@ -1078,6 +1180,9 @@ int cmd_run(int argc, char** argv) {
   int max_ctx = 4096;
   int device = 0;
   std::vector<int> devices_list;
+  bool devices_auto = false;
+  axd::plan::ParallelPref parallel_pref = axd::plan::ParallelPref::Auto;
+  axd::plan::TpLinkMode tp_link_mode = axd::plan::TpLinkMode::Auto;
   std::vector<std::string> lora_specs;
   bool allow_remote_images = false;
   int threads = 0;
@@ -1120,7 +1225,9 @@ int cmd_run(int argc, char** argv) {
     else if (a == "--max-tokens") max_tokens = std::stoi(std::string(next()));
     else if (a == "--ctx") max_ctx = std::stoi(std::string(next()));
     else if (a == "--device") device = std::stoi(std::string(next()));
-    else if (a == "--devices") devices_list = parse_int_csv(next());
+    else if (a == "--devices") parse_devices_arg(next(), devices_list, devices_auto);
+    else if (a == "--parallel") parallel_pref = axd::plan::parse_parallel_pref(next());
+    else if (a == "--tp-link") tp_link_mode = axd::plan::parse_tp_link_mode(next());
     else if (a == "--lora") lora_specs.push_back(std::string(next()));
     else if (a == "--allow-remote-images") allow_remote_images = true;
     else if (a == "--threads") threads = std::stoi(std::string(next()));
@@ -1177,10 +1284,12 @@ int cmd_run(int argc, char** argv) {
 
   if (!devices_list.empty()) device = devices_list[0];
   vx::probe::Options po;
-  po.devices = devices_list.empty() ? std::vector<int>{device} : devices_list;
+  if (!devices_auto) {
+    po.devices = devices_list.empty() ? std::vector<int>{device} : devices_list;
+  }
   auto pr = vx::probe::probe_host(po);
   vx::probe::probe_gpus(pr, po);
-  const auto hw = axd::plan::envelope_from_probe(pr, device);
+  auto hw = axd::plan::envelope_from_probe(pr, device);
   std::string gpu_pci_id;
   for (const auto& g : pr.gpus) {
     if (g.index == device) {
@@ -1273,15 +1382,31 @@ int cmd_run(int argc, char** argv) {
   popts.spec_window_m = (drafter_arg == "none") ? 1 : ((spec_m > 0) ? spec_m : 16);
   popts.kv_fp8_or_q8 = kv_q8;
   popts.kv_fp4 = kv_fp4;
-  popts.devices = devices_list;
-  for (int d : devices_list) {
-    popts.device_vram_free_bytes.push_back(axd::plan::envelope_from_probe(pr, d).vram_free_bytes);
-  }
+  popts.parallel_pref = parallel_pref;
+  popts.tp_link_mode = tp_link_mode;
   popts.drafter_vram_bytes = drafter_vram_reserve;
   popts.vision_vram_bytes = vision_vram_reserve;
   popts.wddm_margin_bytes = vram_margin_bytes;
   popts.cpu_geglu_skip_ratio = geglu_skip;
   popts.dma_share_override = dma_ratio;
+  bool resolved_tp_nvlink = false;
+  if (devices_auto) {
+    resolve_auto_devices(model_spec, pr, popts, parallel_pref, tp_link_mode,
+                         drafter_vram_reserve, use_dflash, devices_list, device, resolved_tp_nvlink);
+    hw = axd::plan::envelope_from_probe(pr, device);
+    gpu_pci_id.clear();
+    for (const auto& g : pr.gpus) {
+      if (g.index == device) { gpu_pci_id = g.pci_bus_id; break; }
+    }
+  } else if (devices_list.size() == 2 && parallel_pref != axd::plan::ParallelPref::Pipeline) {
+    resolved_tp_nvlink = vx::probe::all_pairs_nvlink(devices_list);
+  }
+  popts.devices = devices_list;
+  for (int d : devices_list) {
+    popts.device_vram_free_bytes.push_back(axd::plan::envelope_from_probe(pr, d).vram_free_bytes);
+  }
+  popts.tp_nvlink = resolved_tp_nvlink;
+  popts.tp_keep_full_head_on_rank0 = (devices_list.size() == 2 && parallel_pref != axd::plan::ParallelPref::Pipeline && use_dflash);
   auto splan = axd::plan::build_split_plan(model_spec, hw, popts);
   const bool auto_wide_spec = (drafter_arg != "none") && (spec_m <= 0) &&
                               ((splan.host_pinned_dma_bytes + splan.host_avx2_ram_bytes) > 0);
@@ -1297,6 +1422,9 @@ int cmd_run(int argc, char** argv) {
   axd::engine::EngineConfig ecfg;
   ecfg.device = device;
   ecfg.devices = devices_list;
+  ecfg.parallel_pref = parallel_pref;
+  ecfg.tp_link_mode = tp_link_mode;
+  ecfg.tp_keep_full_head_on_rank0 = popts.tp_keep_full_head_on_rank0;
   ecfg.max_context = max_ctx;
   ecfg.kv_fp4 = kv_fp4;
   ecfg.cpu_threads = threads;
@@ -1326,11 +1454,15 @@ int cmd_run(int argc, char** argv) {
   }
   auto& target_eng = *target_eng_ptr;
   const auto t_load1 = std::chrono::steady_clock::now();
-  std::printf("[ENGINE] Ready in %.2f s (max_batch=%d, pf_pinned=%d/%d, i8_unpacked=%d/%d)\n",
+  std::printf("[ENGINE] Ready in %.2f s (max_batch=%d, pf_pinned=%d/%d, i8_unpacked=%d/%d",
               std::chrono::duration<double>(t_load1 - t_load0).count(),
               target_eng.stats().max_batch,
               target_eng.stats().pf_pinned_layers, model_spec.n_layer,
               target_eng.stats().unpacked_i8_layers, model_spec.n_layer);
+  if (target_eng.tp_world() > 1) {
+    std::printf(", tp=%d[%s]", target_eng.tp_world(), target_eng.tp_link_label().c_str());
+  }
+  std::printf(")\n");
 
   if (!prefill_only_lens.empty()) {
     std::vector<int32_t> warm(256, 101);
@@ -1674,6 +1806,9 @@ int cmd_serve(int argc, char** argv) {
   int prefill_chunk = axd::engine::kPrefillChunkSize;
   int device = 0;
   std::vector<int> devices_list;
+  bool devices_auto = false;
+  axd::plan::ParallelPref parallel_pref = axd::plan::ParallelPref::Auto;
+  axd::plan::TpLinkMode tp_link_mode = axd::plan::TpLinkMode::Auto;
   std::vector<std::string> lora_specs;
   int threads = 0;
   int spec_m = 0;  // 0 = auto (32 on 3-Way Offload for Wide SpecTree, 16 on Full-VRAM!)
@@ -1707,7 +1842,9 @@ int cmd_serve(int argc, char** argv) {
     else if (a == "--paged-kv-tokens") paged_kv_tokens = std::max(0, std::stoi(std::string(next())));
     else if (a == "--prefill-chunk") prefill_chunk = std::clamp(std::stoi(std::string(next())), 32, axd::engine::kPrefillChunkSize);
     else if (a == "--device") device = std::stoi(std::string(next()));
-    else if (a == "--devices") devices_list = parse_int_csv(next());
+    else if (a == "--devices") parse_devices_arg(next(), devices_list, devices_auto);
+    else if (a == "--parallel") parallel_pref = axd::plan::parse_parallel_pref(next());
+    else if (a == "--tp-link") tp_link_mode = axd::plan::parse_tp_link_mode(next());
     else if (a == "--lora") lora_specs.push_back(std::string(next()));
     else if (a == "--threads") threads = std::stoi(std::string(next()));
     else if (a == "--spec-m") spec_m = std::stoi(std::string(next()));
@@ -1742,10 +1879,12 @@ int cmd_serve(int argc, char** argv) {
 
   if (!devices_list.empty()) device = devices_list[0];
   vx::probe::Options po;
-  po.devices = devices_list.empty() ? std::vector<int>{device} : devices_list;
+  if (!devices_auto) {
+    po.devices = devices_list.empty() ? std::vector<int>{device} : devices_list;
+  }
   auto pr = vx::probe::probe_host(po);
   vx::probe::probe_gpus(pr, po);
-  const auto hw = axd::plan::envelope_from_probe(pr, device);
+  auto hw = axd::plan::envelope_from_probe(pr, device);
 
   const auto model_fs_path = vx::platform::utf8_path(model_path);
   const bool is_fitq1_model = vx::fitq::FitqFile::is_fitq_path(model_fs_path);
@@ -1827,15 +1966,27 @@ int cmd_serve(int argc, char** argv) {
   popts.spec_window_m = srv_cfg.default_spec_window;
   popts.kv_fp8_or_q8 = kv_q8;
   popts.kv_fp4 = kv_fp4;
-  popts.devices = devices_list;
-  for (int d : devices_list) {
-    popts.device_vram_free_bytes.push_back(axd::plan::envelope_from_probe(pr, d).vram_free_bytes);
-  }
+  popts.parallel_pref = parallel_pref;
+  popts.tp_link_mode = tp_link_mode;
   popts.drafter_vram_bytes = drafter_vram_reserve;
   popts.vision_vram_bytes = vision_vram_reserve;
   popts.wddm_margin_bytes = vram_margin_bytes;
   popts.cpu_geglu_skip_ratio = geglu_skip;
   popts.dma_share_override = dma_ratio;
+  bool resolved_tp_nvlink = false;
+  if (devices_auto) {
+    resolve_auto_devices(model_spec, pr, popts, parallel_pref, tp_link_mode,
+                         drafter_vram_reserve, use_dflash, devices_list, device, resolved_tp_nvlink);
+    hw = axd::plan::envelope_from_probe(pr, device);
+  } else if (devices_list.size() == 2 && parallel_pref != axd::plan::ParallelPref::Pipeline) {
+    resolved_tp_nvlink = vx::probe::all_pairs_nvlink(devices_list);
+  }
+  popts.devices = devices_list;
+  for (int d : devices_list) {
+    popts.device_vram_free_bytes.push_back(axd::plan::envelope_from_probe(pr, d).vram_free_bytes);
+  }
+  popts.tp_nvlink = resolved_tp_nvlink;
+  popts.tp_keep_full_head_on_rank0 = (devices_list.size() == 2 && parallel_pref != axd::plan::ParallelPref::Pipeline && use_dflash);
   auto splan = axd::plan::build_split_plan(model_spec, hw, popts);
   const bool auto_wide_spec = (drafter_arg != "none") && (spec_m <= 0) &&
                               ((splan.host_pinned_dma_bytes + splan.host_avx2_ram_bytes) > 0);
@@ -1851,6 +2002,9 @@ int cmd_serve(int argc, char** argv) {
   axd::engine::EngineConfig ecfg;
   ecfg.device = device;
   ecfg.devices = devices_list;
+  ecfg.parallel_pref = parallel_pref;
+  ecfg.tp_link_mode = tp_link_mode;
+  ecfg.tp_keep_full_head_on_rank0 = popts.tp_keep_full_head_on_rank0;
   ecfg.max_context = max_ctx;
   ecfg.max_slots = max_slots;
   ecfg.paged_kv_pool_tokens = paged_kv_tokens;
@@ -1882,11 +2036,15 @@ int cmd_serve(int argc, char** argv) {
   }
   auto& target_eng = *target_eng_ptr;
   const auto t_load1 = std::chrono::steady_clock::now();
-  std::printf("[ENGINE] Ready in %.2f s (max_batch=%d, pf_pinned=%d/%d, i8_unpacked=%d/%d)\n",
+  std::printf("[ENGINE] Ready in %.2f s (max_batch=%d, pf_pinned=%d/%d, i8_unpacked=%d/%d",
               std::chrono::duration<double>(t_load1 - t_load0).count(),
               target_eng.stats().max_batch,
               target_eng.stats().pf_pinned_layers, model_spec.n_layer,
               target_eng.stats().unpacked_i8_layers, model_spec.n_layer);
+  if (target_eng.tp_world() > 1) {
+    std::printf(", tp=%d[%s]", target_eng.tp_world(), target_eng.tp_link_label().c_str());
+  }
+  std::printf(")\n");
 
   if (use_dflash && draft_mf) {
     const auto td0 = std::chrono::steady_clock::now();
@@ -1961,6 +2119,9 @@ int cmd_chat(int argc, char** argv) {
   float temperature = 0.7f;
   int device = 0;
   std::vector<int> devices_list;
+  bool devices_auto = false;
+  axd::plan::ParallelPref parallel_pref = axd::plan::ParallelPref::Auto;
+  axd::plan::TpLinkMode tp_link_mode = axd::plan::TpLinkMode::Auto;
   std::vector<std::string> lora_specs;
   int threads = 0;
   int spec_m = 0;
@@ -1982,7 +2143,9 @@ int cmd_chat(int argc, char** argv) {
     else if (a == "--max-tokens") max_tokens = std::max(1, std::stoi(std::string(next())));
     else if (a == "--ctx") max_ctx = std::stoi(std::string(next()));
     else if (a == "--device") device = std::stoi(std::string(next()));
-    else if (a == "--devices") devices_list = parse_int_csv(next());
+    else if (a == "--devices") parse_devices_arg(next(), devices_list, devices_auto);
+    else if (a == "--parallel") parallel_pref = axd::plan::parse_parallel_pref(next());
+    else if (a == "--tp-link") tp_link_mode = axd::plan::parse_tp_link_mode(next());
     else if (a == "--lora") lora_specs.push_back(std::string(next()));
     else if (a == "--threads") threads = std::stoi(std::string(next()));
     else if (a == "--spec-m") spec_m = std::stoi(std::string(next()));
@@ -1999,10 +2162,12 @@ int cmd_chat(int argc, char** argv) {
   if (!devices_list.empty()) device = devices_list[0];
 
   vx::probe::Options po;
-  po.devices = devices_list.empty() ? std::vector<int>{device} : devices_list;
+  if (!devices_auto) {
+    po.devices = devices_list.empty() ? std::vector<int>{device} : devices_list;
+  }
   auto pr = vx::probe::probe_host(po);
   vx::probe::probe_gpus(pr, po);
-  const auto hw = axd::plan::envelope_from_probe(pr, device);
+  auto hw = axd::plan::envelope_from_probe(pr, device);
 
   const auto model_fs_path = vx::platform::utf8_path(model_path);
   const bool is_fitq1_model = vx::fitq::FitqFile::is_fitq_path(model_fs_path);
@@ -2046,15 +2211,30 @@ int cmd_chat(int argc, char** argv) {
   popts.spec_window_m = (drafter_arg == "none") ? 1 : ((spec_m > 0) ? spec_m : 16);
   popts.kv_fp8_or_q8 = kv_q8;
   popts.kv_fp4 = kv_fp4;
-  popts.devices = devices_list;
-  for (int d : devices_list) popts.device_vram_free_bytes.push_back(axd::plan::envelope_from_probe(pr, d).vram_free_bytes);
+  popts.parallel_pref = parallel_pref;
+  popts.tp_link_mode = tp_link_mode;
   popts.drafter_vram_bytes = drafter_vram_reserve;
   popts.wddm_margin_bytes = vram_margin_bytes;
+  bool resolved_tp_nvlink = false;
+  if (devices_auto) {
+    resolve_auto_devices(model_spec, pr, popts, parallel_pref, tp_link_mode,
+                         drafter_vram_reserve, use_dflash, devices_list, device, resolved_tp_nvlink);
+    hw = axd::plan::envelope_from_probe(pr, device);
+  } else if (devices_list.size() == 2 && parallel_pref != axd::plan::ParallelPref::Pipeline) {
+    resolved_tp_nvlink = vx::probe::all_pairs_nvlink(devices_list);
+  }
+  popts.devices = devices_list;
+  for (int d : devices_list) popts.device_vram_free_bytes.push_back(axd::plan::envelope_from_probe(pr, d).vram_free_bytes);
+  popts.tp_nvlink = resolved_tp_nvlink;
+  popts.tp_keep_full_head_on_rank0 = (devices_list.size() == 2 && parallel_pref != axd::plan::ParallelPref::Pipeline && use_dflash);
   auto splan = axd::plan::build_split_plan(model_spec, hw, popts);
 
   axd::engine::EngineConfig ecfg;
   ecfg.device = device;
   ecfg.devices = devices_list;
+  ecfg.parallel_pref = parallel_pref;
+  ecfg.tp_link_mode = tp_link_mode;
+  ecfg.tp_keep_full_head_on_rank0 = popts.tp_keep_full_head_on_rank0;
   ecfg.max_context = max_ctx;
   ecfg.kv_fp4 = kv_fp4;
   ecfg.cpu_threads = threads;
@@ -2102,7 +2282,7 @@ int cmd_chat(int argc, char** argv) {
   double total_gen_ms = 0.0;
 
   std::printf("\n================================================================================\n");
-  std::printf(" AmpereXceed-Dense Interactive Chat REPL (`axd chat` v0.7.0)\n");
+  std::printf(" AmpereXceed-Dense Interactive Chat REPL (`axd chat` v0.8.0)\n");
   std::printf(" Model: %s | ctx=%d | kv=%s | temp=%.2f | commands: /clear /system /temp /max-tokens /reasoning /stats /save /exit\n",
               model_spec.name.c_str(), max_ctx, kv_fp4 ? "fp4" : (kv_q8 ? "int8" : "fp16"), temperature);
   std::printf("================================================================================\n");
@@ -2315,6 +2495,9 @@ int cmd_bench_serve(int argc, char** argv) {
   float temperature = 0.0f;
   int device = 0;
   std::vector<int> devices_list;
+  bool devices_auto = false;
+  axd::plan::ParallelPref parallel_pref = axd::plan::ParallelPref::Auto;
+  axd::plan::TpLinkMode tp_link_mode = axd::plan::TpLinkMode::Auto;
   std::vector<std::string> lora_specs;
   int threads = 0;
   uint64_t vram_margin_bytes = 640ull * 1024 * 1024;
@@ -2350,7 +2533,9 @@ int cmd_bench_serve(int argc, char** argv) {
     else if (a == "--reasoning-effort") reasoning_effort = std::string(next());
     else if (a == "--shared-prefix-repeats") shared_prefix_repeats = std::max(0, std::stoi(std::string(next())));
     else if (a == "--device") device = std::stoi(std::string(next()));
-    else if (a == "--devices") devices_list = parse_int_csv(next());
+    else if (a == "--devices") parse_devices_arg(next(), devices_list, devices_auto);
+    else if (a == "--parallel") parallel_pref = axd::plan::parse_parallel_pref(next());
+    else if (a == "--tp-link") tp_link_mode = axd::plan::parse_tp_link_mode(next());
     else if (a == "--lora") lora_specs.push_back(std::string(next()));
     else if (a == "--threads") threads = std::stoi(std::string(next()));
     else if (a == "--vram-margin-mb" || a == "--wddm-margin-mib") {
@@ -2374,10 +2559,12 @@ int cmd_bench_serve(int argc, char** argv) {
   if (items.empty()) vx::fail("axd bench-serve: no prompts loaded from '{}'", prompt_file);
 
   vx::probe::Options po;
-  po.devices = devices_list.empty() ? std::vector<int>{device} : devices_list;
+  if (!devices_auto) {
+    po.devices = devices_list.empty() ? std::vector<int>{device} : devices_list;
+  }
   auto pr = vx::probe::probe_host(po);
   vx::probe::probe_gpus(pr, po);
-  const auto hw = axd::plan::envelope_from_probe(pr, device);
+  auto hw = axd::plan::envelope_from_probe(pr, device);
 
   const auto model_fs_path = vx::platform::utf8_path(model_path);
   const bool is_fitq1_model = vx::fitq::FitqFile::is_fitq_path(model_fs_path);
@@ -2423,10 +2610,22 @@ int cmd_bench_serve(int argc, char** argv) {
   popts.spec_window_m = use_dflash ? spec_m : 1;
   popts.kv_fp8_or_q8 = kv_q8;
   popts.kv_fp4 = kv_fp4;
-  popts.devices = devices_list;
-  for (int d : devices_list) popts.device_vram_free_bytes.push_back(axd::plan::envelope_from_probe(pr, d).vram_free_bytes);
+  popts.parallel_pref = parallel_pref;
+  popts.tp_link_mode = tp_link_mode;
   popts.drafter_vram_bytes = drafter_vram_reserve;
   popts.wddm_margin_bytes = vram_margin_bytes;
+  bool resolved_tp_nvlink = false;
+  if (devices_auto) {
+    resolve_auto_devices(model_spec, pr, popts, parallel_pref, tp_link_mode,
+                         drafter_vram_reserve, use_dflash, devices_list, device, resolved_tp_nvlink);
+    hw = axd::plan::envelope_from_probe(pr, device);
+  } else if (devices_list.size() == 2 && parallel_pref != axd::plan::ParallelPref::Pipeline) {
+    resolved_tp_nvlink = vx::probe::all_pairs_nvlink(devices_list);
+  }
+  popts.devices = devices_list;
+  for (int d : devices_list) popts.device_vram_free_bytes.push_back(axd::plan::envelope_from_probe(pr, d).vram_free_bytes);
+  popts.tp_nvlink = resolved_tp_nvlink;
+  popts.tp_keep_full_head_on_rank0 = (devices_list.size() == 2 && parallel_pref != axd::plan::ParallelPref::Pipeline && use_dflash);
   auto splan = axd::plan::build_split_plan(model_spec, hw, popts);
   const std::string plan_txt = axd::plan::format_split_plan(model_spec, splan);
   std::fwrite(plan_txt.data(), 1, plan_txt.size(), stdout);
@@ -2434,6 +2633,9 @@ int cmd_bench_serve(int argc, char** argv) {
   axd::engine::EngineConfig ecfg;
   ecfg.device = device;
   ecfg.devices = devices_list;
+  ecfg.parallel_pref = parallel_pref;
+  ecfg.tp_link_mode = tp_link_mode;
+  ecfg.tp_keep_full_head_on_rank0 = popts.tp_keep_full_head_on_rank0;
   ecfg.max_context = max_ctx;
   ecfg.max_slots = max_slots;
   ecfg.paged_kv_pool_tokens = paged_kv_tokens;

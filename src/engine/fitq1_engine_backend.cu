@@ -3612,22 +3612,25 @@ class Fitq1EngineBackend final : public EngineBackend {
           d_pos, d_layer_slots,
           static_cast<uint8_t*>(k_cache_eff), static_cast<uint8_t*>(v_cache_eff),
           k_scale_eff, v_scale_eff);
-      const dim3 fp4_attn_grid(static_cast<unsigned>(ls.n_head), static_cast<unsigned>(M));
       if (batch_args != nullptr) {
-        kern::gpu::k_flash_attention_fp4<<<fp4_attn_grid, 256, 0, compute_stream_>>>(
-            d_q_, static_cast<const uint8_t*>(rt.d_k_cache), static_cast<const uint8_t*>(rt.d_v_cache),
+        kern::gpu::launch_flash_attention_fp4(
+            compute_stream_, d_q_,
+            static_cast<const uint8_t*>(rt.d_k_cache), static_cast<const uint8_t*>(rt.d_v_cache),
             rt.d_k_scale, rt.d_v_scale,
             ls.is_sliding ? batch_args->d_seqs_swa : batch_args->d_seqs_glob,
-            batch_args->d_tok_seq_id, M, batch_args->max_prefix_len,
+            batch_args->d_tok_seq_id, batch_args->n_seqs, batch_args->max_seq_toks,
+            M, batch_args->max_prefix_len,
             ls.n_head, ls.n_head_kv, ls.head_dim,
             ls.attn_scale, ls.attn_softcap, ls.is_sliding, ls.sliding_window, ring_or_cap,
             d_pos, d_layer_slots, d_tree_mask, d_attn_out_,
-            d_layer_bt_batch, bt_stride_batch, nullptr);
+            d_layer_bt_batch, bt_stride_batch, nullptr, nullptr);
       } else {
-        kern::gpu::k_flash_attention_fp4<<<fp4_attn_grid, 256, 0, compute_stream_>>>(
-            d_q_, static_cast<const uint8_t*>(k_cache_eff), static_cast<const uint8_t*>(v_cache_eff),
+        kern::gpu::launch_flash_attention_fp4(
+            compute_stream_, d_q_,
+            static_cast<const uint8_t*>(k_cache_eff), static_cast<const uint8_t*>(v_cache_eff),
             k_scale_eff, v_scale_eff,
-            nullptr, nullptr, M, prefix_before,
+            nullptr, nullptr, 1, M,
+            M, prefix_before,
             ls.n_head, ls.n_head_kv, ls.head_dim,
             ls.attn_scale, ls.attn_softcap, ls.is_sliding, ls.sliding_window, ring_or_cap,
             d_pos, d_attn_slots, d_tree_mask, d_attn_out_,

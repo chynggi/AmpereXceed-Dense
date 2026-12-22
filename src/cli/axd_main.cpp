@@ -330,6 +330,49 @@ axd::engine::EngineConfig make_companion_drafter_config(const axd::engine::Engin
   decfg.reserved_vram_after_engine = reserved_vram_after_engine;
   return decfg;
 }
+
+std::unique_ptr<axd::spec::DFlashDrafter> maybe_create_dflash_drafter(
+    const char* cmd_name,
+    axd::plan::ParallelPref parallel_pref,
+    std::unique_ptr<vx::gguf::ModelFiles>& draft_mf,
+    axd::engine::HybridDenseEngine& target_eng,
+    int device,
+    int max_ctx,
+    int max_slots,
+    uint64_t drafter_vram_reserve,
+    bool& use_dflash,
+    int* spec_window_to_reset_ar = nullptr) {
+  if (!use_dflash || !draft_mf) return nullptr;
+  if (!target_eng.supports_dflash()) {
+    if (parallel_pref == axd::plan::ParallelPref::Pipeline) {
+      vx::fail(
+          "{}: DFlash drafter is not supported with multi-GPU Pipeline Parallelism (--parallel pp); "
+          "use single-GPU, 2-GPU --parallel tp (Full-VRAM .fitq), or --drafter none",
+          cmd_name);
+    }
+    std::printf(
+        "[DFLASH] WARNING (%s): active target backend does not support DFlash target-layer taps "
+        "(e.g. multi-GPU Pipeline Parallelism); disabling DFlash and falling back to Pure AR\n",
+        cmd_name);
+    use_dflash = false;
+    draft_mf.reset();
+    if (spec_window_to_reset_ar) *spec_window_to_reset_ar = 1;
+    return nullptr;
+  }
+  const auto td0 = std::chrono::steady_clock::now();
+  auto dflash_eng = std::make_unique<axd::spec::DFlashDrafter>(*draft_mf, target_eng, device, max_ctx, max_slots);
+  draft_mf.reset();
+  const auto td1 = std::chrono::steady_clock::now();
+  std::printf("[DFLASH] Ready '%s' (%dL, B=%d, slots=%d, mask=%d, reserve=%.1f MiB) in %.2f s\n",
+              dflash_eng->spec().name.c_str(),
+              dflash_eng->spec().n_layer,
+              dflash_eng->block_size(),
+              dflash_eng->max_slots(),
+              dflash_eng->spec().mask_token_id,
+              drafter_vram_reserve / 1048576.0,
+              std::chrono::duration<double>(td1 - td0).count());
+  return dflash_eng;
+}
 #endif
 
 void print_usage() {
@@ -497,10 +540,30 @@ int cmd_plan(int argc, char** argv) {
   }
   axd::plan::validate_parallel_devices(popts.parallel_pref, popts.devices, "axd plan");
 
+  const bool multi_card_sweep = (card == "all-sm86" || card == "all-volta");
+  int succeeded = 0;
   for (const auto& hw : cards) {
-    const auto sp = axd::plan::build_split_plan(mspec, hw, popts);
-    const std::string txt = axd::plan::format_split_plan(mspec, sp);
-    std::fwrite(txt.data(), 1, txt.size(), stdout);
+    if (multi_card_sweep) {
+      try {
+        const auto sp = axd::plan::build_split_plan(mspec, hw, popts);
+        const std::string txt = axd::plan::format_split_plan(mspec, sp);
+        std::fwrite(txt.data(), 1, txt.size(), stdout);
+        ++succeeded;
+      } catch (const std::exception& e) {
+        std::printf("================================================================================\n"
+                    " [SKIP] %s: %s\n"
+                    "================================================================================\n",
+                    hw.gpu_name.c_str(), e.what());
+      }
+    } else {
+      const auto sp = axd::plan::build_split_plan(mspec, hw, popts);
+      const std::string txt = axd::plan::format_split_plan(mspec, sp);
+      std::fwrite(txt.data(), 1, txt.size(), stdout);
+      ++succeeded;
+    }
+  }
+  if (multi_card_sweep && succeeded == 0) {
+    vx::fail("axd plan: no card in '{}' satisfied the requested plan constraints", card);
   }
   return 0;
 }
@@ -1427,7 +1490,7 @@ int cmd_run(int argc, char** argv) {
   auto splan = axd::plan::build_split_plan(model_spec, hw, popts);
   const bool auto_wide_spec = (drafter_arg != "none") && (spec_m <= 0) &&
                               ((splan.host_pinned_dma_bytes + splan.host_avx2_ram_bytes) > 0);
-  const int eff_spec_m = (drafter_arg == "none") ? 1 : (auto_wide_spec ? 32 : ((spec_m > 0) ? spec_m : 16));
+  int eff_spec_m = (drafter_arg == "none") ? 1 : (auto_wide_spec ? 32 : ((spec_m > 0) ? spec_m : 16));
   if (auto_wide_spec) {
     popts.spec_window_m = eff_spec_m;
     splan = axd::plan::build_split_plan(model_spec, hw, popts);
@@ -1505,18 +1568,9 @@ int cmd_run(int argc, char** argv) {
   }
 
   if (use_dflash && draft_mf) {
-    const auto td0 = std::chrono::steady_clock::now();
-    dflash_eng = std::make_unique<axd::spec::DFlashDrafter>(*draft_mf, target_eng, device, max_ctx, 1);
-    draft_mf.reset();
-    const auto td1 = std::chrono::steady_clock::now();
-    std::printf("[DFLASH] Ready '%s' (%dL, B=%d, slots=%d, mask=%d, reserve=%.1f MiB) in %.2f s\n",
-                dflash_eng->spec().name.c_str(),
-                dflash_eng->spec().n_layer,
-                dflash_eng->block_size(),
-                dflash_eng->max_slots(),
-                dflash_eng->spec().mask_token_id,
-                drafter_vram_reserve / 1048576.0,
-                std::chrono::duration<double>(td1 - td0).count());
+    dflash_eng = maybe_create_dflash_drafter(
+        "axd run", parallel_pref, draft_mf, target_eng, device, max_ctx, 1,
+        drafter_vram_reserve, use_dflash, &eff_spec_m);
   } else if (use_companion && draft_rw) {
     const auto dplan = build_companion_drafter_plan(
         draft_rw->spec, hw, splan, max_ctx, kv_q8, vram_margin_bytes);
@@ -1673,7 +1727,7 @@ int cmd_run(int argc, char** argv) {
       axd::spec::SpecConfig scfg;
       scfg.window_size = eff_spec_m;
       scfg.temperature = temp;
-      const bool active_relax = (!no_relax) && (temp <= 0.0f) && (!grammar) && (drafter_arg != "none") && (relax_r > 0.0f || relax_r_prose > 0.0f);
+      const bool active_relax = (!no_relax) && (temp <= 0.0f) && (!grammar) && (eff_spec_m > 1) && (drafter_arg != "none") && (relax_r > 0.0f || relax_r_prose > 0.0f);
       scfg.relax_r = active_relax ? relax_r : 0.0f;
       scfg.relax_r_prose = active_relax ? relax_r_prose : 0.0f;
       scfg.adaptive_relax = true;
@@ -2065,18 +2119,9 @@ int cmd_serve(int argc, char** argv) {
   std::printf(")\n");
 
   if (use_dflash && draft_mf) {
-    const auto td0 = std::chrono::steady_clock::now();
-    dflash_eng = std::make_unique<axd::spec::DFlashDrafter>(*draft_mf, target_eng, device, max_ctx, max_slots);
-    draft_mf.reset();
-    const auto td1 = std::chrono::steady_clock::now();
-    std::printf("[DFLASH] Ready '%s' (%dL, B=%d, slots=%d, mask=%d, reserve=%.1f MiB) in %.2f s\n",
-                dflash_eng->spec().name.c_str(),
-                dflash_eng->spec().n_layer,
-                dflash_eng->block_size(),
-                dflash_eng->max_slots(),
-                dflash_eng->spec().mask_token_id,
-                drafter_vram_reserve / 1048576.0,
-                std::chrono::duration<double>(td1 - td0).count());
+    dflash_eng = maybe_create_dflash_drafter(
+        "axd serve", parallel_pref, draft_mf, target_eng, device, max_ctx, max_slots,
+        drafter_vram_reserve, use_dflash, &srv_cfg.default_spec_window);
   } else if (use_companion && draft_rw) {
     const auto dplan = build_companion_drafter_plan(
         draft_rw->spec, hw, splan, max_ctx, kv_q8, vram_margin_bytes);
@@ -2270,8 +2315,9 @@ int cmd_chat(int argc, char** argv) {
     mf_holder.reset();
   }
   if (use_dflash && draft_mf) {
-    dflash_eng = std::make_unique<axd::spec::DFlashDrafter>(*draft_mf, *target_eng, device, max_ctx, 1);
-    draft_mf.reset();
+    dflash_eng = maybe_create_dflash_drafter(
+        "axd chat", parallel_pref, draft_mf, *target_eng, device, max_ctx, 1,
+        drafter_vram_reserve, use_dflash, &popts.spec_window_m);
   }
 
   axd::spec::ContinuousBatchScheduler sched(*target_eng, nullptr, dflash_eng.get());
@@ -2675,8 +2721,9 @@ int cmd_bench_serve(int argc, char** argv) {
     mf_holder.reset();
   }
   if (use_dflash && draft_mf) {
-    dflash_eng = std::make_unique<axd::spec::DFlashDrafter>(*draft_mf, *target_eng, device, max_ctx, max_slots);
-    draft_mf.reset();
+    dflash_eng = maybe_create_dflash_drafter(
+        "axd bench-serve", parallel_pref, draft_mf, *target_eng, device, max_ctx, max_slots,
+        drafter_vram_reserve, use_dflash, nullptr);
   }
 
   // Encode all prompt items (optionally prepending a shared system prefix to exercise Radix Prefix Sharing)

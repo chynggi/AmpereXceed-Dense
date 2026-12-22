@@ -40,6 +40,7 @@
 #include <thread>
 #include "engine/tp2_executor.h"
 #include "spec/batch_scheduler.h"
+#include "spec/dflash_drafter.h"
 #include "spec/speculative.h"
 #endif
 
@@ -3653,6 +3654,30 @@ void test_v080_tp2_topology_and_hyper_policies() {
         }
         AXD_EXPECT(next_eng == next_ref && max_diff == 0.0f && eng.slot_seq_len(0) == 4 && eng.slot_seq_len(1) == 16,
                    "Paged KV single-sequence decode_one + evaluate_tree/commit_tree_path never corrupts slot 1 KV");
+
+        // 4c) PipelineEngineBackend must report supports_dflash() == false and DFlashDrafter must reject it cleanly
+        AXD_EXPECT(eng.supports_dflash(), "Single-GPU GgufEngineBackend supports DFlash");
+        axd::plan::PlanOptions pp_po = po;
+        pp_po.devices = {0, 0};
+        pp_po.parallel_pref = axd::plan::ParallelPref::Pipeline;
+        const auto pp_sp = axd::plan::build_split_plan(syn.spec, axd::plan::make_preset_card("rtx3090-24g"), pp_po);
+        axd::engine::EngineConfig pp_ecfg = ecfg;
+        pp_ecfg.devices = {0, 0};
+        pp_ecfg.parallel_pref = axd::plan::ParallelPref::Pipeline;
+        axd::engine::HybridDenseEngine pp_eng(syn, pp_sp, pp_ecfg);
+        AXD_EXPECT(!pp_eng.supports_dflash(), "Multi-stage PipelineEngineBackend reports supports_dflash() == false");
+        AXD_EXPECT(pp_eng.tap_buffer_bf16() == nullptr && pp_eng.tap_concat_dim() == 0,
+                   "PipelineEngineBackend exposes no target tap buffer");
+        vx::gguf::ModelFiles empty_mf;
+        bool pp_dflash_rejected = false;
+        try {
+          axd::spec::DFlashDrafter bad_df(empty_mf, pp_eng, 0, 128, 2);
+          (void)bad_df;
+        } catch (const std::exception& e) {
+          pp_dflash_rejected = (std::string(e.what()).find("does not support DFlash") != std::string::npos);
+        }
+        AXD_EXPECT(pp_dflash_rejected,
+                   "DFlashDrafter rejects multi-GPU PipelineEngineBackend before accessing cross-GPU head/taps");
       }
     }
   }

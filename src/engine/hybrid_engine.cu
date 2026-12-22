@@ -5862,6 +5862,7 @@ class PipelineEngineBackend final : public EngineBackend {
   void configure_target_taps(std::span<const int32_t>, PrefillTapCallback, int) override {}
   const uint16_t* tap_buffer_bf16() const override { return nullptr; }
   int tap_concat_dim() const override { return 0; }
+  bool supports_dflash() const override { return false; }
   SharedHeadView shared_output_head() const override { return stages_.back()->shared_output_head(); }
   void dequant_token_embedding(int32_t tid, float* out, float sc) const override {
     stages_.front()->dequant_token_embedding(tid, out, sc);
@@ -6117,6 +6118,7 @@ int HybridDenseEngine::tp_device(int rank) const { return backend_->tp_device(ra
 bool HybridDenseEngine::tp_p2p_active() const { return backend_->tp_p2p_active(); }
 std::string HybridDenseEngine::tp_link_label() const { return backend_->tp_link_label(); }
 DualRankExecutor* HybridDenseEngine::tp2_executor() const { return backend_->tp2_executor(); }
+bool HybridDenseEngine::supports_dflash() const { return backend_->supports_dflash(); }
 
 void HybridDenseEngine::dequant_token_embedding(int32_t token_id, float* out_f32, float scale) const {
   backend_->dequant_token_embedding(token_id, out_f32, scale);

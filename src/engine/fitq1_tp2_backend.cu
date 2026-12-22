@@ -1019,6 +1019,9 @@ class Fitq1Tp2Backend final : public EngineBackend {
   const uint16_t* tap_buffer_bf16() const override { return ranks_[0].d_tap_bf16; }
   const uint16_t* tap_buffer_bf16_rank(int rank) const override { return ranks_[rank & 1].d_tap_bf16; }
   int tap_concat_dim() const override { return static_cast<int>(tap_layer_ids_.size()) * spec_.n_embd; }
+  bool supports_dflash() const override {
+    return ranks_[0].head_full.valid && ranks_[0].head_full.nrows == spec_.n_vocab;
+  }
 
   SharedHeadView shared_output_head() const override {
     const DevTp2Mat& h = keep_full_head_on_rank0_ ? ranks_[0].head_full : ranks_[0].head_shard;

@@ -475,6 +475,7 @@ class HybridDenseEngine {
   bool tp_p2p_active() const;
   std::string tp_link_label() const;
   DualRankExecutor* tp2_executor() const;
+  bool supports_dflash() const;
   const uint16_t* tap_buffer_bf16_rank(int rank) const;
 
  private:

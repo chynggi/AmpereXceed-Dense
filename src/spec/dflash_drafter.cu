@@ -1935,6 +1935,21 @@ struct DFlashDrafter::Impl {
   }
 
   void init(const vx::gguf::ModelFiles& mf) {
+    if (!target.supports_dflash()) {
+      vx::fail(
+          "DFlashDrafter: target engine backend does not support DFlash target-layer taps "
+          "(multi-GPU Pipeline Parallelism is incompatible with DFlash; use single-GPU, "
+          "2-GPU --parallel tp with Full-VRAM .fitq, or Pure AR without --drafter)");
+    }
+    const int expected_dev = target.tp_device(tp_rank);
+    if (expected_dev >= 0 && device != expected_dev) {
+      vx::fail("DFlashDrafter: drafter device {} != target rank {} device {}", device, tp_rank, expected_dev);
+    }
+    const auto init_head = target.shared_output_head_rank(tp_rank);
+    if (!init_head.d_weight || init_head.n_vocab != target.spec().n_vocab) {
+      vx::fail("DFlashDrafter: target rank {} does not expose a full shared LM head ({} != {})",
+               tp_rank, init_head.n_vocab, target.spec().n_vocab);
+    }
     if (spec.n_embd != target.spec().n_embd) {
       vx::fail("DFlash n_embd ({}) != target n_embd ({})", spec.n_embd, target.spec().n_embd);
     }
@@ -2481,6 +2496,12 @@ DFlashDrafter::DFlashDrafter(const vx::gguf::ModelFiles& mf,
                              int max_context,
                              int max_slots)
     : total_max_slots_(std::clamp(max_slots, 1, engine::kMaxBatchSlots)) {
+  if (!target.supports_dflash()) {
+    vx::fail(
+        "DFlashDrafter: target engine backend does not support DFlash target-layer taps "
+        "(multi-GPU Pipeline Parallelism is incompatible with DFlash; use single-GPU, "
+        "2-GPU --parallel tp with Full-VRAM .fitq, or Pure AR without --drafter)");
+  }
   bool enable_dp2 = false;
   if (target.tp_world() == 2 && total_max_slots_ >= 2 &&
       target.tp2_executor() != nullptr &&

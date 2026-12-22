@@ -161,6 +161,7 @@ class EngineBackend {
   virtual bool tp_p2p_active() const { return false; }
   virtual std::string tp_link_label() const { return "single-gpu"; }
   virtual DualRankExecutor* tp2_executor() const { return nullptr; }
+  virtual bool supports_dflash() const { return true; }
   virtual const uint16_t* tap_buffer_bf16_rank(int rank) const {
     return (rank == 0) ? tap_buffer_bf16() : nullptr;
   }

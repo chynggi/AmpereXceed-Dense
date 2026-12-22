@@ -69,6 +69,12 @@ struct BatchSlotCommit {
   std::vector<int32_t> accepted_nodes;  // local node indices [0 .. tokens.size() - 1]
 };
 
+struct BatchPrefillSlice {
+  int slot_id = 0;                 // [0 .. max_slots - 1]
+  std::span<const int32_t> tokens; // Prompt chunk tokens to prefill for this slot
+  bool compute_logits = false;     // True iff this slice finishes the slot's prompt (only last token runs LM head!)
+};
+
 struct Top20Row {
   static constexpr int kK = 20;
   float vals[kK] = {};
@@ -208,6 +214,20 @@ class HybridDenseEngine {
                        float* last_logits_out = nullptr,
                        std::span<const MultimodalEmbedSpan> mm_spans = {},
                        bool keep_device_logits = false);
+
+  // True Batched Multi-Slot Prefill: packs multiple prefilling slot chunks (total tokens <= `max_batch_tokens()`)
+  // into ONE single GPU forward pass (reads model weights ONCE for all concurrent prompts!).
+  // Writes greedy next token to `argmax_out[i]` for every slice `i` with `compute_logits == true` (0 otherwise).
+  // When `keep_device_logits == true`, packs logits of all `compute_logits == true` slices contiguously in
+  // `d_logits_[0 .. n_finished - 1]` (in order of `slices`) and returns `n_finished`.
+  int prefill_batch(std::span<const BatchPrefillSlice> slices,
+                    int32_t* argmax_out,
+                    bool keep_device_logits = false);
+
+  // Maximum total tokens accepted by one `prefill_batch()` forward pass (`<= kPrefillChunkSize`).
+  int max_batch_tokens() const;
+  // True when the active backend implements native single-pass multi-slot batched prefill (`d_logits_` packed 0..n_fin-1).
+  bool supports_batched_prefill() const;
 
   // Single-token decode step (`M = 1`): commits `token_id` at `seq_len()`, returns greedy argmax next token,
   // and optionally copies `[n_vocab]` logits to `logits_out`.

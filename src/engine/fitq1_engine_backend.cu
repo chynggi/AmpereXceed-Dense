@@ -94,6 +94,10 @@ struct Fitq1StepMeta {
 
 struct Fitq1GraphKey {
   int M = 0;
+  int n_seqs = 1;
+  int max_seq_toks = 0;
+  uint8_t is_batched = 0;
+  uint8_t use_paged_kv = 0;
   uint8_t has_slots_swa = 0;
   uint8_t has_slots_glob = 0;
   uint8_t has_tree_mask = 0;
@@ -104,9 +108,14 @@ struct Fitq1GraphKey {
   uint8_t has_taps = 0;
   uint8_t keep_dev_logits = 0;
   uint64_t long_rope_mask = 0;
+  uint64_t splits_hash = 0;
 
   bool operator==(const Fitq1GraphKey& o) const {
     return M == o.M &&
+           n_seqs == o.n_seqs &&
+           max_seq_toks == o.max_seq_toks &&
+           is_batched == o.is_batched &&
+           use_paged_kv == o.use_paged_kv &&
            has_slots_swa == o.has_slots_swa &&
            has_slots_glob == o.has_slots_glob &&
            has_tree_mask == o.has_tree_mask &&
@@ -116,7 +125,8 @@ struct Fitq1GraphKey {
            skip_lm_head == o.skip_lm_head &&
            has_taps == o.has_taps &&
            keep_dev_logits == o.keep_dev_logits &&
-           long_rope_mask == o.long_rope_mask;
+           long_rope_mask == o.long_rope_mask &&
+           splits_hash == o.splits_hash;
   }
 };
 
@@ -352,6 +362,20 @@ static __global__ void __launch_bounds__(256) k_fitq1_pack_single_tap_bf16(
     d_out_bf16[idx] = ((u & 0x7FFFFFFFu) > 0x7F800000u)
                           ? static_cast<uint16_t>((u >> 16) | 0x0040u)
                           : static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+  }
+}
+
+static __global__ void __launch_bounds__(256) k_fitq1_gather_rows_f32(
+    const float* __restrict__ src,
+    const int32_t* __restrict__ row_idx,
+    int count, int H,
+    float* __restrict__ dst) {
+  const int total = count * H;
+  const int idx = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+  if (idx < total) {
+    const int r = idx / H;
+    const int c = idx - r * H;
+    dst[idx] = src[static_cast<size_t>(row_idx[r]) * H + c];
   }
 }
 
@@ -838,6 +862,8 @@ class Fitq1EngineBackend final : public EngineBackend {
       paged_glob_.init(paged_glob_blocks_, max_slots_);
       AXD_F1_CK(cudaMalloc(&d_block_tables_glob_, static_cast<size_t>(max_slots_) * bt_stride_ * sizeof(int32_t)));
       AXD_F1_CK(cudaMemset(d_block_tables_glob_, 0xFF, static_cast<size_t>(max_slots_) * bt_stride_ * sizeof(int32_t)));
+      AXD_F1_CK(cudaMallocHost(&h_bt_glob_pin_, static_cast<size_t>(max_slots_) * bt_stride_ * sizeof(int32_t)));
+      std::memset(h_bt_glob_pin_, 0xFF, static_cast<size_t>(max_slots_) * bt_stride_ * sizeof(int32_t));
       if (has_swa_layers_) {
         const int req_swa_blks = (plan_.paged_kv_swa_blocks > 0)
                                      ? plan_.paged_kv_swa_blocks
@@ -847,6 +873,8 @@ class Fitq1EngineBackend final : public EngineBackend {
         paged_swa_.init(paged_swa_blocks_, max_slots_);
         AXD_F1_CK(cudaMalloc(&d_block_tables_swa_, static_cast<size_t>(max_slots_) * bt_stride_ * sizeof(int32_t)));
         AXD_F1_CK(cudaMemset(d_block_tables_swa_, 0xFF, static_cast<size_t>(max_slots_) * bt_stride_ * sizeof(int32_t)));
+        AXD_F1_CK(cudaMallocHost(&h_bt_swa_pin_, static_cast<size_t>(max_slots_) * bt_stride_ * sizeof(int32_t)));
+        std::memset(h_bt_swa_pin_, 0xFF, static_cast<size_t>(max_slots_) * bt_stride_ * sizeof(int32_t));
       }
       h_bt_stage_.assign(static_cast<size_t>(bt_stride_), -1);
     }
@@ -1210,7 +1238,9 @@ class Fitq1EngineBackend final : public EngineBackend {
     }
 
     // Dynamic `max_batch` sizing using TRUE physical free VRAM (NVML on WDDM -> zero silent PCIe paging!).
-    max_batch_ = kPrefillChunkSize;
+    // On Full-VRAM multi-slot servers (`24GB+`), auto-scale batched prefill chunk up to `1024` tokens to halve
+    // weight-read passes on simultaneous multi-request bursts (automatically halved if VRAM headroom is tight).
+    max_batch_ = (!any_offload_ && max_slots_ > 1) ? std::max(kPrefillChunkSize, 1024) : kPrefillChunkSize;
     {
       const char* mb_env = std::getenv("AXD_MAX_BATCH");
       if (!mb_env || !*mb_env) mb_env = std::getenv("BXD_MAX_BATCH");
@@ -1313,13 +1343,16 @@ class Fitq1EngineBackend final : public EngineBackend {
       }
     }
     const size_t lcap = static_cast<size_t>(logit_row_cap_);
-    const size_t bcap = static_cast<size_t>(std::max(kMaxSpecWindow, kMaxBatchTokens));
+    const size_t bcap = static_cast<size_t>(std::max({kMaxSpecWindow, kMaxBatchTokens, max_batch_}));
     if (stage_.is_last) {
+      const size_t lm_blk_cols = static_cast<size_t>(std::max(1024, (spec_.n_vocab + 127) >> 7));
+      const size_t lm_blk_rows = (max_slots_ > 1) ? static_cast<size_t>(std::max(kMaxSpecWindow, kMaxBatchTokens))
+                                                  : static_cast<size_t>(kMaxSpecWindow);
       AXD_F1_CK(cudaMalloc(&d_logits_, lcap * spec_.n_vocab * sizeof(float)));
       AXD_F1_CK(cudaMalloc(&d_argmax_, bcap * sizeof(int32_t)));
-      AXD_F1_CK(cudaMalloc(&d_lm_max_val_, static_cast<size_t>(kMaxSpecWindow) * sizeof(float)));
-      AXD_F1_CK(cudaMalloc(&d_lm_blk_val_, 16ull * 1024ull * sizeof(float)));
-      AXD_F1_CK(cudaMalloc(&d_lm_blk_idx_, 16ull * 1024ull * sizeof(int32_t)));
+      AXD_F1_CK(cudaMalloc(&d_lm_max_val_, lm_blk_rows * sizeof(float)));
+      AXD_F1_CK(cudaMalloc(&d_lm_blk_val_, lm_blk_rows * lm_blk_cols * sizeof(float)));
+      AXD_F1_CK(cudaMalloc(&d_lm_blk_idx_, lm_blk_rows * lm_blk_cols * sizeof(int32_t)));
       AXD_F1_CK(cudaMalloc(&d_argmax_pval_, lcap * kern::gpu::kFastArgmaxChunks * sizeof(float)));
       AXD_F1_CK(cudaMalloc(&d_argmax_pidx_, lcap * kern::gpu::kFastArgmaxChunks * sizeof(int32_t)));
       AXD_F1_CK(cudaMalloc(&d_top20_s1_val_, static_cast<size_t>(kMaxSpecWindow) * kern::gpu::kTopK20Chunks * kern::gpu::kTopK20 * sizeof(float)));
@@ -1367,6 +1400,15 @@ class Fitq1EngineBackend final : public EngineBackend {
       AXD_F1_CK(cudaMalloc(&d_batch_commit_dst_swa_, bcap * sizeof(int32_t)));
       AXD_F1_CK(cudaMalloc(&d_batch_commit_src_glob_, bcap * sizeof(int32_t)));
       AXD_F1_CK(cudaMalloc(&d_batch_commit_dst_glob_, bcap * sizeof(int32_t)));
+      AXD_F1_CK(cudaMalloc(&d_gather_rows_, static_cast<size_t>(kMaxBatchSlots) * sizeof(int32_t)));
+      AXD_F1_CK(cudaMallocHost(&h_batch_seqs_swa_pin_, static_cast<size_t>(kMaxBatchSlots) * sizeof(kern::gpu::BatchSeqDesc)));
+      AXD_F1_CK(cudaMallocHost(&h_batch_seqs_glob_pin_, static_cast<size_t>(kMaxBatchSlots) * sizeof(kern::gpu::BatchSeqDesc)));
+      AXD_F1_CK(cudaMallocHost(&h_tok_seq_id_pin_, bcap * sizeof(int32_t)));
+      AXD_F1_CK(cudaMallocHost(&h_batch_commit_src_swa_pin_, bcap * sizeof(int32_t)));
+      AXD_F1_CK(cudaMallocHost(&h_batch_commit_dst_swa_pin_, bcap * sizeof(int32_t)));
+      AXD_F1_CK(cudaMallocHost(&h_batch_commit_src_glob_pin_, bcap * sizeof(int32_t)));
+      AXD_F1_CK(cudaMallocHost(&h_batch_commit_dst_glob_pin_, bcap * sizeof(int32_t)));
+      AXD_F1_CK(cudaMallocHost(&h_gather_rows_pin_, static_cast<size_t>(kMaxBatchSlots) * sizeof(int32_t)));
     }
 
     if (const char* cg = std::getenv("VXD_DISABLE_CUDA_GRAPH"); cg && cg[0] == '1') {
@@ -1476,6 +1518,7 @@ class Fitq1EngineBackend final : public EngineBackend {
     cf(d_kv_f16_k_tmp_); cf(d_kv_f16_v_tmp_); cf(d_seq_linear_slots_);
     cf(d_lora_tmp_); cf(d_embd_pool_);
     cf(d_block_tables_glob_); cf(d_block_tables_swa_);
+    chf(h_bt_glob_pin_); chf(h_bt_swa_pin_);
     cf(d_output_norm_);
     cf(d_output_norm_bias_);
     free_dev_mat(head_);
@@ -1511,6 +1554,11 @@ class Fitq1EngineBackend final : public EngineBackend {
     cf(d_batch_seqs_swa_); cf(d_batch_seqs_glob_); cf(d_tok_seq_id_);
     cf(d_batch_commit_src_swa_); cf(d_batch_commit_dst_swa_);
     cf(d_batch_commit_src_glob_); cf(d_batch_commit_dst_glob_);
+    cf(d_gather_rows_);
+    chf(h_batch_seqs_swa_pin_); chf(h_batch_seqs_glob_pin_); chf(h_tok_seq_id_pin_);
+    chf(h_batch_commit_src_swa_pin_); chf(h_batch_commit_dst_swa_pin_);
+    chf(h_batch_commit_src_glob_pin_); chf(h_batch_commit_dst_glob_pin_);
+    chf(h_gather_rows_pin_);
     cf(d_step_meta_);
     chf(h_positions_pin_); chf(h_slots_swa_pin_); chf(h_slots_glob_pin_);
     chf(h_tree_mask_pin_); chf(h_step_meta_pin_);
@@ -1546,6 +1594,8 @@ class Fitq1EngineBackend final : public EngineBackend {
   int seq_len() const override { return slot_seq_len_[0]; }
   int max_slots() const override { return max_slots_; }
   int max_logit_rows() const override { return logit_row_cap_; }
+  int max_batch_tokens() const override { return max_batch_; }
+  bool supports_batched_prefill() const override { return max_slots_ > 1; }
 
   void reset_slot_kv(int slot_id) override {
     validate_slot(slot_id);
@@ -1603,23 +1653,32 @@ class Fitq1EngineBackend final : public EngineBackend {
   void upload_slot_block_table(int slot_id) {
     if (!use_paged_kv_) return;
     AXD_F1_CK(cudaSetDevice(cfg_.device));
-    {
-      const auto& bt = paged_glob_.slot_block_table(slot_id);
-      std::fill(h_bt_stage_.begin(), h_bt_stage_.end(), -1);
-      const size_t n = std::min(bt.size(), h_bt_stage_.size());
-      if (n > 0) std::memcpy(h_bt_stage_.data(), bt.data(), n * sizeof(int32_t));
-      AXD_F1_CK(cudaMemcpyAsync(d_block_tables_glob_ + static_cast<size_t>(slot_id) * bt_stride_,
-                                h_bt_stage_.data(), static_cast<size_t>(bt_stride_) * sizeof(int32_t),
+    auto sync_bt = [&](const std::vector<int32_t>& bt, int32_t* h_pin_base, int32_t* d_base) {
+      int32_t* h_dst = h_pin_base + static_cast<size_t>(slot_id) * bt_stride_;
+      const size_t n = std::min(bt.size(), static_cast<size_t>(bt_stride_));
+      bool changed = false;
+      if (n > 0 && std::memcmp(h_dst, bt.data(), n * sizeof(int32_t)) != 0) changed = true;
+      if (!changed) {
+        for (size_t i = n; i < static_cast<size_t>(bt_stride_); ++i) {
+          if (h_dst[i] != -1) { changed = true; break; }
+        }
+      }
+      if (!changed) return;
+      if (embd_pin_pending_ && ev_embd_copied_) {
+        host_spin_wait_event(ev_embd_copied_);
+        embd_pin_pending_ = false;
+      }
+      if (n > 0) std::memcpy(h_dst, bt.data(), n * sizeof(int32_t));
+      if (n < static_cast<size_t>(bt_stride_)) {
+        std::memset(h_dst + n, 0xFF, (static_cast<size_t>(bt_stride_) - n) * sizeof(int32_t));
+      }
+      AXD_F1_CK(cudaMemcpyAsync(d_base + static_cast<size_t>(slot_id) * bt_stride_,
+                                h_dst, static_cast<size_t>(bt_stride_) * sizeof(int32_t),
                                 cudaMemcpyHostToDevice, compute_stream_));
-    }
+    };
+    sync_bt(paged_glob_.slot_block_table(slot_id), h_bt_glob_pin_, d_block_tables_glob_);
     if (has_swa_layers_) {
-      const auto& bt = paged_swa_.slot_block_table(slot_id);
-      std::fill(h_bt_stage_.begin(), h_bt_stage_.end(), -1);
-      const size_t n = std::min(bt.size(), h_bt_stage_.size());
-      if (n > 0) std::memcpy(h_bt_stage_.data(), bt.data(), n * sizeof(int32_t));
-      AXD_F1_CK(cudaMemcpyAsync(d_block_tables_swa_ + static_cast<size_t>(slot_id) * bt_stride_,
-                                h_bt_stage_.data(), static_cast<size_t>(bt_stride_) * sizeof(int32_t),
-                                cudaMemcpyHostToDevice, compute_stream_));
+      sync_bt(paged_swa_.slot_block_table(slot_id), h_bt_swa_pin_, d_block_tables_swa_);
     }
   }
 
@@ -2000,6 +2059,195 @@ class Fitq1EngineBackend final : public EngineBackend {
     stats_.prefill_tokens += total;
     stats_.prefill_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
     return next_tok;
+  }
+
+  int prefill_batch(std::span<const BatchPrefillSlice> slices,
+                    int32_t* argmax_out,
+                    bool keep_device_logits) override {
+    if (slices.empty()) return 0;
+    if (slices.size() == 1 || max_slots_ <= 1) {
+      int n_fin = 0;
+      for (size_t i = 0; i < slices.size(); ++i) {
+        const auto& sl = slices[i];
+        const int32_t tok = prefill_slot(sl.slot_id, sl.tokens, nullptr, {},
+                                         keep_device_logits && sl.compute_logits);
+        if (argmax_out) argmax_out[i] = sl.compute_logits ? tok : 0;
+        if (sl.compute_logits) ++n_fin;
+      }
+      return n_fin;
+    }
+
+    AXD_F1_CK(cudaSetDevice(cfg_.device));
+    const int n_seqs = static_cast<int>(slices.size());
+    if (n_seqs > max_slots_) {
+      vx::fail("Fitq1EngineBackend::prefill_batch: n_seqs={} > max_slots={}", n_seqs, max_slots_);
+    }
+
+    int total_m = 0;
+    int max_seq_toks = 0;
+    int max_prefix_len = 0;
+    int n_finished = 0;
+    uint32_t used_mask = 0u;
+    for (int s = 0; s < n_seqs; ++s) {
+      const auto& sl = slices[static_cast<size_t>(s)];
+      validate_slot(sl.slot_id);
+      if ((used_mask & (1u << sl.slot_id)) != 0u) {
+        vx::fail("Fitq1EngineBackend::prefill_batch: duplicate slot_id {}", sl.slot_id);
+      }
+      used_mask |= (1u << sl.slot_id);
+      const int mc = static_cast<int>(sl.tokens.size());
+      if (mc <= 0) vx::fail("Fitq1EngineBackend::prefill_batch: empty slice for slot {}", sl.slot_id);
+      const int cur_seq = slot_seq_len_[static_cast<size_t>(sl.slot_id)];
+      if (static_cast<int64_t>(cur_seq) + mc > static_cast<int64_t>(cfg_.max_context)) {
+        vx::fail("Fitq1EngineBackend::prefill_batch: slot {} seq_len {} + chunk {} > max_context {}",
+                 sl.slot_id, cur_seq, mc, cfg_.max_context);
+      }
+      total_m += mc;
+      max_seq_toks = std::max(max_seq_toks, mc);
+      max_prefix_len = std::max(max_prefix_len, cur_seq);
+      if (sl.compute_logits) ++n_finished;
+    }
+    if (total_m > max_batch_) {
+      vx::fail("Fitq1EngineBackend::prefill_batch: total tokens {} exceeds max_batch {}", total_m, max_batch_);
+    }
+    if (stage_.is_last && keep_device_logits && n_finished > logit_row_cap_) {
+      vx::fail("Fitq1EngineBackend::prefill_batch: n_finished {} > logit_row_cap {}", n_finished, logit_row_cap_);
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    if (embd_pin_pending_ && ev_embd_copied_) {
+      host_spin_wait_event(ev_embd_copied_);
+      embd_pin_pending_ = false;
+    }
+
+    std::vector<int32_t> flat_tokens(static_cast<size_t>(total_m));
+    std::vector<int32_t> flat_pos(static_cast<size_t>(total_m));
+    std::vector<int32_t> flat_slots_swa(static_cast<size_t>(total_m));
+    std::vector<int32_t> flat_slots_glob(static_cast<size_t>(total_m));
+    std::vector<int> finished_slice_idx;
+    finished_slice_idx.reserve(static_cast<size_t>(n_finished));
+
+    const int swa_ring = (uniform_swa_ring_cap_ > 0) ? uniform_swa_ring_cap_ : std::max(1024, kPrefillChunkSize);
+    const int swa_stride = uniform_swa_slot_stride_;
+    const int glob_stride = uniform_glob_slot_stride_;
+
+    int cur_off = 0;
+    for (int s = 0; s < n_seqs; ++s) {
+      const auto& sl = slices[static_cast<size_t>(s)];
+      const int sid = sl.slot_id;
+      const int mc = static_cast<int>(sl.tokens.size());
+      const int cur_seq = slot_seq_len_[static_cast<size_t>(sid)];
+      if (use_paged_kv_) {
+        if (!paged_glob_.ensure_capacity(sid, cur_seq + mc)) {
+          vx::fail("Fitq1EngineBackend::prefill_batch: paged global KV pool exhausted (slot={}, len={})",
+                   sid, cur_seq + mc);
+        }
+        if (has_swa_layers_ && !paged_swa_.ensure_capacity(sid, cur_seq + mc)) {
+          vx::fail("Fitq1EngineBackend::prefill_batch: paged SWA KV pool exhausted (slot={}, len={})",
+                   sid, cur_seq + mc);
+        }
+        upload_slot_block_table(sid);
+      }
+      const int base_swa = use_paged_kv_ ? sid : (sid * swa_stride);
+      const int base_glob = use_paged_kv_ ? sid : (sid * glob_stride);
+      h_batch_seqs_swa_pin_[s] = kern::gpu::BatchSeqDesc{cur_off, mc, base_swa, cur_seq};
+      h_batch_seqs_glob_pin_[s] = kern::gpu::BatchSeqDesc{cur_off, mc, base_glob, cur_seq};
+
+      for (int j = 0; j < mc; ++j) {
+        const int pos_j = cur_seq + j;
+        const size_t gi = static_cast<size_t>(cur_off + j);
+        flat_tokens[gi] = sl.tokens[static_cast<size_t>(j)];
+        flat_pos[gi] = pos_j;
+        if (use_paged_kv_) {
+          flat_slots_glob[gi] = paged_glob_.physical_row(sid, pos_j);
+          flat_slots_swa[gi] = has_swa_layers_ ? paged_swa_.physical_row(sid, pos_j) : 0;
+        } else {
+          flat_slots_swa[gi] = base_swa + (pos_j % swa_ring);
+          flat_slots_glob[gi] = base_glob + pos_j;
+        }
+        h_tok_seq_id_pin_[gi] = s;
+      }
+      if (sl.compute_logits) {
+        h_gather_rows_pin_[static_cast<int>(finished_slice_idx.size())] = cur_off + mc - 1;
+        finished_slice_idx.push_back(s);
+      }
+      cur_off += mc;
+    }
+
+    AXD_F1_CK(cudaMemcpyAsync(d_batch_seqs_swa_, h_batch_seqs_swa_pin_,
+                              static_cast<size_t>(n_seqs) * sizeof(kern::gpu::BatchSeqDesc),
+                              cudaMemcpyHostToDevice, compute_stream_));
+    AXD_F1_CK(cudaMemcpyAsync(d_batch_seqs_glob_, h_batch_seqs_glob_pin_,
+                              static_cast<size_t>(n_seqs) * sizeof(kern::gpu::BatchSeqDesc),
+                              cudaMemcpyHostToDevice, compute_stream_));
+    AXD_F1_CK(cudaMemcpyAsync(d_tok_seq_id_, h_tok_seq_id_pin_,
+                              static_cast<size_t>(total_m) * sizeof(int32_t),
+                              cudaMemcpyHostToDevice, compute_stream_));
+
+    BatchRunArgs bargs{};
+    bargs.n_seqs = n_seqs;
+    bargs.max_seq_toks = max_seq_toks;
+    bargs.max_prefix_len = max_prefix_len;
+    bargs.d_seqs_swa = d_batch_seqs_swa_;
+    bargs.d_seqs_glob = d_batch_seqs_glob_;
+    bargs.d_tok_seq_id = d_tok_seq_id_;
+    bargs.d_bt_swa = use_paged_kv_ ? d_block_tables_swa_ : nullptr;
+    bargs.d_bt_glob = use_paged_kv_ ? d_block_tables_glob_ : nullptr;
+    bargs.bt_stride = use_paged_kv_ ? bt_stride_ : 0;
+
+    // 1) Single Batched Transformer Body Forward Pass across ALL prefilling prompts (skips LM head on 512 rows!)
+    forward_body(flat_tokens.data(), total_m, max_prefix_len,
+                 flat_pos.data(), flat_slots_swa.data(), flat_slots_glob.data(),
+                 nullptr, /*is_prefill_chunk=*/(total_m > 16), /*last_token_logits_only=*/false,
+                 /*need_host_logits=*/false, /*want_top20=*/false,
+                 /*skip_lm_head=*/true, {}, false, &bargs);
+
+    // 2) Gather ONLY the `n_finished` (<= 16) prompt-tail hidden states and run ONE tiny LM Head!
+    if (stage_.is_last && n_finished > 0) {
+      last_logits_scaled_ = false;
+      AXD_F1_CK(cudaMemcpyAsync(d_gather_rows_, h_gather_rows_pin_,
+                                static_cast<size_t>(n_finished) * sizeof(int32_t),
+                                cudaMemcpyHostToDevice, compute_stream_));
+      const int g_elems = n_finished * spec_.n_embd;
+      k_fitq1_gather_rows_f32<<<(g_elems + 255) / 256, 256, 0, compute_stream_>>>(
+          d_x_, d_gather_rows_, n_finished, spec_.n_embd, d_proj_tmp_);
+      run_lm_head(d_proj_tmp_, n_finished, /*need_host_logits=*/false, /*want_top20=*/false, keep_device_logits);
+      if (argmax_out) {
+        AXD_F1_CK(cudaMemcpyAsync(h_argmax_pin_, d_argmax_,
+                                  static_cast<size_t>(n_finished) * sizeof(int32_t),
+                                  cudaMemcpyDeviceToHost, compute_stream_));
+      }
+    }
+    AXD_F1_CK(cudaStreamSynchronize(compute_stream_));
+    embd_pin_pending_ = false;
+
+    if (argmax_out) {
+      for (int s = 0; s < n_seqs; ++s) argmax_out[s] = 0;
+      for (int k = 0; k < n_finished; ++k) {
+        argmax_out[finished_slice_idx[static_cast<size_t>(k)]] = h_argmax_pin_[k];
+      }
+    }
+
+    for (int s = 0; s < n_seqs; ++s) {
+      const auto& sl = slices[static_cast<size_t>(s)];
+      const int sid = sl.slot_id;
+      int& cur_seq = slot_seq_len_[static_cast<size_t>(sid)];
+      int& cur_max_seq = slot_max_seq_[static_cast<size_t>(sid)];
+      cur_seq += static_cast<int>(sl.tokens.size());
+      cur_max_seq = std::max(cur_max_seq, cur_seq);
+      if (use_paged_kv_ && has_swa_layers_ && cur_seq > min_swa_win_ + kPrefillChunkSize) {
+        paged_swa_.trim_swa_prefix(sid, cur_seq - min_swa_win_);
+      }
+      if (sid == 0) {
+        seq_len_ = cur_seq;
+        max_seq_since_reset_ = cur_max_seq;
+      }
+    }
+
+    const auto t1 = std::chrono::steady_clock::now();
+    stats_.prefill_tokens += static_cast<uint64_t>(total_m);
+    stats_.prefill_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+    return n_finished;
   }
 
   int32_t decode_one(int32_t token_id, float* logits_out, bool keep_device_logits) override {
@@ -2471,14 +2719,15 @@ class Fitq1EngineBackend final : public EngineBackend {
     }
 
     const auto t0 = std::chrono::steady_clock::now();
+    if (embd_pin_pending_ && ev_embd_copied_) {
+      host_spin_wait_event(ev_embd_copied_);
+      embd_pin_pending_ = false;
+    }
     std::vector<int32_t> flat_tokens(static_cast<size_t>(total_m));
     std::vector<int32_t> flat_pos(static_cast<size_t>(total_m));
     std::vector<int32_t> flat_slots_swa(static_cast<size_t>(total_m));
     std::vector<int32_t> flat_slots_glob(static_cast<size_t>(total_m));
     std::vector<uint32_t> flat_mask(static_cast<size_t>(total_m));
-    std::vector<int32_t> flat_tok_seq(static_cast<size_t>(total_m));
-    std::vector<kern::gpu::BatchSeqDesc> seqs_swa(static_cast<size_t>(n_seqs));
-    std::vector<kern::gpu::BatchSeqDesc> seqs_glob(static_cast<size_t>(n_seqs));
 
     last_batch_recs_.clear();
     last_batch_recs_.reserve(static_cast<size_t>(n_seqs));
@@ -2509,8 +2758,8 @@ class Fitq1EngineBackend final : public EngineBackend {
       }
       const int base_swa = use_paged_kv_ ? sid : (sid * swa_stride);
       const int base_glob = use_paged_kv_ ? sid : (sid * glob_stride);
-      seqs_swa[static_cast<size_t>(s)] = kern::gpu::BatchSeqDesc{cur_off, mc, base_swa, sl};
-      seqs_glob[static_cast<size_t>(s)] = kern::gpu::BatchSeqDesc{cur_off, mc, base_glob, sl};
+      h_batch_seqs_swa_pin_[s] = kern::gpu::BatchSeqDesc{cur_off, mc, base_swa, sl};
+      h_batch_seqs_glob_pin_[s] = kern::gpu::BatchSeqDesc{cur_off, mc, base_glob, sl};
 
       LastBatchRec rec;
       rec.slot_id = sid;
@@ -2554,7 +2803,7 @@ class Fitq1EngineBackend final : public EngineBackend {
         flat_slots_swa[gi] = dst_swa;
         flat_slots_glob[gi] = dst_glob;
         flat_mask[gi] = m_bit;
-        flat_tok_seq[gi] = s;
+        h_tok_seq_id_pin_[gi] = s;
         rec.slots_swa[static_cast<size_t>(j)] = dst_swa;
         rec.slots_glob[static_cast<size_t>(j)] = dst_glob;
       }
@@ -2562,13 +2811,13 @@ class Fitq1EngineBackend final : public EngineBackend {
       cur_off += mc;
     }
 
-    AXD_F1_CK(cudaMemcpyAsync(d_batch_seqs_swa_, seqs_swa.data(),
+    AXD_F1_CK(cudaMemcpyAsync(d_batch_seqs_swa_, h_batch_seqs_swa_pin_,
                               static_cast<size_t>(n_seqs) * sizeof(kern::gpu::BatchSeqDesc),
                               cudaMemcpyHostToDevice, compute_stream_));
-    AXD_F1_CK(cudaMemcpyAsync(d_batch_seqs_glob_, seqs_glob.data(),
+    AXD_F1_CK(cudaMemcpyAsync(d_batch_seqs_glob_, h_batch_seqs_glob_pin_,
                               static_cast<size_t>(n_seqs) * sizeof(kern::gpu::BatchSeqDesc),
                               cudaMemcpyHostToDevice, compute_stream_));
-    AXD_F1_CK(cudaMemcpyAsync(d_tok_seq_id_, flat_tok_seq.data(),
+    AXD_F1_CK(cudaMemcpyAsync(d_tok_seq_id_, h_tok_seq_id_pin_,
                               static_cast<size_t>(total_m) * sizeof(int32_t),
                               cudaMemcpyHostToDevice, compute_stream_));
 
@@ -2678,21 +2927,33 @@ class Fitq1EngineBackend final : public EngineBackend {
     const int n_swa = static_cast<int>(src_swa.size());
     const int n_glob = static_cast<int>(src_glob.size());
     if (n_swa > 0 || n_glob > 0) {
+      if (embd_pin_pending_ && ev_embd_copied_) {
+        host_spin_wait_event(ev_embd_copied_);
+        embd_pin_pending_ = false;
+      }
       if (n_swa > 0) {
-        AXD_F1_CK(cudaMemcpyAsync(d_batch_commit_src_swa_, src_swa.data(),
+        std::memcpy(h_batch_commit_src_swa_pin_, src_swa.data(), static_cast<size_t>(n_swa) * sizeof(int32_t));
+        std::memcpy(h_batch_commit_dst_swa_pin_, dst_swa.data(), static_cast<size_t>(n_swa) * sizeof(int32_t));
+        AXD_F1_CK(cudaMemcpyAsync(d_batch_commit_src_swa_, h_batch_commit_src_swa_pin_,
                                   static_cast<size_t>(n_swa) * sizeof(int32_t),
                                   cudaMemcpyHostToDevice, compute_stream_));
-        AXD_F1_CK(cudaMemcpyAsync(d_batch_commit_dst_swa_, dst_swa.data(),
+        AXD_F1_CK(cudaMemcpyAsync(d_batch_commit_dst_swa_, h_batch_commit_dst_swa_pin_,
                                   static_cast<size_t>(n_swa) * sizeof(int32_t),
                                   cudaMemcpyHostToDevice, compute_stream_));
       }
       if (n_glob > 0) {
-        AXD_F1_CK(cudaMemcpyAsync(d_batch_commit_src_glob_, src_glob.data(),
+        std::memcpy(h_batch_commit_src_glob_pin_, src_glob.data(), static_cast<size_t>(n_glob) * sizeof(int32_t));
+        std::memcpy(h_batch_commit_dst_glob_pin_, dst_glob.data(), static_cast<size_t>(n_glob) * sizeof(int32_t));
+        AXD_F1_CK(cudaMemcpyAsync(d_batch_commit_src_glob_, h_batch_commit_src_glob_pin_,
                                   static_cast<size_t>(n_glob) * sizeof(int32_t),
                                   cudaMemcpyHostToDevice, compute_stream_));
-        AXD_F1_CK(cudaMemcpyAsync(d_batch_commit_dst_glob_, dst_glob.data(),
+        AXD_F1_CK(cudaMemcpyAsync(d_batch_commit_dst_glob_, h_batch_commit_dst_glob_pin_,
                                   static_cast<size_t>(n_glob) * sizeof(int32_t),
                                   cudaMemcpyHostToDevice, compute_stream_));
+      }
+      if (ev_embd_copied_) {
+        AXD_F1_CK(cudaEventRecord(ev_embd_copied_, compute_stream_));
+        embd_pin_pending_ = true;
       }
       const int max_kv_blocks = (max_kv_dim_ + 255) / 256;
       const dim3 grid(static_cast<unsigned>(std::max(1, max_kv_blocks)),
@@ -3053,16 +3314,28 @@ class Fitq1EngineBackend final : public EngineBackend {
                      d_act_i8_, d_act_scale_, d_act_sum_, d_rot_f32_tmp_);
       }
 
-      // Fast fused Plain8 LM Head + 2-Stage Argmax (zero global `d_logits` traffic for tiny R <= 4!).
+      // Fast fused Plain8 LM Head + 2-Stage Argmax (zero global `d_logits` traffic!):
+      //   - `R <= 4`: dp4a fused argmax (`0` d_logits)
+      //   - `R >= 33`: Ampere IMMA 128x128 fused in-CTA argmax (`0` d_logits -> eliminates 414 MB HBM at R=256!)
       if (head_.is_plain8 && head_.rot_out == 1 && !need_host_logits && !want_top20 && !keep_device_logits &&
-          logit_rows <= 4 && spec_.output_multiplier > 0.0f && (spec_.n_embd & 15) == 0) {
-        const bool ok = vx::mistral5::fitq1::launch_m5_fitq1_plain8_lm_argmax(
-            head_.d_u8, head_.d_s_row,
-            d_act_i8_, d_act_scale_, d_act_sum_,
-            cfg_.exact_fp32_fitq ? d_rot_f32_tmp_ : nullptr,
-            logit_rows, spec_.n_vocab, 0, spec_.n_embd, cfg_.exact_fp32_fitq,
-            d_lm_blk_val_, d_lm_blk_idx_, d_lm_max_val_, d_argmax_ + argmax_off, compute_stream_);
-        if (ok) return;
+          spec_.output_multiplier > 0.0f) {
+        if (logit_rows <= 4 && (spec_.n_embd & 15) == 0) {
+          const bool ok = vx::mistral5::fitq1::launch_m5_fitq1_plain8_lm_argmax(
+              head_.d_u8, head_.d_s_row,
+              d_act_i8_, d_act_scale_, d_act_sum_,
+              cfg_.exact_fp32_fitq ? d_rot_f32_tmp_ : nullptr,
+              logit_rows, spec_.n_vocab, 0, spec_.n_embd, cfg_.exact_fp32_fitq,
+              d_lm_blk_val_, d_lm_blk_idx_, d_lm_max_val_, d_argmax_ + argmax_off, compute_stream_);
+          if (ok) return;
+        } else if (logit_rows >= 33 && !cfg_.exact_fp32_fitq && (spec_.n_embd & 63) == 0 &&
+                   logit_rows <= kMaxBatchTokens) {
+          const bool ok = vx::mistral5::fitq1::launch_m5_fitq1_plain8_imma_lm_argmax(
+              head_.d_u8, head_.d_s_row,
+              d_act_i8_, d_act_scale_, d_act_sum_,
+              logit_rows, spec_.n_vocab, 0, spec_.n_embd,
+              d_lm_blk_val_, d_lm_blk_idx_, d_lm_max_val_, d_argmax_ + argmax_off, compute_stream_);
+          if (ok) return;
+        }
       }
     }
 
@@ -3417,7 +3690,8 @@ class Fitq1EngineBackend final : public EngineBackend {
                                   bool last_token_logits_only, bool need_host_logits,
                                   bool want_top20, bool skip_lm_head,
                                   const int32_t* d_prefix_len_ptr,
-                                  bool keep_device_logits) {
+                                  bool keep_device_logits,
+                                  const BatchRunArgs* batch_args = nullptr) {
     const float post_eps = spec_.effective_post_rms_eps();
     const int32_t* d_ss = has_slots_swa ? d_slots_swa_ : nullptr;
     const int32_t* d_sg = has_slots_glob ? d_slots_glob_ : nullptr;
@@ -3435,12 +3709,14 @@ class Fitq1EngineBackend final : public EngineBackend {
           spec_.norm_kind == model::NormKind::RMSNorm && !rt.d_ffn_norm_bias &&
           rt.ffn_gate_rot_in == 512;
       bool ffn_in_ready = false;
-      run_attention_sublayer(l, d_x_, M, prefix_before, d_positions_, d_ss, d_sg, d_tm, d_prefix_len_ptr,
+      run_attention_sublayer(l, d_x_, M, prefix_before, d_positions_, d_ss, d_sg, d_tm,
+                             batch_args ? nullptr : d_prefix_len_ptr,
                              cur_attn_in_ready,
                              can_fuse_post_attn_ffn ? rt.d_ffn_norm : nullptr,
                              can_fuse_post_attn_ffn ? rt.d_ffn_gate_sign_in : nullptr,
                              can_fuse_post_attn_ffn ? rt.ffn_gate_rot_in : 1,
-                             can_fuse_post_attn_ffn ? &ffn_in_ready : nullptr);
+                             can_fuse_post_attn_ffn ? &ffn_in_ready : nullptr,
+                             batch_args);
 
       if (rt.ffn_uses_dev_mats) {
         apply_norm(d_x_, rt.d_ffn_norm, rt.d_ffn_norm_bias, M, d_x_norm_);
@@ -3564,7 +3840,8 @@ class Fitq1EngineBackend final : public EngineBackend {
       }
     }
 
-    const bool use_pin_meta = (M <= kMaxBatchTokens && h_positions_pin_ != nullptr && M <= h_positions_pin_cap_);
+    const bool use_pin_meta = (h_positions_pin_ != nullptr && M <= h_positions_pin_cap_ &&
+                               M <= std::max({kMaxSpecWindow, kMaxBatchTokens, max_batch_}));
     if (use_pin_meta) {
       std::memcpy(h_positions_pin_, h_positions, static_cast<size_t>(M) * sizeof(int32_t));
       AXD_F1_CK(cudaMemcpyAsync(d_positions_, h_positions_pin_, static_cast<size_t>(M) * sizeof(int32_t),
@@ -3624,23 +3901,38 @@ class Fitq1EngineBackend final : public EngineBackend {
     const bool prof_pf = pf_prof_enabled_ && is_prefill_chunk && (pf_prof_printed_ < 2);
     const bool prof_step = prof_dec || prof_pf;
 
-    // Universal Full-VRAM CUDA Graph capture & replay (eliminates ~1,300+ CPU kernel launches/step on ALL Ampere GPUs!).
+    // Universal Full-VRAM CUDA Graph capture & replay (Single-Slot + Multi-Slot Batched + Dynamic Paged KV!).
+    const bool single_graph_ok = (!use_paged_kv_ && batch_args == nullptr && M <= kMaxSpecWindow &&
+                                  d_step_meta_ != nullptr && active_prefill_slot_ == 0);
+    const bool batch_graph_ok = (batch_args != nullptr && M <= kMaxBatchTokens && batch_args->max_seq_toks <= 32);
     if (!any_offload_ && !is_prefill_chunk && !last_token_logits_only && !prof_step &&
-        !cuda_graph_disabled_ && !use_paged_kv_ && !kv_fp4_ && max_lora_rank_ == 0 &&
+        !cuda_graph_disabled_ && !kv_fp4_ && max_lora_rank_ == 0 &&
         stage_.l_begin == 0 && stage_.l_end == spec_.n_layer &&
         h_in_hidden_override == nullptr && h_out_hidden_override == nullptr &&
-        chunk_mm_spans.empty() && M <= kMaxSpecWindow && d_step_meta_ != nullptr &&
-        batch_args == nullptr && active_prefill_slot_ == 0) {
+        chunk_mm_spans.empty() && (single_graph_ok || batch_graph_ok)) {
       uint64_t lr_mask = 0;
+      uint64_t sp_hash = 0;
       for (int l = 0; l < spec_.n_layer; ++l) {
+        const auto& ls = spec_.layers[static_cast<size_t>(l)];
         const auto& rt = layers_[static_cast<size_t>(l)];
         if (rt.d_rope_inv_freq_long != nullptr &&
-            (prefix_before + M) > spec_.layers[static_cast<size_t>(l)].rope_llama3_orig_ctx) {
+            (prefix_before + M) > ls.rope_llama3_orig_ctx) {
           lr_mask ^= (0x9E3779B97F4A7C15ULL + static_cast<uint64_t>(l) * 0xBF58476D1CE4E5B9ULL);
+        }
+        if (batch_args != nullptr) {
+          const int ns = kern::gpu::compute_flash_batch_splits(
+              M, batch_args->n_seqs, batch_args->max_seq_toks, batch_args->max_prefix_len,
+              ls.n_head, ls.n_head_kv, ls.head_dim, ls.is_sliding, ls.sliding_window);
+          sp_hash ^= (static_cast<uint64_t>(ns) + 1ULL) *
+                     (0x9E3779B97F4A7C15ULL + static_cast<uint64_t>(l) * 0x94D049BB133111EBULL);
         }
       }
       const Fitq1GraphKey gkey{
           M,
+          batch_args ? batch_args->n_seqs : 1,
+          batch_args ? batch_args->max_seq_toks : M,
+          static_cast<uint8_t>(batch_args != nullptr),
+          static_cast<uint8_t>(use_paged_kv_),
           static_cast<uint8_t>(h_slots_swa != nullptr),
           static_cast<uint8_t>(h_slots_glob != nullptr),
           static_cast<uint8_t>(h_tree_mask != nullptr),
@@ -3649,14 +3941,15 @@ class Fitq1EngineBackend final : public EngineBackend {
           static_cast<uint8_t>(want_top20),
           static_cast<uint8_t>(skip_lm_head),
           static_cast<uint8_t>(d_tap_bf16_ != nullptr && !tap_layer_ids_.empty()),
-          static_cast<uint8_t>(keep_device_logits && !need_host_logits && !want_top20 && M <= 4),
-          lr_mask};
+          static_cast<uint8_t>(keep_device_logits),
+          lr_mask,
+          sp_hash};
 
       Fitq1GraphEntry* ent = nullptr;
       for (auto& g : cuda_graphs_) {
         if (g.key == gkey) { ent = &g; break; }
       }
-      if (!ent && cuda_graphs_.size() < 16u) {
+      if (!ent && cuda_graphs_.size() < 32u) {
         cuda_graphs_.push_back(Fitq1GraphEntry{gkey, 0, nullptr});
         ent = &cuda_graphs_.back();
       }
@@ -3672,7 +3965,8 @@ class Fitq1EngineBackend final : public EngineBackend {
           run_full_vram_body_kernels(M, prefix_before,
                                      h_slots_swa != nullptr, h_slots_glob != nullptr, h_tree_mask != nullptr,
                                      last_token_logits_only, need_host_logits, want_top20, skip_lm_head,
-                                     &d_step_meta_->prefix_len, keep_device_logits);
+                                     batch_args ? nullptr : &d_step_meta_->prefix_len, keep_device_logits,
+                                     batch_args);
           stats_.last_step_cpu_ms = 0.0;
           stats_.last_step_xwait_ms = 0.0;
           return;
@@ -3684,7 +3978,8 @@ class Fitq1EngineBackend final : public EngineBackend {
           run_full_vram_body_kernels(M, prefix_before,
                                      h_slots_swa != nullptr, h_slots_glob != nullptr, h_tree_mask != nullptr,
                                      last_token_logits_only, need_host_logits, want_top20, skip_lm_head,
-                                     &d_step_meta_->prefix_len, keep_device_logits);
+                                     batch_args ? nullptr : &d_step_meta_->prefix_len, keep_device_logits,
+                                     batch_args);
           const cudaError_t cap_end = cudaStreamEndCapture(compute_stream_, &graph);
           if (cap_end == cudaSuccess && graph != nullptr) {
             cudaGraphExec_t exec = nullptr;
@@ -4432,6 +4727,8 @@ class Fitq1EngineBackend final : public EngineBackend {
   PagedKvManager paged_swa_;
   int32_t* d_block_tables_glob_ = nullptr;
   int32_t* d_block_tables_swa_ = nullptr;
+  int32_t* h_bt_glob_pin_ = nullptr;
+  int32_t* h_bt_swa_pin_ = nullptr;
   std::vector<int32_t> h_bt_stage_;
   __half* d_kv_f16_k_tmp_ = nullptr;
   __half* d_kv_f16_v_tmp_ = nullptr;
@@ -4535,6 +4832,15 @@ class Fitq1EngineBackend final : public EngineBackend {
   int32_t* d_batch_commit_dst_swa_ = nullptr;
   int32_t* d_batch_commit_src_glob_ = nullptr;
   int32_t* d_batch_commit_dst_glob_ = nullptr;
+  int32_t* d_gather_rows_ = nullptr;
+  kern::gpu::BatchSeqDesc* h_batch_seqs_swa_pin_ = nullptr;
+  kern::gpu::BatchSeqDesc* h_batch_seqs_glob_pin_ = nullptr;
+  int32_t* h_tok_seq_id_pin_ = nullptr;
+  int32_t* h_batch_commit_src_swa_pin_ = nullptr;
+  int32_t* h_batch_commit_dst_swa_pin_ = nullptr;
+  int32_t* h_batch_commit_src_glob_pin_ = nullptr;
+  int32_t* h_batch_commit_dst_glob_pin_ = nullptr;
+  int32_t* h_gather_rows_pin_ = nullptr;
   Fitq1StepMeta* d_step_meta_ = nullptr;
   int32_t* h_positions_pin_ = nullptr;
   int h_positions_pin_cap_ = 0;

@@ -5474,6 +5474,15 @@ int32_t HybridDenseEngine::prefill_slot(int slot_id,
   return backend_->prefill_slot(slot_id, prompt_tokens, last_logits_out, mm_spans, keep_device_logits);
 }
 
+int HybridDenseEngine::prefill_batch(std::span<const BatchPrefillSlice> slices,
+                                     int32_t* argmax_out,
+                                     bool keep_device_logits) {
+  return backend_->prefill_batch(slices, argmax_out, keep_device_logits);
+}
+
+int HybridDenseEngine::max_batch_tokens() const { return backend_->max_batch_tokens(); }
+bool HybridDenseEngine::supports_batched_prefill() const { return backend_->supports_batched_prefill(); }
+
 int32_t HybridDenseEngine::decode_one(int32_t token_id, float* logits_out, bool keep_device_logits) {
   return backend_->decode_one(token_id, logits_out, keep_device_logits);
 }

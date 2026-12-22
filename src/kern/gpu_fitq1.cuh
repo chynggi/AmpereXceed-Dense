@@ -193,6 +193,15 @@ bool launch_m5_fitq1_plain8_lm_argmax(const uint8_t* u8_w, const uint16_t* s_row
                                       float* max_val_out, int32_t* argmax_out, cudaStream_t s,
                                       const uint32_t* mask_words = nullptr, int mask_stride_words = 0);
 
+// High-batch Ampere IMMA 128x128 Plain8 LM head (rot_out == 1) + fused in-CTA 2-stage Argmax (`R >= 33`).
+// Eliminates 100% of `R * V_local * 4 B` (`207 MB` at R=256) global d_logits write/read HBM traffic!
+// `blk_val_scratch` and `blk_idx_scratch` must each hold at least `R * ((V_local + 127) >> 7)` elements.
+bool launch_m5_fitq1_plain8_imma_lm_argmax(const uint8_t* u8_w, const uint16_t* s_row,
+                                           const int8_t* x_i8, const float* x_scale, const int32_t* x_sum,
+                                           int R, int V_local, int v0, int K,
+                                           float* blk_val_scratch, int32_t* blk_idx_scratch,
+                                           float* max_val_out, int32_t* argmax_out, cudaStream_t s);
+
 // ---- Grouped MoE FITQ 1.0 Up & Down (Mixed-Code + CUDA-Graph Safe) ----
 
 // Fused Router Top-K + GPU-side Resident FITQ 1.0 Expert Bucketing (zero host sync, CUDA-Graph safe!).

@@ -167,6 +167,8 @@ class ContinuousBatchScheduler {
 
   // Non-blocking submission (enables concurrent `n > 1`, multi-prompt arrays, and multi-client benchmarking).
   std::shared_ptr<BatchJobHandle> submit(BatchRequest req);
+  // Atomic multi-request batch submission (zero worker-wakeup stagger race for bursts & `bench-serve`!).
+  std::vector<std::shared_ptr<BatchJobHandle>> submit_batch(std::vector<BatchRequest> reqs);
   // Blocking convenience wrapper around `submit(...)->wait()`.
   BatchJobResult run(BatchRequest req);
 
@@ -226,7 +228,10 @@ class ContinuousBatchScheduler {
   void admit_pending_jobs(bool hold_slot0_for_embedding);
   void process_embeddings_if_ready();
   bool step_one_prefill_chunk();
+  bool step_batched_prefill();
   bool step_batched_decode();
+  void ensure_dflash_ingest_synced();
+  void maybe_print_batch_profile();
   void finish_slot(ActiveSlot& slot, bool cancelled, const std::string& error_msg = "");
   void publish_snapshots();
 
@@ -250,6 +255,18 @@ class ContinuousBatchScheduler {
   std::vector<bool> slot_last_had_mm_;
   int active_tap_slot_ = 0;
   int prefill_rr_cursor_ = 0;
+  bool dflash_ingest_pending_ = false;
+  bool batch_prof_enabled_ = false;
+  uint64_t prof_pf_calls_ = 0;
+  uint64_t prof_pf_toks_ = 0;
+  double prof_pf_ms_ = 0.0;
+  uint64_t prof_dec_rounds_ = 0;
+  uint64_t prof_dec_slots_sum_ = 0;
+  uint64_t prof_dec_m_sum_ = 0;
+  double prof_draft_ms_ = 0.0;
+  double prof_target_ms_ = 0.0;
+  double prof_commit_ms_ = 0.0;
+  double prof_tap_ms_ = 0.0;
   std::vector<float> host_logits_buf_;
 
   // Thread synchronization & queues

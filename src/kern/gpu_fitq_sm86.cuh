@@ -1271,9 +1271,12 @@ struct VoltaSplitKScratch {
   static constexpr int kMaxSplits = 8;
   static constexpr int kMaxToks = 16;
   static constexpr int kMaxRows = 16384;
-  static constexpr int kMaxTiles = kMaxRows / 32;  // 512 (covers both 64-row FITQ-SP and 32-row VTQ-QP CTAs!)
+  static constexpr int kMaxTiles = 1024;  // 4 KiB (covers both M<=16 and 64x64 batched Split-K!)
+  static constexpr size_t kBaseWsElems = static_cast<size_t>(kMaxSplits) * kMaxToks * kMaxRows;  // 8.0 MiB
+  static constexpr size_t kHighBatchWsElems = static_cast<size_t>(4) * 128 * 8192;                // 16.0 MiB
   float* d_ws = nullptr;
   unsigned int* d_cnt = nullptr;
+  size_t ws_elems = 0;
 };
 
 inline VoltaSplitKScratch get_volta_splitk_scratch() {
@@ -1285,18 +1288,26 @@ inline VoltaSplitKScratch get_volta_splitk_scratch() {
   std::lock_guard<std::mutex> lk(mu);
   auto& sc = per_dev[dev];
   if (!sc.d_ws) {
-    const size_t ws_b = static_cast<size_t>(VoltaSplitKScratch::kMaxSplits) *
-                        VoltaSplitKScratch::kMaxToks *
-                        VoltaSplitKScratch::kMaxRows * sizeof(float);
+    size_t want_elems = VoltaSplitKScratch::kHighBatchWsElems;
+    if (cudaMalloc(&sc.d_ws, want_elems * sizeof(float)) != cudaSuccess) {
+      (void)cudaGetLastError();
+      want_elems = VoltaSplitKScratch::kBaseWsElems;
+      if (cudaMalloc(&sc.d_ws, want_elems * sizeof(float)) != cudaSuccess) {
+        (void)cudaGetLastError();
+        sc.d_ws = nullptr;
+        return {};
+      }
+    }
     const size_t cnt_b = static_cast<size_t>(VoltaSplitKScratch::kMaxTiles) * sizeof(unsigned int);
-    if (cudaMalloc(&sc.d_ws, ws_b) == cudaSuccess && cudaMalloc(&sc.d_cnt, cnt_b) == cudaSuccess) {
+    if (cudaMalloc(&sc.d_cnt, cnt_b) == cudaSuccess) {
       (void)cudaMemset(sc.d_cnt, 0, cnt_b);
+      sc.ws_elems = want_elems;
     } else {
       (void)cudaGetLastError();
-      if (sc.d_ws) (void)cudaFree(sc.d_ws);
-      if (sc.d_cnt) (void)cudaFree(sc.d_cnt);
+      (void)cudaFree(sc.d_ws);
       sc.d_ws = nullptr;
       sc.d_cnt = nullptr;
+      sc.ws_elems = 0;
     }
   }
   return sc;
@@ -4454,6 +4465,89 @@ inline void launch_vtq_qp_imma_sm86_typed(cudaStream_t stream, const uint8_t* d_
 }
 
 template <int VTYPE>
+inline void launch_vtq_qp_imma_64x64_sm86_typed(cudaStream_t stream, const uint8_t* d_w_qp, int N, int K,
+                                                const FitqAct128* d_xq, int M,
+                                                const OutSeg4& out_segs, bool accumulate) {
+  static bool imma64_c100_set = false;
+  if (!imma64_c100_set) {
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    if (stream == nullptr || (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
+                              cap_st == cudaStreamCaptureStatusNone)) {
+      (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_imma_64x64_sm86<VTYPE, OutSeg4, true, false>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_imma_64x64_sm86<VTYPE, OutSeg4, false, false>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_imma_64x64_sm86<VTYPE, OutSeg4, true, true>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_imma_64x64_sm86<VTYPE, OutSeg4, false, true>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      imma64_c100_set = true;
+    }
+  }
+  const int n_tiles = (N + 63) / 64;
+  const int m_tiles = (M + 63) / 64;
+  const int base_ctas = n_tiles * m_tiles;
+  const int sms = current_device_sms();
+  const int nb = K >> 7;
+  int S = 1;
+  float* d_ws = nullptr;
+  unsigned int* d_cnt = nullptr;
+  if (base_ctas > 0 && base_ctas < 3 * sms && base_ctas <= VoltaSplitKScratch::kMaxTiles && nb >= 16) {
+    const auto sc = get_volta_splitk_scratch();
+    if (sc.d_ws && sc.d_cnt) {
+      const size_t per_split_elems = static_cast<size_t>(M) * static_cast<size_t>(N);
+      const int max_ws_s = (per_split_elems > 0) ? static_cast<int>(sc.ws_elems / per_split_elems) : 1;
+      const int max_s = std::min({4, nb / 8, max_ws_s});
+      if (max_s >= 2) {
+        auto wave_eff = [&](int g) {
+          const int c = base_ctas * g;
+          const int waves = (c + sms - 1) / sms;
+          return static_cast<double>(c) / static_cast<double>(waves * sms);
+        };
+        int best_s = 1;
+        double best_score = wave_eff(1) * (base_ctas >= 2 * sms ? 1.0 : (base_ctas >= sms ? 0.85 : 0.65));
+        for (int g = 2; g <= max_s; ++g) {
+          const int c = base_ctas * g;
+          const double eff = wave_eff(g);
+          const double score = eff * (c >= 3 * sms ? 1.08 : (c >= 2 * sms ? 1.03 : 0.92)) - 0.015 * (g - 1);
+          if (score > best_score + 0.03) {
+            best_score = score;
+            best_s = g;
+            if (c >= 3 * sms && eff >= 0.90) break;
+          }
+        }
+        if (best_s > 1) {
+          S = best_s;
+          d_ws = sc.d_ws;
+          d_cnt = sc.d_cnt;
+        }
+      }
+    }
+  }
+  const auto* xq_v = reinterpret_cast<const vtq_gpu::VtqAct128*>(d_xq);
+  const bool aligned8 = ((N & 7) == 0);
+  if (S > 1) {
+    const dim3 grid(static_cast<unsigned>(n_tiles), static_cast<unsigned>(m_tiles), static_cast<unsigned>(S));
+    if (aligned8) {
+      vtq_gpu::k_vtq_qp_imma_64x64_sm86<VTYPE, OutSeg4, true, true><<<grid, 128, 0, stream>>>(
+          d_w_qp, N, K, xq_v, M, out_segs, accumulate, S, d_ws, d_cnt);
+    } else {
+      vtq_gpu::k_vtq_qp_imma_64x64_sm86<VTYPE, OutSeg4, false, true><<<grid, 128, 0, stream>>>(
+          d_w_qp, N, K, xq_v, M, out_segs, accumulate, S, d_ws, d_cnt);
+    }
+  } else {
+    const dim3 grid(static_cast<unsigned>(n_tiles), static_cast<unsigned>(m_tiles));
+    if (aligned8) {
+      vtq_gpu::k_vtq_qp_imma_64x64_sm86<VTYPE, OutSeg4, true, false><<<grid, 128, 0, stream>>>(
+          d_w_qp, N, K, xq_v, M, out_segs, accumulate);
+    } else {
+      vtq_gpu::k_vtq_qp_imma_64x64_sm86<VTYPE, OutSeg4, false, false><<<grid, 128, 0, stream>>>(
+          d_w_qp, N, K, xq_v, M, out_segs, accumulate);
+    }
+  }
+}
+
+template <int VTYPE>
 inline void dispatch_vtq_linear_typed(cudaStream_t stream, const uint8_t* d_w, int N, int K,
                                       const FitqAct128* d_xq, const float* d_x_rot,
                                       const __half* d_x_rot_qp_f16,
@@ -4470,8 +4564,12 @@ inline void dispatch_vtq_linear_typed(cudaStream_t stream, const uint8_t* d_w, i
   }
   if (allow_tc) {
     const int cc_maj = current_device_cc_major();
-    if (cc_maj >= 8 && !force_wmma_fp16 && is_qp && d_xq != nullptr && M >= 2 && M <= 32) {
-      launch_vtq_qp_imma_sm86_typed<VTYPE>(stream, d_w, N, K, d_xq, M, out_segs, accumulate);
+    if (cc_maj >= 8 && !force_wmma_fp16 && is_qp && d_xq != nullptr && M >= 2) {
+      if (M <= 32) {
+        launch_vtq_qp_imma_sm86_typed<VTYPE>(stream, d_w, N, K, d_xq, M, out_segs, accumulate);
+      } else {
+        launch_vtq_qp_imma_64x64_sm86_typed<VTYPE>(stream, d_w, N, K, d_xq, M, out_segs, accumulate);
+      }
       return;
     }
     if ((force_wmma_fp16 || cc_maj >= 7) && d_x_rot_qp_f16 != nullptr) {

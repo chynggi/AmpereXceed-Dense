@@ -58,6 +58,23 @@ class EngineBackend {
                                std::span<const MultimodalEmbedSpan> mm_spans,
                                bool keep_device_logits) = 0;
 
+  virtual int max_batch_tokens() const { return kPrefillChunkSize; }
+  virtual bool supports_batched_prefill() const { return false; }
+
+  virtual int prefill_batch(std::span<const BatchPrefillSlice> slices,
+                            int32_t* argmax_out,
+                            bool keep_device_logits) {
+    int n_fin = 0;
+    for (size_t i = 0; i < slices.size(); ++i) {
+      const auto& sl = slices[i];
+      const int32_t tok = prefill_slot(sl.slot_id, sl.tokens, nullptr, {},
+                                       keep_device_logits && sl.compute_logits);
+      if (argmax_out) argmax_out[i] = sl.compute_logits ? tok : 0;
+      if (sl.compute_logits) ++n_fin;
+    }
+    return n_fin;
+  }
+
   virtual int32_t decode_one(int32_t token_id, float* logits_out, bool keep_device_logits) = 0;
 
   virtual void evaluate_tree(const TreeWindow& tree,

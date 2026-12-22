@@ -2425,6 +2425,7 @@ int cmd_bench_serve(int argc, char** argv) {
 
   for (int C : concurrencies) {
     double best_agg_tps = 0.0;
+    double best_pure_dec_tps = 0.0;
     double best_per_user_tps = 0.0;
     double best_wall_ms = 0.0;
     double best_ttft_ms = 0.0;
@@ -2435,9 +2436,8 @@ int cmd_bench_serve(int argc, char** argv) {
     int parity_tot = 0;
 
     for (int r = 0; r < reps; ++r) {
-      std::vector<std::shared_ptr<axd::spec::BatchJobHandle>> handles;
-      handles.reserve(static_cast<size_t>(C));
-      const auto t0 = std::chrono::steady_clock::now();
+      std::vector<axd::spec::BatchRequest> breqs;
+      breqs.reserve(static_cast<size_t>(C));
       for (int i = 0; i < C; ++i) {
         const size_t pidx = static_cast<size_t>(i) % encoded_prompts.size();
         axd::spec::BatchRequest breq{};
@@ -2449,20 +2449,27 @@ int cmd_bench_serve(int argc, char** argv) {
         breq.cfg.seed = 42 + static_cast<uint64_t>(i);
         breq.cfg.extra_eos_ids = extra_eos;
         breq.allow_prefix_cache = (shared_prefix_repeats > 0);
-        handles.push_back(sched.submit(std::move(breq)));
+        breqs.push_back(std::move(breq));
       }
+      const auto t0 = std::chrono::steady_clock::now();
+      auto handles = sched.submit_batch(std::move(breqs));
 
       int tot_gen = 0;
+      int tot_dec_after_first = 0;
       int tot_reused = 0;
       double sum_ttft = 0.0;
+      double max_gen_ms = 0.0;
       uint64_t sum_rounds = 0, sum_acc = 0;
       int cur_par_ok = 0, cur_par_tot = 0;
       for (int i = 0; i < C; ++i) {
         auto res = handles[static_cast<size_t>(i)]->wait();
         if (!res.error.empty()) vx::fail("bench-serve C={} slot {} failed: {}", C, i, res.error);
-        tot_gen += static_cast<int>(res.spec.tokens.size());
+        const int gn = static_cast<int>(res.spec.tokens.size());
+        tot_gen += gn;
+        tot_dec_after_first += std::max(0, gn - 1);
         tot_reused += res.spec.reused_prefix_tokens;
         sum_ttft += res.spec.prefill_ms;
+        max_gen_ms = std::max(max_gen_ms, res.spec.gen_ms);
         sum_rounds += res.spec.rounds;
         sum_acc += res.spec.total_accepted;
         if (verify_parity && temperature <= 0.0f && static_cast<size_t>(i) < ref_c1_tokens.size()) {
@@ -2473,8 +2480,10 @@ int cmd_bench_serve(int argc, char** argv) {
       const auto t1 = std::chrono::steady_clock::now();
       const double wall_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
       const double agg_tps = (wall_ms > 0.0) ? (static_cast<double>(tot_gen) * 1000.0 / wall_ms) : 0.0;
+      const double pure_dec_tps = (max_gen_ms > 0.0) ? (static_cast<double>(tot_dec_after_first) * 1000.0 / max_gen_ms) : agg_tps;
       if (agg_tps >= best_agg_tps) {
         best_agg_tps = agg_tps;
+        best_pure_dec_tps = pure_dec_tps;
         best_per_user_tps = agg_tps / static_cast<double>(C);
         best_wall_ms = wall_ms;
         best_ttft_ms = sum_ttft / static_cast<double>(C);
@@ -2487,9 +2496,9 @@ int cmd_bench_serve(int argc, char** argv) {
     }
 
     const auto m = sched.snapshot_metrics();
-    std::printf("[SERVE-RESULT] C=%-2d | mode=%-18s | T=%.1f | agg_best_of_%d=%7.2f tok/s | per_user=%6.2f tok/s | wall=%7.1f ms | mean_ttft=%6.1f ms | E[tau]=%.2f | gen=%d tok | reused_prefix=%d | lossless=yes",
+    std::printf("[SERVE-RESULT] C=%-2d | mode=%-18s | T=%.1f | agg_best_of_%d=%7.2f tok/s | pure_dec=%7.2f tok/s | per_user=%6.2f tok/s | wall=%7.1f ms | mean_ttft=%6.1f ms | E[tau]=%.2f | gen=%d tok | reused_prefix=%d | lossless=yes",
                 C, use_dflash ? "DFlash-2(Lossless)" : "Pure-AR", temperature, reps,
-                best_agg_tps, best_per_user_tps, best_wall_ms, best_ttft_ms, best_tau, best_gen_toks, best_reused_toks);
+                best_agg_tps, best_pure_dec_tps, best_per_user_tps, best_wall_ms, best_ttft_ms, best_tau, best_gen_toks, best_reused_toks);
     if (parity_tot > 0) std::printf(" | parity=%d/%d", parity_ok, parity_tot);
     if (m.uses_paged_kv) {
       std::printf(" | paged_hit=%.1f%%(%d/%d blks)", m.paged_kv.hit_rate() * 100.0,

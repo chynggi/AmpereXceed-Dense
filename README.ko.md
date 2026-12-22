@@ -12,18 +12,37 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT" /></a>
 </p>
 
-**AmpereXceed-Dense (`axd`)**는 **NVIDIA Ampere (`sm_86` RTX 30시리즈 / A4000–A6000 및 `sm_80` A100 / CMP 170HX)** 전용 네이티브 C++20/CUDA 추론 엔진입니다.
-**공식 `FITQ 1.0` (`.fitq`)**, **`FITQ-128` / `VTQ-128` (`.gguf`)** 및 **GGML 30종 전체 포맷(표준 28종 + `MXFP4` + `GGML_NVFP4`)**을 호스트/GPU 네이티브로 지원하며, **풀-VRAM 루프라인 극한 추론**, **연속 배칭(`C=1..32`) + 무복사 Paged Radix KV · 4-bit FP4-KV 상용 서빙**, **Gemma 4 / Muse-Glimmer 네이티브 비전·Thinking·Tool Calling**, **극한 3-Way 하이브리드 오프로딩**(`Static VRAM || Async PCIe H2D DMA || Multi-NUMA AVX2 CPU`)을 동시에 달성합니다.
+**AmpereXceed-Dense (`axd`)**는 **NVIDIA Ampere** (`sm_86` RTX 30시리즈 / A4000–A6000 및 `sm_80` A100 / CMP 170HX) 전용 네이티브 C++20/CUDA 추론 엔진입니다.
 
-- **24GB GeForce RTX 3090 (`sm_86`, 풀-VRAM)**에서 NVFP4급 이상 고품질 **[`Muse-Glimmer-1.5-30B-FITQ-4.5bpw`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-FITQ-4.5bpw)** (`15.70 GiB` VRAM, 실효 `4.84 bpw`)를 구동 시:
-  - **다중 요청 연속 배칭 (`v0.7.1`, `C=1..16`, `390W` 정격 TDP)**: **100% 무손실 Batched `DFlash-2`**로 최대 **`1,305.26 tok/s` E2E / `1,929.65 tok/s` 순수 디코드** (`structured_c16`, `81.6 tok/s/user`, `parity=16/16`, `v0.7.0` 대비 **`+75.6%`**) 및 **`771.63 tok/s` E2E / `1,031.21 tok/s` 순수 디코드** (`code_c16`, **`+57.8%`**), **순수 AR `546.67 tok/s` E2E / `628.60 tok/s` 순수 디코드** (`C=1` 대비 **`14.3×`**, `parity=16/16`), **16-클라이언트 Keep-Alive SSE `383.09 tok/s`**, **4-bit `NVFP4+FWHT-32` Paged KV** `243.1 MiB`(16K 풀, INT8 대비 `-45.5%`) + 무복사 Radix 접두사 공유로 `C=8` **`716.98 tok/s`** 달성.
-  - **단일 스트림 피크 (`C=1`)**: **100% 무손실(`--no-relax`) `DFlash-2`**로 최대 **`527.56 tok/s` (영문)** / **`525.42 tok/s` (한국어)**, **순수 AR `45.54–45.62 tok/s` (실효 DRAM 루프라인 `85.9%`)**, **`4K / 16K / 32K` 순수 프리필 `2,527.2 / 2,375.8 / 2,223.2 tok/s`** (`284.5 TOP/s` FFN IMMA).
-- **24GB GeForce RTX 3090 (`sm_86`, `350 W` 정격 TDP, 풀-VRAM)**에서 **[`AX-Gemma-4-31B-it-FITQ`](https://huggingface.co/karwin7664/AX-Gemma-4-31B-it-FITQ)** (`30.70B` Dense, `60L = 50 SWA + 10 Global K==V`, `13.75 GiB`, 실효 `3.84 bpw` + `DFlash` `756 MiB`)를 구동 시:
-  - **단일 스트림 (`C=1`)**: **100% 무손실(`--no-relax`) `DFlash`**로 최대 **`336.77 tok/s` (영문)** / **`313.00 tok/s` (한국어)** (`244.27 tok/s` 한국어 코드, `213.61 tok/s` 한국어 JSON 스키마), **순수 AR `39.55–39.98 tok/s`**, **`4K / 16K / 32K` 순수 프리필 `1,418.8 / 1,219.5 / 1,013.6 tok/s`**.
-  - **다중 요청 연속 배칭 (`C=16`) 및 장문 컨텍스트**: Batched `DFlash`로 최대 **`634.50 tok/s` E2E / `872.37 tok/s` 순수 디코드** (`structured_c16`, `parity=16/16`) 및 **`339.69 tok/s` E2E / `413.79 tok/s` 순수 디코드** (`code_c16`), 순수 AR **`326.20 / 343.92 tok/s`** (`C=1` 대비 **`9.5×`**), `FP4-KV` 적용 시 24GB 풀-VRAM 단일 카드로 **`128K` 컨텍스트** 상주(`17.94 GiB` 플래너 / `~18.05 GiB` 실구동, 일반 FP16 대비 `106.85 GiB` 절감).
-- 소비자용 **12GB GeForce RTX 3060 (`sm_86`, PCIe 3.0 x16, Windows WDDM)** 단일 카드에서 **27.85B Dense 30B 모델(`Muse-Glimmer-1.5-30B`)**을 **100% 무손실(`--no-relax`) `DFlash-2`**로 최대 **`80.68 tok/s` (영문)** / **`78.76 tok/s` (한국어)**, **순수 AR `11.39–12.72 tok/s`**, **4K–32K 순수 프리필 `534.6–598.8 tok/s`** 속도로 구동합니다.
+**공식 `FITQ 1.0` (`.fitq`)**, **`FITQ-128` / `VTQ-128` (`.gguf`)**, **GGML 30종 전체 포맷(표준 28종 + `MXFP4` + `GGML_NVFP4`)**을 호스트/GPU 네이티브로 지원합니다:
 
-**빠른 이동:** [허깅페이스 FITQ 모델](#허깅페이스-fitq-멀티-모델-허브-원본--비검열) · [빠른 시작](#빠른-시작) · [RTX 3090 24GB (Muse-Glimmer)](#rtx-3090-24gb-sm_86-풀-vram-표준-벤치마크-결과) · [RTX 3090 24GB (Gemma 4 31B)](#6-gemma-4-31b-it-fitq_t3p5_t4-풀-vram-표준-벤치마크-350-w-정격-tdp) · [RTX 3060 12GB 벤치마크](#rtx-3060-12gb-sm_86-표준-벤치마크-결과) · [핵심 아키텍처](#핵심-아키텍처-및-ampere-최적화) · [프로브 · 플래너](#하드웨어-프로브-및-오프로드-플래너) · [라이선스](#라이선스)
+- **풀-VRAM 루프라인 극한 서빙**: 연속 배칭(`C=1..32`), 무복사 Paged Radix KV, 4-bit FP4-KV 상용 서빙.
+- **네이티브 멀티모달 & 에이전트**: Gemma 4 및 Muse-Glimmer 비전·Thinking·Tool Calling 기본 지원.
+- **극한 3-Way 하이브리드 오프로딩**: `Static VRAM || Async PCIe H2D DMA || Multi-NUMA AVX2 CPU` 동시 중첩.
+
+### 주요 성능 요약
+
+- **24GB GeForce RTX 3090 (`sm_86`, 풀-VRAM)** — NVFP4급 이상 고품질 [`Muse-Glimmer-1.5-30B-FITQ-4.5bpw`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-FITQ-4.5bpw) (`15.70 GiB` VRAM, 실효 `4.84 bpw`):
+  - **다중 요청 연속 배칭 (`v0.7.1`, `C=1..16`, `390W` 정격 TDP)**:
+    - **100% 무손실 Batched `DFlash-2` (`structured_c16`)**: **`1,305.26 tok/s` E2E / `1,929.65 tok/s` 순수 디코드** (`81.6 tok/s/user`, `parity=16/16`, `v0.7.0` 대비 **`+75.6%`**).
+    - **100% 무손실 Batched `DFlash-2` (`code_c16`)**: **`771.63 tok/s` E2E / `1,031.21 tok/s` 순수 디코드** (`v0.7.0` 대비 **`+57.8%`**).
+    - **순수 AR & 라이브 SSE (`C=16`)**: **`546.67 tok/s` E2E / `628.60 tok/s` 순수 디코드** (`C=1` 대비 **`14.3×`**, `parity=16/16`); 16-클라이언트 Keep-Alive SSE **`383.09 tok/s`**.
+    - **4-bit `NVFP4+FWHT-32` Paged KV**: 16K 풀 **`243.1 MiB`** (INT8 대비 `-45.5%`), 무복사 Radix 접두사 공유로 `C=8` **`716.98 tok/s`** 달성.
+  - **단일 스트림 피크 (`C=1`)**:
+    - **100% 무손실(`--no-relax`) `DFlash-2`**: 최대 **`527.56 tok/s` (영문)** / **`525.42 tok/s` (한국어)**.
+    - **순수 AR & 순수 프리필**: 순수 AR **`45.54–45.62 tok/s`** (실효 DRAM 루프라인 **`85.9%`**); **`4K / 16K / 32K`** **`2,527.2 / 2,375.8 / 2,223.2 tok/s`** (`284.5 TOP/s` FFN IMMA).
+- **24GB GeForce RTX 3090 (`sm_86`, `350 W` 정격 TDP, 풀-VRAM)** — [`AX-Gemma-4-31B-it-FITQ`](https://huggingface.co/karwin7664/AX-Gemma-4-31B-it-FITQ) (`30.70B` Dense, `60L = 50 SWA + 10 Global K==V`, `13.75 GiB`, 실효 `3.84 bpw` + `DFlash` `756 MiB`):
+  - **단일 스트림 (`C=1`)**:
+    - **100% 무손실(`--no-relax`) `DFlash`**: 최대 **`336.77 tok/s` (영문)** / **`313.00 tok/s` (한국어)** (`244.27 tok/s` 한국어 코드, `213.61 tok/s` 한국어 JSON 스키마).
+    - **순수 AR & 순수 프리필**: 순수 AR **`39.55–39.98 tok/s`**; **`4K / 16K / 32K`** **`1,418.8 / 1,219.5 / 1,013.6 tok/s`**.
+  - **다중 요청 연속 배칭 (`C=16`) 및 장문 컨텍스트**:
+    - **Batched `DFlash`**: **`634.50 tok/s` E2E / `872.37 tok/s` 순수 디코드** (`structured_c16`, `parity=16/16`) 및 **`339.69 tok/s` E2E / `413.79 tok/s` 순수 디코드** (`code_c16`).
+    - **순수 AR & `128K` FP4-KV**: 순수 AR **`326.20 / 343.92 tok/s`** (`C=1` 대비 **`9.5×`**); **`128K`** 풀-VRAM (`17.94 GiB` 플래너 / `~18.05 GiB` 실구동, 일반 FP16 대비 `106.85 GiB` 절감).
+- **12GB GeForce RTX 3060 (`sm_86`, PCIe 3.0 x16, Windows WDDM)** — **27.85B Dense 30B 모델** (`Muse-Glimmer-1.5-30B`):
+  - **100% 무손실(`--no-relax`) `DFlash-2`**: 최대 **`80.68 tok/s` (영문)** / **`78.76 tok/s` (한국어)**.
+  - **순수 AR & 순수 프리필**: 순수 AR **`11.39–12.72 tok/s`**, `4K–32K` 순수 프리필 **`534.6–598.8 tok/s`**.
+
+**빠른 이동:** [FITQ 모델](#허깅페이스-fitq-멀티-모델-허브-원본--비검열) · [빠른 시작](#빠른-시작) · [RTX 3090 (Muse-Glimmer)](#rtx-3090-24gb-sm_86-풀-vram-표준-벤치마크-결과) · [RTX 3090 (Gemma 4 31B)](#6-gemma-4-31b-it-fitq_t3p5_t4-풀-vram-표준-벤치마크-350-w-정격-tdp) · [RTX 3060 12GB](#rtx-3060-12gb-sm_86-표준-벤치마크-결과) · [아키텍처](#핵심-아키텍처-및-ampere-최적화) · [프로브 · 플래너](#하드웨어-프로브-및-오프로드-플래너) · [라이선스](#라이선스)
 
 <p align="center">
   <img src="docs/bench_sm86_rtx3090.png" alt="AmpereXceed-Dense RTX 3090 24GB 벤치마크" width="760" />
@@ -33,20 +52,41 @@
 
 ## 허깅페이스 FITQ 멀티 모델 허브 (원본 & 비검열)
 
-**Muse-Glimmer-1.5-30B**, **Gemma 4 12B / 31B**, **Qwen3-32B**, **Llama-3.3-70B-Instruct** 사전 변환 **공식 `FITQ 1.0` (`.fitq`)** 및 **`FITQ-128` (`.gguf`)** 번들이 `DFlash` / `Companion` 투기 드래프터 및 `SHA256SUMS.txt`와 함께 HuggingFace에 게시되어 있습니다. `Llama-3.3-70B` 변환본에는 `tools/fitq128/convert_hf_gemma4_fitq.py`의 **Constant-RMS Norm Absorption**이 적용되어 `37.48×` 프리놈 아웃라이어를 양자화 전 FP32 수학적 동치(FP32 반올림 오차 범위 내)로 흡수했으며 전 포맷 실기 E2E 무손실(`lossless=yes`) 검증을 마쳤습니다.
+**Muse-Glimmer-1.5-30B**, **Gemma 4 12B / 31B**, **Qwen3-32B**, **Llama-3.3-70B-Instruct** 사전 변환 **공식 `FITQ 1.0` (`.fitq`)** 및 **`FITQ-128` (`.gguf`)** 번들이 HuggingFace에 게시되어 있습니다.
 
-| 모델군 | 변형 | 허깅페이스 저장소 | 양자화 티어 및 번들 드래프터 | 권장 Ampere GPU 및 실기 E2E 검증 |
+- **포함 구성**: `DFlash` / `Companion` 투기 드래프터와 `SHA256SUMS.txt`가 번들되어 있으며, 전 모델군 실기 E2E 무손실(`lossless=yes`) 검증을 마쳤습니다.
+- **`Llama-3.3-70B` 아웃라이어 흡수**: `tools/fitq128/convert_hf_gemma4_fitq.py`의 **Constant-RMS Norm Absorption**을 적용했습니다.
+  - 양자화 전 FP32 수학적 동치(FP32 반올림 오차 범위 내)로 `37.48×` 프리놈 아웃라이어를 흡수했습니다.
+
+| 모델군 | 변형 | 허깅페이스 저장소 | 양자화 티어 및 드래프터 | 권장 Ampere GPU |
 | :--- | :--- | :--- | :--- | :--- |
-| **Muse-Glimmer-1.5-30B** | 공식 `FITQ 1.0` (원본 · 4종) | [`4.5bpw`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-FITQ-4.5bpw) · [`5.5bpw`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-FITQ-5.5bpw) · [`3.5bpw`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-FITQ-3.5bpw) · [`16G-32k`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-FITQ-16G-32k) | `16G-32k` `11.08 GiB` · `3.5bpw` `12.77 GiB` · `4.5bpw` `15.70 GiB` · `5.5bpw` `18.63 GiB` + `DFlash-2 VTQ_T4` `1.49 GB` | **1× RTX 3090 24GB** 풀-VRAM(`4.5bpw`): **`527.6 tok/s`** EN / **`525.4 tok/s`** KO (`lossless=yes`), **`45.62 tok/s`** AR, **`2,527 / 2,223 tok/s`** 4K / 32K 프리필 |
-| **Muse-Glimmer-1.5-30B** | 공식 `FITQ 1.0` (무검열 · 4종) | [`4.5bpw`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-Uncensored-FITQ-4.5bpw) · [`5.5bpw`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-Uncensored-FITQ-5.5bpw) · [`3.5bpw`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-Uncensored-FITQ-3.5bpw) · [`16G-32k`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-Uncensored-FITQ-16G-32k) | `16G-32k` `11.08 GiB` (`13.83 GB`) · `3.5bpw` `12.77 GiB` (`15.63 GB`) · `4.5bpw` `15.70 GiB` (`18.78 GB`) · `5.5bpw` `18.63 GiB` (`21.93 GB`) | **1× RTX 3090 24GB / 16GB / RTX 3060 12GB** (`OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored`, `apache-2.0`, 1,645/1,645 텐서 `fitq verify` 통과) |
-| **Gemma 4 12B** | 공식 원본 | [`karwin7664/AX-Gemma-4-12B-it-FITQ`](https://huggingface.co/karwin7664/AX-Gemma-4-12B-it-FITQ) | `FITQ_T4` `5.73 GiB` · `FITQ_T5` `7.12 GiB` + `DFlash` `358 MiB` | **1× RTX 3060 12GB / 3090 24GB** 풀-VRAM + DFlash (`lossless=yes` 검증) |
-| **Gemma 4 12B** | 비검열 (Heretic) | [`karwin7664/AX-Gemma-4-12B-it-Uncensored-FITQ`](https://huggingface.co/karwin7664/AX-Gemma-4-12B-it-Uncensored-FITQ) | `FITQ_T4` `5.73 GiB` · `FITQ_T5` `7.12 GiB` + `DFlash` `358 MiB` | **1× RTX 3060 12GB / 3090 24GB** 풀-VRAM + DFlash (`lossless=yes` 검증) |
-| **Gemma 4 31B** | 공식 원본 | [`karwin7664/AX-Gemma-4-31B-it-FITQ`](https://huggingface.co/karwin7664/AX-Gemma-4-31B-it-FITQ) | `FITQ_T3` `12.05 GiB` · `FITQ_T3P5_T4` `13.75 GiB` + `DFlash` `756 MiB` | **1× RTX 3090 24GB** 풀-VRAM(`FITQ_T3P5_T4`, `350W`): **`336.8 tok/s`** EN / **`313.0 tok/s`** KO (`lossless=yes`), **`39.98 tok/s`** AR, **`1,419 / 1,014 tok/s`** 4K / 32K 프리필, **`634.5 E2E / 872.4 dec`** @ `C=16`, 최대 **`128K`** FP4-KV |
-| **Gemma 4 31B** | 비검열 (Heretic) | [`karwin7664/AX-Gemma-4-31B-it-Uncensored-FITQ`](https://huggingface.co/karwin7664/AX-Gemma-4-31B-it-Uncensored-FITQ) | `FITQ_T3` `12.05 GiB` · `FITQ_T3P5_T4` `13.75 GiB` + `DFlash` `756 MiB` | **1× RTX 3090 24GB** 풀-VRAM(동일 `13.75 GiB` / `128K` FP4-KV 구성) 또는 **RTX 3060 12GB** 3-Way 하이브리드 (`lossless=yes` 검증) |
-| **Qwen3-32B** | 공식 원본 | [`karwin7664/AX-Qwen3-32B-FITQ`](https://huggingface.co/karwin7664/AX-Qwen3-32B-FITQ) | `FITQ_T3` `12.46 GiB` · `FITQ_T3P5_T4` `14.28 GiB` + `DFlash` `1.23 GiB` + `0.6B` `299 MiB` | **1× RTX 3090 24GB** 풀-VRAM / **RTX 3060 12GB** 하이브리드 (`FITQ_T3P5_T4` EN Code `139.85`, `FITQ_T3` `110.51 tok/s` V100 검증) |
-| **Qwen3-32B** | 비검열 (Abliterated) | [`karwin7664/AX-Qwen3-32B-Uncensored-FITQ`](https://huggingface.co/karwin7664/AX-Qwen3-32B-Uncensored-FITQ) | `FITQ_T3` `12.46 GiB` · `FITQ_T3P5_T4` `14.28 GiB` + `DFlash` `1.23 GiB` + `0.6B` `299 MiB` | **1× RTX 3090 24GB** 풀-VRAM / **RTX 3060 12GB** 하이브리드 (`FITQ_T3` EN Code `112.14 tok/s`, `E[τ]=7.50` V100 검증) |
-| **Llama-3.3-70B** | 공식 원본 | [`karwin7664/AX-Llama-3.3-70B-Instruct-FITQ`](https://huggingface.co/karwin7664/AX-Llama-3.3-70B-Instruct-FITQ) | `FITQ_T3` `26.63 GiB` · `FITQ_T3P5_T4` `30.61 GiB` + `Llama-3.2-1B` `615 MiB` | **A6000 48GB / A100 80GB** 풀-VRAM 또는 **RTX 3090 24GB** 3-Way 하이브리드 (`FITQ_T3` EN Code **`37.16 tok/s`**, `E[τ]=5.50`, KO Prose `21.46 tok/s` V100 32GB 검증) |
-| **Llama-3.3-70B** | 비검열 (Abliterated) | [`karwin7664/AX-Llama-3.3-70B-Instruct-Uncensored-FITQ`](https://huggingface.co/karwin7664/AX-Llama-3.3-70B-Instruct-Uncensored-FITQ) | `FITQ_T3` `26.63 GiB` · `FITQ_T3P5_T4` `30.61 GiB` + `Llama-3.2-1B` `615 MiB` | **A6000 48GB / A100 80GB** 풀-VRAM 또는 **RTX 3090 24GB** 3-Way 하이브리드 (`FITQ_T3` EN Code **`28.33 tok/s`**, `E[τ]=4.40`, KO Prose `24.42 tok/s` V100 32GB 검증) |
+| **Muse-Glimmer-1.5-30B** | 공식 `FITQ 1.0` (원본 · 4종) | [`4.5bpw`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-FITQ-4.5bpw) · [`5.5bpw`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-FITQ-5.5bpw) · [`3.5bpw`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-FITQ-3.5bpw) · [`16G-32k`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-FITQ-16G-32k) | `11.08 / 12.77 / 15.70 / 18.63 GiB` + `DFlash-2 VTQ_T4` `1.49 GB` | **1× RTX 3090 24GB** 풀-VRAM (`4.5bpw`: **`527.6`** EN / **`525.4 tok/s`** KO) |
+| **Muse-Glimmer-1.5-30B** | 공식 `FITQ 1.0` (무검열 · 4종) | [`4.5bpw`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-Uncensored-FITQ-4.5bpw) · [`5.5bpw`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-Uncensored-FITQ-5.5bpw) · [`3.5bpw`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-Uncensored-FITQ-3.5bpw) · [`16G-32k`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-Uncensored-FITQ-16G-32k) | `16G-32k` `11.08` · `3.5bpw` `12.77` · `4.5bpw` `15.70` · `5.5bpw` `18.63 GiB` | **1× RTX 3090 24GB / 16GB / RTX 3060 12GB** (`fitq verify` 통과) |
+| **Gemma 4 12B** | 공식 원본 | [`karwin7664/AX-Gemma-4-12B-it-FITQ`](https://huggingface.co/karwin7664/AX-Gemma-4-12B-it-FITQ) | `FITQ_T4` `5.73 GiB` · `FITQ_T5` `7.12 GiB` + `DFlash` `358 MiB` | **1× RTX 3060 12GB / 3090 24GB** 풀-VRAM + DFlash (`lossless=yes`) |
+| **Gemma 4 12B** | 비검열 (Heretic) | [`karwin7664/AX-Gemma-4-12B-it-Uncensored-FITQ`](https://huggingface.co/karwin7664/AX-Gemma-4-12B-it-Uncensored-FITQ) | `FITQ_T4` `5.73 GiB` · `FITQ_T5` `7.12 GiB` + `DFlash` `358 MiB` | **1× RTX 3060 12GB / 3090 24GB** 풀-VRAM + DFlash (`lossless=yes`) |
+| **Gemma 4 31B** | 공식 원본 | [`karwin7664/AX-Gemma-4-31B-it-FITQ`](https://huggingface.co/karwin7664/AX-Gemma-4-31B-it-FITQ) | `FITQ_T3` `12.05 GiB` · `FITQ_T3P5_T4` `13.75 GiB` + `DFlash` `756 MiB` | **1× RTX 3090 24GB** 풀-VRAM (`336.8` EN / `313.0 tok/s` KO, `128K` FP4-KV) |
+| **Gemma 4 31B** | 비검열 (Heretic) | [`karwin7664/AX-Gemma-4-31B-it-Uncensored-FITQ`](https://huggingface.co/karwin7664/AX-Gemma-4-31B-it-Uncensored-FITQ) | `FITQ_T3` `12.05 GiB` · `FITQ_T3P5_T4` `13.75 GiB` + `DFlash` `756 MiB` | **1× RTX 3090 24GB** 풀-VRAM / **RTX 3060 12GB** 3-Way 하이브리드 |
+| **Qwen3-32B** | 공식 원본 | [`karwin7664/AX-Qwen3-32B-FITQ`](https://huggingface.co/karwin7664/AX-Qwen3-32B-FITQ) | `FITQ_T3` `12.46` · `FITQ_T3P5_T4` `14.28 GiB` + `DFlash` `1.23 GiB` + `0.6B` `299 MiB` | **1× RTX 3090 24GB** 풀-VRAM / **RTX 3060 12GB** 하이브리드 |
+| **Qwen3-32B** | 비검열 (Abliterated) | [`karwin7664/AX-Qwen3-32B-Uncensored-FITQ`](https://huggingface.co/karwin7664/AX-Qwen3-32B-Uncensored-FITQ) | `FITQ_T3` `12.46` · `FITQ_T3P5_T4` `14.28 GiB` + `DFlash` `1.23 GiB` + `0.6B` `299 MiB` | **1× RTX 3090 24GB** 풀-VRAM / **RTX 3060 12GB** 하이브리드 |
+| **Llama-3.3-70B** | 공식 원본 | [`karwin7664/AX-Llama-3.3-70B-Instruct-FITQ`](https://huggingface.co/karwin7664/AX-Llama-3.3-70B-Instruct-FITQ) | `FITQ_T3` `26.63 GiB` · `FITQ_T3P5_T4` `30.61 GiB` + `Llama-3.2-1B` `615 MiB` | **A6000 48GB / A100 80GB** 풀-VRAM / **RTX 3090 24GB** 3-Way 하이브리드 |
+| **Llama-3.3-70B** | 비검열 (Abliterated) | [`karwin7664/AX-Llama-3.3-70B-Instruct-Uncensored-FITQ`](https://huggingface.co/karwin7664/AX-Llama-3.3-70B-Instruct-Uncensored-FITQ) | `FITQ_T3` `26.63 GiB` · `FITQ_T3P5_T4` `30.61 GiB` + `Llama-3.2-1B` `615 MiB` | **A6000 48GB / A100 80GB** 풀-VRAM / **RTX 3090 24GB** 3-Way 하이브리드 |
+
+#### 실기 E2E 검증 및 번들 참고
+
+- **Muse-Glimmer 원본 (`4.5bpw`, RTX 3090 24GB)**: **`527.6 tok/s`** EN / **`525.4 tok/s`** KO (`lossless=yes`), **`45.62 tok/s`** AR, **`2,527 / 2,223 tok/s`** 4K / 32K 프리필.
+  - 티어별 VRAM 용량: `16G-32k` `11.08 GiB` · `3.5bpw` `12.77 GiB` · `4.5bpw` `15.70 GiB` · `5.5bpw` `18.63 GiB`.
+- **Muse-Glimmer 무검열**: `OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored` 기반 (`apache-2.0`, `1,645/1,645` 텐서 `fitq verify` 통과).
+  - 티어별 파일 용량: `16G-32k` `11.08 GiB` (`13.83 GB`) · `3.5bpw` `12.77 GiB` (`15.63 GB`) · `4.5bpw` `15.70 GiB` (`18.78 GB`) · `5.5bpw` `18.63 GiB` (`21.93 GB`).
+- **Gemma 4 12B (원본 & 비검열)**: RTX 3060 12GB / RTX 3090 24GB 풀-VRAM + `DFlash` 실기 E2E 무손실(`lossless=yes`) 검증 완료.
+- **Gemma 4 31B (`FITQ_T3P5_T4`, `350W` RTX 3090 24GB)**:
+  - 원본: **`336.8 tok/s`** EN / **`313.0 tok/s`** KO (`lossless=yes`), **`39.98 tok/s`** AR, **`1,419 / 1,014 tok/s`** 4K / 32K 프리필, **`634.5 E2E / 872.4 dec`** @ `C=16`, 최대 **`128K`** FP4-KV.
+  - 비검열 (Heretic): RTX 3090 24GB 동일 `13.75 GiB` / `128K` FP4-KV 구성 또는 RTX 3060 12GB 3-Way 하이브리드 (`lossless=yes` 검증).
+- **Qwen3-32B (V100 실기 E2E 검증)**:
+  - 원본: `FITQ_T3P5_T4` EN Code **`139.85 tok/s`**, `FITQ_T3` **`110.51 tok/s`**.
+  - 비검열: `FITQ_T3` EN Code **`112.14 tok/s`** (`E[τ]=7.50`).
+- **Llama-3.3-70B (V100 32GB 실기 E2E 검증)**:
+  - 원본: `FITQ_T3` EN Code **`37.16 tok/s`** (`E[τ]=5.50`), KO Prose **`21.46 tok/s`**.
+  - 비검열: `FITQ_T3` EN Code **`28.33 tok/s`** (`E[τ]=4.40`), KO Prose **`24.42 tok/s`**.
 
 ---
 
@@ -82,7 +122,7 @@ cmake --build build-cuda --parallel 8
 
 ### 2. 모델 준비 (`.fitq` 또는 `.gguf`)
 
-- **방법 A — 공식 `FITQ 1.0` (`.fitq`)**: [`Morrowmake/fitq`](https://github.com/Morrowmake/fitq) 또는 [`wjsghk7664/fitq-Volta`](https://github.com/wjsghk7664/fitq-Volta)(`--single-node`)로 HuggingFace 원본을 양자화해 `./models/muse_glimmer_fitq/model.fitq`에 준비합니다.
+- **방법 A — 공식 `FITQ 1.0` (`.fitq`)**: [`Morrowmake/fitq`](https://github.com/Morrowmake/fitq) 또는 [`wjsghk7664/fitq-Volta`](https://github.com/wjsghk7664/fitq-Volta) (`--single-node`)로 HuggingFace 원본을 `./models/muse_glimmer_fitq/model.fitq`로 양자화합니다.
 - **방법 B — `FITQ-128` (`.gguf`)**: 내장 GPU 변환 스크립트로 HuggingFace safetensors에서 직접 변환합니다.
 
 ```bash
@@ -118,13 +158,15 @@ python3 tools/fitq128/convert_hf_dflash_fitq.py \
   --prefill-only 4096 --prefill-only 16384 --prefill-only 32768 \
   --reps 3 --device 0
 
-# 4. 상용 OpenAI HTTP/1.1 Keep-Alive + SSE 서버 (연속 배칭, Paged Radix KV, FP4-KV, LoRA, 멀티 GPU)
+# 4. 상용 OpenAI HTTP/1.1 Keep-Alive + SSE 서버
+#    (연속 배칭, Paged Radix KV, FP4-KV, LoRA, 멀티 GPU)
 ./build-cuda/axd serve \
   --model ./models/muse_glimmer_fitq/model.fitq \
   --drafter ./models/muse_glimmer_1_5_30b_dflash2_vtq_t4.gguf \
   --max-slots 16 --paged-kv-tokens 16384 --kv-mode int8 \
   --host 127.0.0.1 --port 8080 --ctx 8192 --no-relax --device 0
-  # 옵션: --kv-mode fp4 | --devices 0,1 | --lora adapter.gguf:0.8 | --mmproj gemma4_mmproj.gguf --vision-tokens 280 | --allow-remote-images
+  # 옵션: --kv-mode fp4 | --devices 0,1 | --lora adapter.gguf:0.8
+  #       --mmproj gemma4_mmproj.gguf --vision-tokens 280 | --allow-remote-images
 
 # 5. 다중 요청 연속 배칭 벤치마크 (sparkDash C=1..16, Best-of-3, 비트 일치 검증)
 ./build-cuda/axd bench-serve \
@@ -141,21 +183,25 @@ python3 tools/fitq128/convert_hf_dflash_fitq.py \
   --ctx 8192 --device 0
 ```
 
-> `FITQ-128` `.gguf` 백엔드 실행 시 `--model ./models/muse_glimmer_1_5_30b_fitq_t3p5_t4.gguf`로 동일하게 실행할 수 있습니다. 표준 `sparkDash` EN / KO 프롬프트는 [`AmpereXceed`](https://github.com/wjsghk7664/AmpereXceed/tree/main/benchmarks/prompts/qwen4_35b) 저장소에 포함되어 있습니다.
+- `FITQ-128` `.gguf` 백엔드 실행 시 `--model ./models/muse_glimmer_1_5_30b_fitq_t3p5_t4.gguf`로 동일하게 실행할 수 있습니다.
+- 표준 `sparkDash` EN / KO 프롬프트는 [`AmpereXceed`](https://github.com/wjsghk7664/AmpereXceed/tree/main/benchmarks/prompts/qwen4_35b) 저장소에 포함되어 있습니다.
 
 ---
 
 ## RTX 3090 24GB (`sm_86`) 풀-VRAM 표준 벤치마크 결과
 
-정격 TDP **RTX 3090 24GB** (`sm_86`, 82 SMs, Linux TCC, `GDDR 836–839 GB/s`)에서 표준 **`sparkDash` EN** 및 **`sparkDash-KO`** 세트로 실측했습니다(**Best-of-3**, `--reps 3`, `--no-relax` 100% 무손실, 디코드 `--ctx 8192`, 순수 프리필 `axd vx-prefill --ctx 32832`).
+정격 TDP **RTX 3090 24GB** (`sm_86`, 82 SMs, Linux TCC, `GDDR 836–839 GB/s`)에서 표준 **`sparkDash` EN** 및 **`sparkDash-KO`** 세트로 실측했습니다.
 
-- **대상 모델**: [`karwin7664/Muse-Glimmer-1.5-30B-FITQ-4.5bpw`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-FITQ-4.5bpw) (`27.85B` Dense, `52L`, `H=6656`, `FFN=19968`, `Attn=t5/t6`, `FFN=t4/t5`, `Head=plain8`, 실효 `4.84 bpw`, 활성 VRAM `15.70 GiB` — **100% 풀-VRAM 상주**).
+- **측정 조건**: **Best-of-3** (`--reps 3`), `--no-relax` 100% 무손실, 디코드 `--ctx 8192`, `4K / 16K / 32K` 순수 프리필 `axd vx-prefill --ctx 32832`.
+- **대상 모델**: [`karwin7664/Muse-Glimmer-1.5-30B-FITQ-4.5bpw`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-FITQ-4.5bpw) (`27.85B` Dense, `52L`, `H=6656`, `FFN=19968`, 실효 `4.84 bpw`, 활성 VRAM `15.70 GiB` — **100% 풀-VRAM 상주**).
+  - **양자화 구성**: `Attn=t5/t6`, `FFN=t4/t5`, `Head=plain8`.
 - **투기 드래프터**: `muse_glimmer_1_5_30b_dflash2_vtq_t4.gguf` (`5L`, `B=16`, `1.49 GB` VRAM 상주 `VTQ_T4`).
-- **TDP 표기**: `r4.1`–`r6`은 정격 `350 W` RTX 3090(`GDDR 836.2 GB/s`), 최종 `r8`은 정격 `390 W` AIB RTX 3090(`GDDR 838.9 GB/s`)에서 측정되었습니다.
+- **TDP 표기**: `r4.1`–`r6`은 정격 `350 W` RTX 3090 (`GDDR 836.2 GB/s`), 최종 `r8`은 정격 `390 W` AIB RTX 3090 (`GDDR 838.9 GB/s`)에서 측정되었습니다.
 
 ### 1. 순수 프리필 (`axd vx-prefill`, `4K / 16K / 32K`, Best-of-3)
 
-`M=512` FFN에서 **`284.5 TOP/s` (RTX 3090 INT8 Tensor Core 물리 상한 ~100%)**를 유지하며, 48 KiB 이중 버퍼 `FlashPrefill` + `exp2f` + `sm_86` 풀레이트 `mma.f16.f16`으로 `32K`에서도 **`88.0%`** 처리량을 유지합니다.
+- `M=512` FFN에서 **`284.5 TOP/s`** (RTX 3090 INT8 Tensor Core 물리 상한 ~100%)를 유지합니다.
+- 48 KiB 이중 버퍼 `FlashPrefill` + `exp2f` + `sm_86` 풀레이트 `mma.f16.f16`으로 `32K`에서도 **`88.0%`** 처리량을 유지합니다.
 
 | 입력 길이 | `r4.1` (`350W`) | `r6` (`350W`) | **최종 `r8` (`390W`)** | `r8` 소요 시간 | `r6` / `r4.1` 대비 |
 | :--- | ---: | ---: | ---: | ---: | ---: |
@@ -196,7 +242,9 @@ python3 tools/fitq128/convert_hf_dflash_fitq.py \
   <img src="docs/bench_sm86_rtx3090_batch.png" alt="AmpereXceed-Dense v0.7.1 RTX 3090 다중 요청 연속 배칭 및 FP4-KV 벤치마크" width="760" />
 </p>
 
-정격 **`390 W` RTX 3090 24GB** (`sm_86`, Linux TCC, `GDDR 837.5 GB/s`, `15.37–17.77 GiB` 100% 풀-VRAM)에서 공식 **`sparkDash` `structured_c16.json` 및 `code_c16.json`**으로 `axd bench-serve --max-slots 16 --paged-kv-tokens 16384 --ctx 4096 --max-tokens 256 --no-relax --reps 3` 조건으로 실측했습니다. **종단간 집계(`E2E`, 배치 프리필 포함)**와 **순수 디코드(`Pure Dec`, 정상상태 디코드 구간)**를 함께 표기합니다.
+- **측정 환경**: 정격 **`390 W` RTX 3090 24GB** (`sm_86`, Linux TCC, `GDDR 837.5 GB/s`, `15.37–17.77 GiB` 100% 풀-VRAM).
+- **실행 조건**: `axd bench-serve --max-slots 16 --paged-kv-tokens 16384 --ctx 4096 --max-tokens 256 --no-relax --reps 3` · 공식 **`sparkDash` `structured_c16.json` 및 `code_c16.json`**.
+- **표기 기준**: **종단간 집계(`E2E`, 배치 프리필 포함)**와 **순수 디코드(`Pure Dec`, 정상상태 디코드 구간)**를 함께 표기합니다.
 
 #### 4a. `sparkDash` `structured_c16` & `code_c16` — 순수 AR vs 100% 무손실 Batched `DFlash-2` (`INT8 Paged+Radix KV`, `445.8 MiB`)
 
@@ -211,14 +259,24 @@ python3 tools/fitq128/convert_hf_dflash_fitq.py \
 | **`code_c16`** | **`C=8`** | `301.92 / 330.06 tok/s` | **`725.68 / 923.96 tok/s`** (`90.7/u`) | `9.86` | **`685.11 / 878.83 tok/s`** | `9.96` | 100% |
 | **`code_c16`** | **`C=16`** | **`487.81 / 573.98 tok/s`** (**`13.0×`** 디코드) | **`771.63 / 1,031.21 tok/s`** (`48.2/u`) | `9.83` | **`758.69 / 995.16 tok/s`** (`47.4/u`) | `9.56` | 100% |
 
-> **Ampere 고동시성 스케일링 전면 최적화 (`v0.7.1`, `C=16` E2E `+75.6%` / 순수 디코드 `2.6×`)**:
-> 1. **`2×4` 워프 타일 `128×128×64` FITQ IMMA + SM-Wave Split-K**: 기존 `8×1` `K=32` 커널을 XOR-스위즐 더블버퍼 SMEM `sm.a[2][128][64]` + `cp.async` `sm.b[2][128][64]` 구조로 교체해 단일 `__syncthreads()`당 32 IMMA와 FITQ 디코드를 완전 중첩(B-SMEM 트래픽 4배 절감, 배리어 2배 절감, 레지스터 스필 `0 B`)하고 `K >= 12288`(`FFN Down`)용 SM-wave Split-K를 적용해 `M=256` 타깃 디코드를 **`102.6 ms`**(`attn 24.7 ms`, `vram_ffn 72.5 ms`, `head 3.3 ms`)까지 단축했습니다.
-> 2. **배치 프리필(`k_flash_batch_prefill_m16n8k16_d128_sm86`) + `max_batch=1024` + 안티-스태거 버스트 병합**: 다중 슬롯 프리필을 1~3회 텐서코어 패스로 압축하고 `C=16` 전 슬롯을 100% 락스텝(`avg_C=16.00`)으로 디코드에 진입시켜 프리필 지연을 약 2배 단축했습니다.
-> 3. **네이티브 Ampere `VTQ_T4` `64×64` IMMA + 퓨즈드 Plain8 LM-Argmax + 비동기 탭 중첩**: 드래프터 스칼라 `dp4a` 병목, 202K 어휘 `d_logits` 글로벌 메모리 트래픽(`head 2.8–3.3 ms` @ `M=64..256`), 타깃 탭→드래프터 동기화 대기(`C=4` 드래프트 `13.5 → 9.8 ms/rnd`)를 전면 제거했습니다.
+**Ampere 고동시성 스케일링 전면 최적화 (`v0.7.1`, `C=16` E2E `+75.6%` / 순수 디코드 `2.6×`)**:
+
+- **`2×4` 워프 타일 `128×128×64` FITQ IMMA + SM-Wave Split-K**:
+  - 기존 `8×1` `K=32` 커널을 XOR-스위즐 더블버퍼 SMEM `sm.a[2][128][64]` + `cp.async` `sm.b[2][128][64]` 구조로 교체했습니다.
+  - 단일 `__syncthreads()`당 32 IMMA와 FITQ 디코드를 완전 중첩합니다(B-SMEM 트래픽 4배 절감, 배리어 2배 절감, 레지스터 스필 `0 B`).
+  - `K >= 12288`(`FFN Down`)용 SM-wave Split-K를 적용해 `M=256` 타깃 디코드를 **`102.6 ms`**(`attn 24.7 ms`, `vram_ffn 72.5 ms`, `head 3.3 ms`)까지 단축했습니다.
+- **배치 프리필 + `max_batch=1024` + 안티-스태거 버스트 병합**:
+  - `k_flash_batch_prefill_m16n8k16_d128_sm86`으로 다중 슬롯 프리필을 1~3회 텐서코어 패스로 압축합니다.
+  - `C=16` 전 슬롯을 100% 락스텝(`avg_C=16.00`)으로 디코드에 진입시켜 프리필 지연을 약 2배 단축했습니다.
+- **네이티브 Ampere `VTQ_T4` `64×64` IMMA + 퓨즈드 Plain8 LM-Argmax + 비동기 탭 중첩**:
+  - 드래프터 스칼라 `dp4a` 병목과 202K 어휘 `d_logits` 글로벌 메모리 트래픽(`head 2.8–3.3 ms` @ `M=64..256`)을 전면 제거했습니다.
+  - 타깃 탭→드래프터 동기화 대기를 제거해 `C=4` 드래프트를 `13.5 → 9.8 ms/rnd`로 단축했습니다.
 
 #### 4b. 4-bit `NVFP4-E2M1 + FWHT-32` KV 캐시 (`--kv-mode fp4`) + 무복사 Radix 접두사 공유
 
-`code_c16.json`에 `--kv-mode fp4 --paged-kv-tokens 16384 --shared-prefix-repeats 4`를 적용하면 16슬롯 KV 풀 VRAM이 **`243.1 MiB`**로 감소(**INT8 `445.8 MiB` 대비 `-45.5%`**, **일반 FP16 `3.25 GiB` 대비 `-92.7%`**)하며, 무복사 Radix 접두사 공유로 `C=16` 접두사 **`4,352 tok`**를 무복사 재사용(`50.9–58.0%` 적중률, `v0.7.0` 대비 `C=8` **`+55.3%`**, `C=16` **`+42.8%`**)합니다.
+- **실행 조건**: `code_c16.json`에 `--kv-mode fp4 --paged-kv-tokens 16384 --shared-prefix-repeats 4` 적용.
+- **KV 메모리 절감**: 16슬롯 KV 풀 VRAM이 **`243.1 MiB`**로 감소(**INT8 `445.8 MiB` 대비 `-45.5%`**, **일반 FP16 `3.25 GiB` 대비 `-92.7%`**).
+- **접두사 재사용 효과**: `C=16` 접두사 **`4,352 tok`**를 무복사 재사용(`50.9–58.0%` 적중률, `v0.7.0` 대비 `C=8` **`+55.3%`**, `C=16` **`+42.8%`**).
 
 | 동시성 | `FP4-KV` 순수 AR (`T=0.0`, E2E / 순수 디코드) | `FP4-KV` Batched `DFlash-2` (`T=0.0`, E2E / 순수 디코드) | `E[τ]` (`DFlash-2`) | 요청당 분할 프리필 | 재사용 접두사 토큰 | Paged Radix 적중률 |
 | :---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -226,14 +284,23 @@ python3 tools/fitq128/convert_hf_dflash_fitq.py \
 | **`C=8`** | `244.32 / 245.13 tok/s` | **`716.98 / 730.24 tok/s`** (`89.6/u`) | `11.61` | **`6.9 ms`** | `2,176 tok` | `48.8–51.1%` |
 | **`C=16`** | `410.94 / 413.36 tok/s` | **`655.04 / 662.86 tok/s`** (`40.9/u`) | `10.23` | **`5.3 ms`** | **`4,352 tok`** | `50.9–52.2%` |
 
-> **라이브 `axd serve` v0.7.1 상용 기능 E2E 검증 (`10/10 PASS`, RTX 3090 24GB)**: 단일 **HTTP/1.1 Keep-Alive** 소켓 재사용으로 `/health`, `/v1/models`, `/tokenize`+`/detokenize` 왕복, `/v1/embeddings` (`batch=2`, `dim=6656`, L2 norm `1.00000`), `/v1/chat/completions` (`n=2`, `logprobs=true`, `top_logprobs=5`), `/v1/completions` (다중 프롬프트 및 토큰 ID 배열), 강제 문법 제약 Tool Calling + `response_format` 공존(`{"city":"Seoul","unit":"celsius"}`), `/slots` (`16`슬롯), `/metrics` (Prometheus), **16-클라이언트 동시 Keep-Alive SSE (`383.09 tok/s` 종단간 HTTP SSE, `v0.7.0` 대비 `+36.9%`)** 및 **클라이언트 연결 끊김 즉시 취소**(`axd_requests_cancelled_total=1`, `active_slots=0`)를 실기 검증했습니다.
+**라이브 `axd serve` v0.7.1 상용 기능 E2E 검증 (`10/10 PASS`, RTX 3090 24GB)**:
+
+- **단일 HTTP/1.1 Keep-Alive 핵심**: `/health`, `/v1/models`, `/tokenize`+`/detokenize` 왕복, `/slots` (`16`슬롯), `/metrics` (Prometheus).
+- **OpenAI API 커버리지**: `/v1/embeddings` (`batch=2`, `dim=6656`, L2 norm `1.00000`) 및 `/v1/chat/completions` (`n=2`, `logprobs=true`, `top_logprobs=5`).
+  - `/v1/completions` 다중 프롬프트 및 토큰 ID 배열도 실기 검증했습니다.
+- **Tool Calling & 스키마 공존**: 강제 문법 제약 Tool Calling + `response_format` 공존(`{"city":"Seoul","unit":"celsius"}`).
+- **동시 SSE & 즉시 취소**: **16-클라이언트 동시 Keep-Alive SSE (`383.09 tok/s` 종단간 HTTP SSE, `v0.7.0` 대비 `+36.9%`)**.
+  - 클라이언트 연결 끊김 즉시 취소 검증 완료(`axd_requests_cancelled_total=1`, `active_slots=0`).
 
 ### 5. 24GB 풀-VRAM 배치 및 최대 KV 캐시 용량 (`Muse-Glimmer 30B 4.5bpw`)
 
-52레이어 중 **39개 SWA 레이어(`W=2048`)를 링 버퍼(`~52 MiB` INT8 / `~29 MiB` FP4 고정)**로 묶고 **13개 Global 레이어만 INT8 (`6.60 KiB/tok`) 또는 4-bit `NVFP4+FWHT-32` (`3.66 KiB/tok`)**로 할당해 일반 FP16 대비 최대 **7.7배(INT8)** 또는 **13.9배(FP4)** 절감(`52.00 GiB → 6.75 GiB` INT8 / **`3.74 GiB` FP4** @ 1M)합니다. `DFlash-2` 드래프터 5레이어도 전부 SWA(`W=2048`)이므로 문맥 길이가 늘어도 드래프터 VRAM은 **`1.57 GiB` (`1,605.7 MiB`) 고정**입니다.
-
-- **고정 VRAM 점유**: **`14.81 GiB`** (Pure AR: 가중치 `14.45 GiB` + 워크스페이스 `0.36 GiB`) / **`16.38 GiB`** (`DFlash-2` 포함)
-- **KV 캐시 여유 용량**: Linux (`23.05 GiB` 가용) **`8.24 GiB`** (Pure AR) / **`6.67 GiB`** (`DFlash-2` ON) · Windows WDDM (`~22.1 GiB` 가용) **`7.29 GiB` / `5.72 GiB`**
+- **하이브리드 KV 배치**: 52레이어 중 **39개 SWA 레이어(`W=2048`)** 링 버퍼(`~52 MiB` INT8 / `~29 MiB` FP4 고정).
+  - **13개 Global 레이어**: INT8 (`6.60 KiB/tok`) 또는 4-bit `NVFP4+FWHT-32` (`3.66 KiB/tok`).
+- **일반 FP16 대비 절감**: 최대 **7.7배(INT8)** 또는 **13.9배(FP4)** 절감(`52.00 GiB → 6.75 GiB` INT8 / **`3.74 GiB` FP4** @ 1M).
+- **고정 드래프터 점유**: `DFlash-2` 5레이어도 전부 SWA(`W=2048`)이므로 문맥 길이와 무관하게 **`1.57 GiB` (`1,605.7 MiB`) 고정**입니다.
+- **고정 VRAM 점유**: **`14.81 GiB`** (Pure AR: 가중치 `14.45 GiB` + 워크스페이스 `0.36 GiB`) / **`16.38 GiB`** (`DFlash-2` 포함).
+- **KV 캐시 여유 용량**: Linux (`23.05 GiB` 가용) **`8.24 GiB`** (Pure AR) / **`6.67 GiB`** (`DFlash-2` ON) · Windows WDDM (`~22.1 GiB` 가용) **`7.29 GiB` / `5.72 GiB`**.
 
 | 문맥 길이 (`ctx`) | **FP4 KV (`--kv-mode fp4`)** | INT8 KV (`axd` 기본) | FP16 SWA KV | 일반 FP16 KV | `DFlash-2` 총합 (INT8 / FP4) | 24GB 풀-VRAM 여유 |
 | :--- | ---: | ---: | ---: | ---: | ---: | :---: |
@@ -244,13 +311,16 @@ python3 tools/fitq128/convert_hf_dflash_fitq.py \
 | **`512K`** (`524,288`) | **`1.89 GiB`** | `3.40 GiB` | `6.60 GiB` | ~~`26.00 GiB`~~ | `19.78 / 18.27 GiB` | **Win/Linux 여유** |
 | **`1M`** (`1,048,576`) | **`3.74 GiB`** | `6.75 GiB` | `13.10 GiB` | ~~`52.00 GiB`~~ | **`20.12 GiB` (FP4 + DFlash-2!)** | **Win/Linux 1M DFlash-2 가능(FP4) · AR 1M(INT8)** |
 
-> **FP16 KV (`--kv-f16`)** 사용 시에도 24GB 풀-VRAM에서 **`DFlash-2` 최대 `518K` / Pure AR `641K`** (Windows `443K` / `567K`)까지 구동 가능하며, **4-bit `FP4 KV`** 사용 시 `DFlash-2`를 켠 상태로도 **Win/Linux 모두 1M+ 컨텍스트(Linux `~1.8M` / Windows `~1.5M`)**가 여유롭게 들어갑니다.
+- **FP16 KV (`--kv-f16`)**: 24GB 풀-VRAM에서 **`DFlash-2` 최대 `518K` / Pure AR `641K`** (Windows `443K` / `567K`)까지 구동 가능합니다.
+- **4-bit `FP4 KV`**: `DFlash-2`를 켠 상태로도 **Win/Linux 모두 `1M+` 컨텍스트(Linux `~1.8M` / Windows `~1.5M`)**가 여유롭게 들어갑니다.
 
 ### 6. Gemma 4 31B IT (`FITQ_T3P5_T4` 풀-VRAM 표준 벤치마크, `350 W` 정격 TDP)
 
-정격 **`350 W` RTX 3090 24GB** (`sm_86`, 82 SMs, Linux TCC, `GDDR 835–837.5 GB/s`, 가용 VRAM `23.10 GiB`, 열 스로틀링 0회, commit `dbf7f17`)에서 표준 **`sparkDash` EN** 및 **`sparkDash-KO`** 세트로 실측했습니다(**Best-of-3**, `--reps 3`, `--no-relax` 100% 무손실, `--kv-mode int8`, 디코드 `--ctx 8192`, 순수 프리필 `axd vx-prefill --ctx 32832`).
+정격 **`350 W` RTX 3090 24GB** (`sm_86`, 82 SMs, Linux TCC, `GDDR 835–837.5 GB/s`, 가용 VRAM `23.10 GiB`, 열 스로틀링 0회, commit `dbf7f17`)에서 실측했습니다.
 
-- **대상 모델**: [`karwin7664/AX-Gemma-4-31B-it-FITQ`](https://huggingface.co/karwin7664/AX-Gemma-4-31B-it-FITQ) — `gemma4_31b_it_fitq_t3p5_t4.gguf` (`30.70B` Dense, `60L = 50 Local SWA (D=256) + 10 Global K==V (D=512)`, Tied Head, `Attn=FITQ_T4`, `LocalFFN=FITQ_T3P5`, `GlobalFFN=FITQ_T4`, 실효 `3.84 bpw`, 가중치 `13.74 GiB` / 파일 `13.75 GiB` — **100% 풀-VRAM 상주**).
+- **측정 조건**: 표준 **`sparkDash` EN** 및 **`sparkDash-KO`** (**Best-of-3**, `--reps 3`, `--no-relax` 100% 무손실, `--kv-mode int8`, 디코드 `--ctx 8192`, 순수 프리필 `axd vx-prefill --ctx 32832`).
+- **대상 모델**: [`karwin7664/AX-Gemma-4-31B-it-FITQ`](https://huggingface.co/karwin7664/AX-Gemma-4-31B-it-FITQ) — `gemma4_31b_it_fitq_t3p5_t4.gguf` (`30.70B` Dense, `60L = 50 Local SWA (D=256) + 10 Global K==V (D=512)`, Tied Head).
+  - **양자화 및 점유**: `Attn=FITQ_T4`, `LocalFFN=FITQ_T3P5`, `GlobalFFN=FITQ_T4`, 실효 `3.84 bpw`, 가중치 `13.74 GiB` / 파일 `13.75 GiB` (**100% 풀-VRAM 상주**).
 - **투기 드래프터**: `gemma4_31b_it_dflash_fitq_t4.gguf` (`5L`, `B=16`, 파일 `756 MiB`, VRAM 점유 단일 슬롯 `963.7 MiB` / 16슬롯 `1,895.4 MiB`).
 
 #### 6a. 순수 프리필 (`axd vx-prefill`, `INT8 KV`, `max_batch=4096`) 및 24GB 풀-VRAM 최대 컨텍스트 용량
@@ -273,7 +343,8 @@ Ampere `sm_86` 텐서 코어 `D=256/512` `FlashPrefill` (`axd kcheck` Suite 9 �
 
 #### 6b. 단일 스트림 순수 AR (`M=1`) 및 100% 무손실 `DFlash` (`M=16`, `sparkDash` EN & `sparkDash-KO`, `T=0.0` & `T=0.7`)
 
-`DFlash` 15개 전 케이스(`T=0.0` 10종 + `T=0.7` 5종)와 순수 AR 7종 모두 **`100% lossless=yes`** 통과했습니다. (`M=32` 비교 `T=0.0`: `structured_c1` `322.17 tok/s` (`E[τ]=12.75`), `code_c1` `212.26 tok/s` (`8.79`), `prose_c1` `98.39 tok/s` (`3.98`) — 풀-VRAM에서 `M=16` 기본값이 최적임을 확인.)
+- **무손실 검증**: `DFlash` 15개 전 케이스(`T=0.0` 10종 + `T=0.7` 5종)와 순수 AR 7종 모두 **`100% lossless=yes`** 통과했습니다.
+- **`M=32` 비교 (`T=0.0`)**: `structured_c1` `322.17 tok/s` (`E[τ]=12.75`), `code_c1` `212.26 tok/s` (`8.79`), `prose_c1` `98.39 tok/s` (`3.98`) — 풀-VRAM에서 `M=16` 기본값이 최적임을 확인.
 
 | 세트 및 프롬프트 | 유형 | 순수 AR (`M=1`, `T=0.0`) | `DFlash` `M=16` (`T=0.0`, Best-of-3) | `E[τ]` (`T=0.0`) | AR 대비 | `DFlash` `M=16` (`T=0.7`, Best-of-3) | `E[τ]` (`T=0.7`) | 무손실 |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
@@ -290,7 +361,8 @@ Ampere `sm_86` 텐서 코어 `D=256/512` `FlashPrefill` (`axd kcheck` Suite 9 �
 
 #### 6c. 다중 요청 연속 배칭 (`axd bench-serve`, `C=1..16`, `INT8 Paged Radix KV`)
 
-`axd bench-serve --max-slots 16 --paged-kv-tokens 8192 --ctx 4096 --kv-mode int8 --max-tokens 256 --temp 0.0 --no-relax --reps 3 --verify-parity` 조건 실측(총 VRAM 순수 AR `17.90 GiB` / Batched DFlash `19.75 GiB`, 16슬롯 INT8 Paged KV `3,913.6 MiB` — 일반 FP16 `55.00 GiB` 대비 `51.18 GiB` 절감):
+- **실행 명령**: `axd bench-serve --max-slots 16 --paged-kv-tokens 8192 --ctx 4096 --kv-mode int8 --max-tokens 256 --temp 0.0 --no-relax --reps 3 --verify-parity`.
+- **VRAM 점유**: 순수 AR `17.90 GiB` / Batched DFlash `19.75 GiB`, 16슬롯 INT8 Paged KV `3,913.6 MiB` (일반 FP16 `55.00 GiB` 대비 `51.18 GiB` 절감).
 
 | 워크로드 (`sparkDash`) | 동시성 | 순수 AR (`T=0.0`, E2E / 순수 디코드) | Batched `DFlash` (`T=0.0`, E2E / 순수 디코드) | `E[τ]` (`DFlash`) | 평균 TTFT (AR / DFlash) | 무손실 / `C=1` 패리티 (AR / DFlash) |
 | :--- | :---: | ---: | ---: | ---: | ---: | :---: |
@@ -303,7 +375,8 @@ Ampere `sm_86` 텐서 코어 `D=256/512` `FlashPrefill` (`axd kcheck` Suite 9 �
 | **`code_c16`** | **`C=8`** | `198.10 / 204.81 tok/s` | **`366.01 / 390.76 tok/s`** (`45.8/u`) | `7.82` | `92.4 / 93.3 ms` | 100% (`8/8` / `6/8`) |
 | **`code_c16`** | **`C=16`** | **`310.66 / 326.99 tok/s`** (**`9.1×`** 디코드) | **`339.69 / 413.79 tok/s`** (`21.2/u`) | `6.71` | `92.3 / 93.5 ms` | 100% (`13/16` / `12/16`) |
 
-> 전 구간 `lossless=yes`이며 `structured_c16`은 `C=1..16` 전 슬롯 `100%` 비트-일치(`16/16`)를 달성했습니다. `code_c16`의 `C>=4` 일부 슬롯(`AR 13/16`, `DFlash 12/16`) 차이는 `M=1` GEMV와 배치 `M>=4` 텐서코어 GEMM 간 FP32 누적 순서에 따른 근소 로짓 동률 분기에서 기인합니다.
+- **무손실 & `structured_c16` 패리티**: 전 구간 `lossless=yes`이며 `structured_c16`은 `C=1..16` 전 슬롯 `100%` 비트-일치(`16/16`)를 달성했습니다.
+- **`code_c16` 참고 (`C>=4`)**: 일부 슬롯(`AR 13/16`, `DFlash 12/16`) 차이는 `M=1` GEMV와 배치 `M>=4` 텐서코어 GEMM 간 FP32 누적 순서에 따른 근소 로짓 동률 분기에서 기인합니다.
 
 ---
 
@@ -313,8 +386,9 @@ Ampere `sm_86` 텐서 코어 `D=256/512` `FlashPrefill` (`axd kcheck` Suite 9 �
   <img src="docs/bench_sm86_rtx3060.png" alt="AmpereXceed-Dense RTX 3060 12GB 벤치마크" width="760" />
 </p>
 
-표준 **`sparkDash` EN** 및 **`sparkDash-KO`** 세트 기준으로 실측했습니다(**Best-of-3**, `--reps 3`, `--no-relax` 100% 무손실, 디코드 `--ctx 8192`, `4K / 16K / 32K` 순수 프리필 `--ctx 32832`).
+표준 **`sparkDash` EN** 및 **`sparkDash-KO`** 세트 기준으로 실측했습니다(**Best-of-3**, `--reps 3`, `--no-relax` 100% 무손실).
 
+- **컨텍스트 설정**: 디코드 `--ctx 8192`, `4K / 16K / 32K` 순수 프리필 `--ctx 32832`.
 - **측정 시스템**: RTX 3060 12GB (`sm_86`, 28 SMs, GDDR6 ~325 GB/s, PCIe 3.0 x16 ~13.16 GB/s, Windows WDDM) + Threadripper 2970WX (24코어/48스레드, 4 NUMA 노드, DDR4).
 - **대상 모델**: `Muse-Glimmer-1.5-30B` (`27.85B` Dense, `52L`, `H=6656`, `FFN=19968`) + VRAM 상주 `DFlash-2` (`5L`, `B=16`, `1.23 GiB`).
   - **공식 `FITQ 1.0` (`.fitq`)**: `11.09 GiB` (실효 `3.42 bpw`; `Attn=t3p5/t4/t5`, `FFN=t2p5/t3/t3p5`, `Head=plain8`, `Embed=int8row`).
@@ -331,7 +405,8 @@ Ampere `sm_86` 텐서 코어 `D=256/512` `FlashPrefill` (`axd kcheck` Suite 9 �
 
 ### 2. DFlash-2 투기적 디코딩 — `sparkDash` EN (`T=0.0`, `--no-relax`, 100% 무손실)
 
-`DFlash-2` (`1.23 GiB`) 상주 상태에서 `.fitq` (`3.42 bpw`)는 FFN **`64.8%`**를 정적 VRAM에 유지(`28.6%` DMA / `6.6%` CPU, CPU `0.43 GiB`)해 `.gguf` (`53.6–56.2%` VRAM, CPU `1.33–1.64 GiB`) 대비 전 항목 **`+10.1% ~ +19.1%`** 더 빠릅니다.
+- `DFlash-2` (`1.23 GiB`) 상주 상태에서 `.fitq` (`3.42 bpw`)는 FFN **`64.8%`**를 정적 VRAM에 유지합니다(`28.6%` DMA / `6.6%` CPU, CPU `0.43 GiB`).
+- `.gguf` (`53.6–56.2%` VRAM, CPU `1.33–1.64 GiB`) 대비 전 항목 **`+10.1% ~ +19.1%`** 더 빠릅니다.
 
 | 프롬프트 (`sparkDash` EN) | 유형 | 베이스라인 `v0.5.0` | 최적화 `.gguf` (`3.73 bpw`) | 공식 `.fitq` (`3.42 bpw`) | 무손실 | 베이스 / `.gguf` 대비 |
 | :--- | :--- | ---: | ---: | ---: | :---: | ---: |
@@ -362,7 +437,8 @@ Ampere `sm_86` 텐서 코어 `D=256/512` `FlashPrefill` (`axd kcheck` Suite 9 �
 
 ### 5. Layer-First Super-Chunk 순수 프리필 (`--drafter none`, `4K / 16K / 32K`)
 
-TTFT와 분리된 순수 프리필(`--prefill-only`, `sc_cap=4096, micro=256`, Best-of-3)입니다. 두 포맷 모두 12GB VRAM에서 32K 컨텍스트까지 `467–599 tok/s`를 유지하며, 장문 프리필에서는 균일 128-원소 타일(`.gguf` `FITQ-SP8`)이 7–12% 앞섭니다.
+- TTFT와 분리된 순수 프리필(`--prefill-only`, `sc_cap=4096`, `micro=256`, Best-of-3)로 12GB VRAM에서 32K 컨텍스트까지 **`467–599 tok/s`**를 유지합니다.
+- 장문 프리필에서는 균일 128-원소 타일(`.gguf` `FITQ-SP8`)이 GLU↔Down 간 `rot_in=512` FWHT 없이 ~7–12% 앞섭니다.
 
 | 입력 길이 | 베이스라인 `v0.5.0` | 최적화 `.gguf` (`3.73 bpw`, VRAM 70–73%) | 공식 `.fitq` (`3.42 bpw`, VRAM 83.0%) |
 | :--- | ---: | ---: | ---: |
@@ -375,35 +451,65 @@ TTFT와 분리된 순수 프리필(`--prefill-only`, `sc_cap=4096, micro=256`, B
 ## 핵심 아키텍처 및 Ampere 최적화
 
 ### 1. 듀얼 네이티브 FITQ 엔진 & Ampere 텐서 코어
-- **공식 `FITQ 1.0` (`.fitq`)**: Hessian 캘리브레이션 컨테이너(`t2..t6`, `plain8` LM 헤드, `int8row` 임베딩, `exact` 비전) 직독 및 `lcm(rot_out, rot_in)` 경계 기반 비트-일치 FFN 가로 분할.
+
+- **공식 `FITQ 1.0` (`.fitq`)**:
+  - Hessian 캘리브레이션 컨테이너(`t2..t6`, `plain8` LM 헤드, `int8row` 임베딩, `exact` 비전) 직독.
+  - `lcm(rot_out, rot_in)` 경계 기반 비트-일치 FFN 가로 분할.
 - **`FITQ-128` (`.gguf`)**: 무캘리브레이션 Hadamard-128 트렐리스(`FITQ_T2..T5`), 코얼레싱 `FITQ-SP8` 슈퍼타일 및 GPU 내장 양자화기(`axd quantize`).
-- **Ampere `sm_86` / `sm_80` 커널**:
-  - `128×128` / `128×64` / `128×16` `cp.async`(`wait_group 1` 중첩) + `ldmatrix.x4` + 융합 `inv_rot128` INT8 IMMA(`m16n8k32.u8.s8`) 및 `K>=4096` Wave-Tail Split-K, **영속 `R=2..32` 및 `128×128` `R>=33` `plain8` IMMA 융합 LM-Argmax**(`d_logits` DRAM 왕복 `0`, Gemma 4 `K=5376` 기준 **이론 대역폭 92.6% 포화**), `VTQ_T4`용 4 KiB SMEM LUT 내장 네이티브 `k_vtq_qp_imma_sm86`.
-  - **멀티모델 범용 Zero-SMEM 정규화/GLU/Combine 융합**: 단일/혼합 코드 `Q/K/V` 전 층에 걸친 0-SMEM `postnorm_res_rmsnorm_rot{256,512}_a8`(Muse-Glimmer 52L 및 Gemma 4 31B 60L `K=5376` / 12B `K=3840`에서 스텝당 103~120+ 런치 및 잔차 DRAM 재읽기 제거), `K<=32768` **Zero-SMEM/Zero-Spill 2-Pass `GLU+FWHT-512+A8`**(Gemma 4 31B `21504` · Qwen3-32B `25600` · Llama-3.3-70B `28672` FP32 DRAM 스필 제거), 범용 0-SMEM `SplitKV-Combine+FWHT-{256,512,4096}+A8`(`D=128/256/512`, `K<=8192`).
-  - **Ampere 풀레이트 텐서 코어 FlashAttention (`head_dim=128 / 256 / 512`, KV-INT8 / FP16 / FP4)**: XOR-Swizzled `k_flash_prefill_m16n8k16_d{128,256,512}_sm86`(Gemma 4 `D=256/512` **4.5×~7.9×**) 및 통합 Split-KV 디코드/투기디코딩 + 연속 배칭(`C=1..32`) `k_flash_tc_spec_batch_d{256,512}_sm86`(Gemma 4 `D=256/512` **3.1×~5.1×**), Zero-SMEM Gemma 4 `k_qkv_prep_gemma4_d{256,512_keqv}_fast`, `D=128/256/512` 레지스터 고정 4-bit FP4-KV.
+- **Ampere `sm_86` / `sm_80` GEMM 및 LM-헤드 커널**:
+  - `128×128` / `128×64` / `128×16` `cp.async`(`wait_group 1` 중첩) + `ldmatrix.x4` + 융합 `inv_rot128` INT8 IMMA(`m16n8k32.u8.s8`) 및 `K>=4096` Wave-Tail Split-K.
+  - **영속 `R=2..32` 및 `128×128` `R>=33` `plain8` IMMA 융합 LM-Argmax**: `d_logits` DRAM 왕복 `0`, Gemma 4 `K=5376` 기준 **이론 대역폭 92.6% 포화**.
+  - **네이티브 `VTQ_T4` IMMA**: 4 KiB SMEM LUT 내장 `k_vtq_qp_imma_sm86`.
+- **멀티모델 범용 Zero-SMEM 정규화/GLU/Combine 융합**:
+  - 단일/혼합 코드 `Q/K/V` 전 층에 걸친 0-SMEM `postnorm_res_rmsnorm_rot{256,512}_a8`.
+  - Muse-Glimmer 52L 및 Gemma 4 31B 60L(`K=5376`) / 12B(`K=3840`)에서 스텝당 103~120+ 런치 및 잔차 DRAM 재읽기 제거.
+  - `K<=32768` **Zero-SMEM/Zero-Spill 2-Pass `GLU+FWHT-512+A8`** (Gemma 4 31B `21504` · Qwen3-32B `25600` · Llama-3.3-70B `28672` FP32 DRAM 스필 제거).
+  - 범용 0-SMEM `SplitKV-Combine+FWHT-{256,512,4096}+A8` (`D=128/256/512`, `K<=8192`).
+- **Ampere 풀레이트 텐서 코어 FlashAttention (`head_dim=128 / 256 / 512`, KV-INT8 / FP16 / FP4)**:
+  - **프리필**: XOR-Swizzled `k_flash_prefill_m16n8k16_d{128,256,512}_sm86` (Gemma 4 `D=256/512` **4.5×~7.9×**).
+  - **디코드 & 연속 배칭 (`C=1..32`)**: 통합 Split-KV 디코드/투기디코딩 `k_flash_tc_spec_batch_d{256,512}_sm86` (Gemma 4 `D=256/512` **3.1×~5.1×**).
+  - **Gemma 4 & FP4-KV**: Zero-SMEM `k_qkv_prep_gemma4_d{256,512_keqv}_fast` 및 `D=128/256/512` 레지스터 고정 4-bit FP4-KV.
 
 ### 2. 극한 3-Way 하이브리드 오프로드 & Super-Chunk 프리필
+
 - **3-Way 동시 중첩**: `Static VRAM || Depth-2 비동기 PCIe H2D DMA || 멀티-NUMA AVX2 CPU` 동시 실행 및 Zero-WDDM-Flush Mapped INT8 D2H + 스핀 도어벨 동기화.
 - **사전 언팩 Zero-Decode `u8` AVX2 풀**: `.fitq` 전용 22P 워크스틸링 풀(`1.0×` 가중치 읽기)과 `.gguf` 전용 24P NUMA 스트라이프 풀.
-- **물리 NVML WDDM 가드 & Super-Chunk 프리필**: 실제 물리 `nvml_free`(`320 MiB` 마진) 직접 조회로 WDDM 페이징 방지, `4,096`토큰 슈퍼청크(`micro=256`)로 PCIe H2D 전송 상각.
+- **물리 NVML WDDM 가드**: 실제 물리 `nvml_free` (`320 MiB` 마진) 직접 조회로 WDDM 페이징 방지.
+- **Super-Chunk 프리필**: `4,096`토큰 슈퍼청크(`micro=256`)로 PCIe H2D 전송 상각.
 
 ### 3. `v0.7.0` 상용 서빙 엔진 · 멀티 GPU · LoRA · Gemma 4 PLE · 안정화
+
 - **연속 배칭 & 동적 Paged Radix KV (`v0.7.0`)**:
-  - `ContinuousBatchScheduler`: `C=1..32` 순수 AR 및 `C=1..16` **100% 무손실 Batched `DFlash-2`**(그리디 + GPU SpecInfer Theorem 3.1 `T>0`), **Chunked Prefill 인터리빙**(`--prefill-chunk`), **클라이언트 연결 끊김 즉시 취소**(대기열 및 활성 슬롯) 지원.
-  - **동적 Paged KV (`kKvBlockSize=16`) + 무복사 Radix 접두사 공유**(`--paged-kv-tokens`, 자동 LRU 축출 & SWA 블록 회수) 및 **4-bit `NVFP4-E2M1 + FWHT-32` KV 캐시(`--kv-mode fp4`)**(INT8 대비 VRAM `-45.5%`, `head_dim=128` 레지스터 고정 커널).
-- **멀티 GPU · 런타임 LoRA · Gemma 4 Small PLE · 범용 Dense 모델**:
-  - **멀티 GPU 파이프라인 병렬화(`--devices 0,1,...`)**: GPU별 가용 VRAM 비례 레이어 샤딩 및 스테이지 간 활성 스트리밍(`max_logit_diff=0.00e+00`, `emb_cos=1.0000000` 검증).
-  - **런타임 LoRA 어댑터(`--lora <adapter.gguf>[:scale]`)**: Attention(`Q/K/V/O`) 및 FFN(`Gate/Up/Down`) GPU `launch_lora_add` 통합, Windows 드라이브 문자 안전 파서, 분할 샤드 GGUF 지원.
-  - **Gemma 4 네이티브 멀티모달 · 공식 Chat/Thinking/Tool Calling · GGML 30종 전체 코덱**:
-    - **Gemma 4 27L 네이티브 비전 인코더** (`--mmproj`, `--vision-tokens 70..1120`, `tools/fitq128/convert_hf_gemma4_mmproj.py`): 2D Axial RoPE(`head_dim=72`), 3×3 공간 풀링, RMS 무스케일 프로젝션 및 **`>1K` SWA 윈도우·멀티 GPU 스테이지·청크 경계를 보존하는 이미지 내부 양방향 SWA FlashPrefill**(`d_vision_block_id`).
-    - **공식 Google Gemma 4 채팅 템플릿 · Thinking · 네이티브 Tool Calling**: `<|think|>`, `<|channel>thought\n...<channel|>`, `<|tool>declaration:...<tool|>`, 재귀 하강 `<|tool_call>call:...<tool_call|>` 파서, 동턴 에이전트 루프 KV 접두사 불변성, `0%`-누출 `Gemma4OutputStreamParser`, 기본 `max_tokens=4096`(`AXD_DEFAULT_MAX_TOKENS`).
-    - **`M=32` 와이드 SpecTree & DFlash v1/v2**: 최대 32노드 멀티-브랜치 투기 트리(`--spec-m 32`), `DFlash-2`(삼중선형 셀렉터 + `propose_chained_continuation`) 및 `DFlash v1`(`k_dflash1_build_proposal`) 통합, 무손실 `T>0` 비편향 동적 트리 빌더, `--spec-m 1` 드래프터 로드 생략 지원.
-    - **GGML 30종 전체 포맷 — 표준 28종 + `MXFP4` + `GGML_NVFP4` (호스트 & Ampere `sm_86`/`sm_80` GPU)**: `F32, F16, BF16, Q4_0..Q8_1, Q1_0, Q2_0, Q2_K..Q8_K, IQ1_S..IQ4_XS, TQ1_0, TQ2_0, MXFP4, NVFP4` (`axd kcheck` `30/30` 검증) 전 포맷 L2-스트리밍 Warp-per-Row GEMV(`M=1..15`) + cuBLAS 텐서 코어 FP16 스트립 프리필(`M>=16`), ODR-프리 사전 업로드 GPU IQ LUT, Gemma 4 `E2B`/`E4B` PLE(`ple_dim`), `rope_freqs.weight`, Gemma 3/4 SWA RoPE 격리, LayerNorm + GELU + 바이어스 + YaRN/LongRoPE 완벽 지원.
+  - **`ContinuousBatchScheduler`**: `C=1..32` 순수 AR 및 `C=1..16` **100% 무손실 Batched `DFlash-2`** (그리디 + GPU SpecInfer Theorem 3.1 `T>0`).
+  - **스케줄링 & 즉시 취소**: Chunked Prefill 인터리빙(`--prefill-chunk`) 및 클라이언트 연결 끊김 즉시 취소(대기열 및 활성 슬롯).
+  - **동적 Paged Radix KV**: `kKvBlockSize=16` 무복사 Radix 접두사 공유(`--paged-kv-tokens`, 자동 LRU 축출 & SWA 블록 회수).
+  - **4-bit `FP4-KV` (`--kv-mode fp4`)**: `NVFP4-E2M1 + FWHT-32` KV 캐시(INT8 대비 VRAM `-45.5%`, `head_dim=128` 레지스터 고정 커널).
+- **멀티 GPU & 런타임 LoRA**:
+  - **멀티 GPU 파이프라인 병렬화 (`--devices 0,1,...`)**: GPU별 가용 VRAM 비례 레이어 샤딩 및 스테이지 간 활성 스트리밍(`max_logit_diff=0.00e+00`, `emb_cos=1.0000000` 검증).
+  - **런타임 LoRA (`--lora <adapter.gguf>[:scale]`)**: Attention(`Q/K/V/O`) · FFN(`Gate/Up/Down`) GPU `launch_lora_add` 통합, Windows 드라이브 안전 파서, 분할 샤드 GGUF 지원.
+- **Gemma 4 네이티브 멀티모달 · 공식 Chat/Thinking/Tool Calling · GGML 30종 전체 코덱**:
+  - **Gemma 4 27L 네이티브 비전 인코더**: `--mmproj`, `--vision-tokens 70..1120`, `tools/fitq128/convert_hf_gemma4_mmproj.py`.
+    - 2D Axial RoPE(`head_dim=72`), 3×3 공간 풀링, RMS 무스케일 프로젝션.
+    - **이미지 내부 양방향 SWA FlashPrefill** (`d_vision_block_id`): `>1K` SWA 윈도우·멀티 GPU 스테이지·청크 경계 보존.
+  - **공식 Google Gemma 4 채팅 템플릿 · Thinking · 네이티브 Tool Calling**:
+    - `<|think|>`, `<|channel>thought\n...<channel|>`, `<|tool>declaration:...<tool|>`, 재귀 하강 `<|tool_call>call:...<tool_call|>` 파서 지원.
+    - 동턴 에이전트 루프 KV 접두사 불변성, `0%`-누출 `Gemma4OutputStreamParser`, 기본 `max_tokens=4096`(`AXD_DEFAULT_MAX_TOKENS`).
+  - **`M=32` 와이드 SpecTree & DFlash v1/v2**:
+    - 최대 32노드 멀티-브랜치 투기 트리(`--spec-m 32`), 무손실 `T>0` 비편향 동적 트리 빌더, `--spec-m 1` 드래프터 로드 생략 지원.
+    - `DFlash-2` (삼중선형 셀렉터 + `propose_chained_continuation`) 및 `DFlash v1` (`k_dflash1_build_proposal`) 통합.
+  - **GGML 30종 전체 포맷 — 표준 28종 + `MXFP4` + `GGML_NVFP4` (호스트 & Ampere `sm_86`/`sm_80` GPU)**:
+    - 포맷 (`axd kcheck` `30/30` 검증): `F32, F16, BF16, Q4_0..Q8_1, Q1_0, Q2_0, Q2_K..Q8_K, IQ1_S..IQ4_XS, TQ1_0, TQ2_0, MXFP4, NVFP4`.
+    - 커널: L2-스트리밍 Warp-per-Row GEMV(`M=1..15`), cuBLAS 텐서 코어 FP16 스트립 프리필(`M>=16`), ODR-프리 사전 업로드 GPU IQ LUT.
+    - 모델 & RoPE: Gemma 4 `E2B`/`E4B` PLE(`ple_dim`), `rope_freqs.weight`, Gemma 3/4 SWA RoPE 격리, LayerNorm + GELU + 바이어스 + YaRN/LongRoPE 완벽 지원.
 - **상용 OpenAI HTTP/1.1 서버 (`axd serve`) & 터미널 REPL (`axd chat`)**:
-  - 영속 **HTTP/1.1 Keep-Alive**(Chunked Keep-Alive SSE 포함), 병렬 `n > 1` 선택지, GPU `logprobs`/`top_logprobs`(`0..20`), `/v1/completions` 다중 프롬프트 및 토큰 ID 배열, `POST /tokenize`, `POST /detokenize`, `GET /slots`, `GET /metrics`(Prometheus), `POST /v1/embeddings`(단일/배치, L2 정규화, float/base64).
-  - **문법 제약 Tool Arguments**(강제 Tool Call JSON Schema 제약), `tools` + `response_format` 공존, Muse-Glimmer 1.5 `<atem:function_calls>` 및 `0%`-누출 `reasoning_content` 분리, 원격 비전 HTTP/HTTPS URL(`--allow-remote-images`, WinHTTP / 셸 없는 `execvp("curl")`), 내장 Web UI, 대화형 `axd chat` REPL.
+  - **Keep-Alive & 스트리밍**: 영속 HTTP/1.1 Keep-Alive(Chunked Keep-Alive SSE 포함) 및 병렬 `n > 1` 선택지.
+  - **Logprobs & Completions**: GPU `logprobs`/`top_logprobs`(`0..20`) 및 `/v1/completions` 다중 프롬프트·토큰 ID 배열.
+  - **엔드포인트**: `POST /tokenize`, `POST /detokenize`, `GET /slots`, `GET /metrics`(Prometheus), `POST /v1/embeddings`(단일/배치, L2 정규화, float/base64).
+  - **툴링 & 추론 분리**: 문법 제약 Tool Arguments(강제 Tool Call JSON Schema 제약), `tools` + `response_format` 공존, Muse-Glimmer 1.5 `<atem:function_calls>` 및 `0%`-누출 `reasoning_content` 분리.
+  - **원격 비전 & 인터페이스**: 원격 HTTP/HTTPS URL(`--allow-remote-images`, WinHTTP / 셸 없는 `execvp("curl")`), 내장 Web UI, 대화형 `axd chat` REPL.
 - **플랫폼 호환성 및 안정화**:
-  - CUDA 12.x/13.x(`cublasLt`/`cublas`, `cudaMemAdvise` v2 ABI), Windows UTF-8 경로/CLI(`utf8.manifest` + `CommandLineToArgvW`), WDDM 단일 차감 플래너(`--vram-margin-mb`), `DFlash-2` selector `__syncthreads()` 레이스 수정, `O(N log N)` BPE + RFC 3629 `StreamDecoder`, 기본 100% 무손실(`--relax 0.0`).
+  - **CUDA & Windows**: CUDA 12.x/13.x(`cublasLt`/`cublas`, `cudaMemAdvise` v2 ABI), Windows UTF-8 경로/CLI(`utf8.manifest` + `CommandLineToArgvW`), WDDM 단일 차감 플래너(`--vram-margin-mb`).
+  - **정합성 & 토크나이저**: `DFlash-2` selector `__syncthreads()` 레이스 수정, `O(N log N)` BPE + RFC 3629 `StreamDecoder`, 기본 100% 무손실(`--relax 0.0`).
 
 ---
 

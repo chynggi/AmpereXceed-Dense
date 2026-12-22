@@ -58,7 +58,10 @@ class EngineBackend {
                                std::span<const MultimodalEmbedSpan> mm_spans,
                                bool keep_device_logits) = 0;
 
-  virtual int max_batch_tokens() const { return kPrefillChunkSize; }
+  virtual int max_batch_tokens() const {
+    const int mb = stats().max_batch;
+    return (mb > 0) ? mb : kPrefillChunkSize;
+  }
   virtual bool supports_batched_prefill() const { return false; }
 
   virtual int prefill_batch(std::span<const BatchPrefillSlice> slices,

@@ -361,7 +361,7 @@ class HybridDenseEngine {
                     int32_t* argmax_out,
                     bool keep_device_logits = false);
 
-  // Maximum total tokens accepted by one `prefill_batch()` forward pass (`<= kPrefillChunkSize`).
+  // Maximum total tokens accepted by one `prefill_batch()` or single-slot prefill chunk (`== stats().max_batch`).
   int max_batch_tokens() const;
   // True when the active backend implements native single-pass multi-slot batched prefill (`d_logits_` packed 0..n_fin-1).
   bool supports_batched_prefill() const;

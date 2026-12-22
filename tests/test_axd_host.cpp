@@ -31,6 +31,7 @@
 #include "vision/vision_image.h"
 #if defined(AXD_HAVE_CUDA)
 #include <cuda_runtime.h>
+#include "spec/batch_scheduler.h"
 #include "spec/speculative.h"
 #endif
 
@@ -3288,6 +3289,73 @@ void test_v075_m32_spectree_dflash_unbiased_and_mm_chunking() {
         AXD_EXPECT(max_diff < 1e-3f,
                    "2-stage multi-GPU pipeline preserves Gemma 4 bidirectional vision mask across later stages");
         std::printf(" [PASS] v0.7.5 Multi-GPU 2-Stage Gemma 4 Bidir Vision Parity (max_logit_diff=%.2e)\n", max_diff);
+      }
+
+      // 7) Live ContinuousBatchScheduler + GGUF & 2-stage Pipeline `max_batch_tokens() == 1024` with
+      //    `prefill_chunk=128` and a 529-token (`23x23`) Gemma 4 image span (no 512-cap rejection & no split!)
+      {
+        const char* prev_mb2 = std::getenv("AXD_MAX_BATCH");
+        const std::string saved_mb2 = prev_mb2 ? std::string(prev_mb2) : std::string();
+        set_test_env_var("AXD_MAX_BATCH", "1024");
+
+        const auto syn_sched = axd::ref::make_synthetic_gemma4_fitq(
+            2, 256, 512, 64, static_cast<uint32_t>(vx::GgmlType::FITQ_T4), /*swa_window=*/128, /*use_gpu_encoder=*/false);
+        axd::plan::PlanOptions po_s;
+        po_s.max_context = 1024;
+        po_s.max_slots = 2;
+        po_s.spec_window_m = 1;
+        po_s.kv_fp8_or_q8 = true;
+        po_s.devices = {0};
+        const auto plan_s = axd::plan::build_split_plan(syn_sched.spec, axd::plan::make_preset_card("rtx3090-24g"), po_s);
+
+        axd::engine::EngineConfig ec_s;
+        ec_s.device = 0;
+        ec_s.devices = {0};
+        ec_s.max_context = 1024;
+        ec_s.max_slots = 2;
+        axd::engine::HybridDenseEngine eng_s(syn_sched, plan_s, ec_s);
+
+        axd::plan::PlanOptions po_p = po_s;
+        po_p.max_slots = 1;
+        po_p.devices = {0, 0};
+        po_p.device_vram_free_bytes = {24ull << 30, 24ull << 30};
+        const auto plan_p = axd::plan::build_split_plan(syn_sched.spec, axd::plan::make_preset_card("rtx3090-24g"), po_p);
+        axd::engine::EngineConfig ec_p = ec_s;
+        ec_p.max_slots = 1;
+        ec_p.devices = {0, 0};
+        axd::engine::HybridDenseEngine eng_p(syn_sched, plan_p, ec_p);
+
+        set_test_env_var("AXD_MAX_BATCH", saved_mb2.empty() ? nullptr : saved_mb2.c_str());
+
+        AXD_EXPECT(eng_s.stats().max_batch == 1024 && eng_s.max_batch_tokens() == 1024 &&
+                       eng_p.stats().max_batch == 1024 && eng_p.max_batch_tokens() == 1024,
+                   "GGUF and Multi-GPU Pipeline backends expose max_batch_tokens() == stats().max_batch (1024)");
+
+        std::vector<int32_t> prompt_529(5 + 529 + 6, 7);
+        for (int i = 0; i < 5; ++i) prompt_529[static_cast<size_t>(i)] = 10 + i;
+        std::vector<float> img_529(529 * 256, 0.0f);
+        for (size_t i = 0; i < img_529.size(); ++i) {
+          img_529[i] = 0.07f * std::sin(0.017f * static_cast<float>(i));
+        }
+        const axd::engine::MultimodalEmbedSpan sp_529{5, 529, img_529.data(), 256, img_529.size()};
+        const int32_t ref_tok = eng_s.prefill(
+            prompt_529, nullptr, std::span<const axd::engine::MultimodalEmbedSpan>(&sp_529, 1));
+        eng_s.reset_slot_kv(0);
+
+        axd::spec::ContinuousBatchScheduler sched(eng_s, nullptr, nullptr, /*prefill_chunk_size=*/128);
+        axd::spec::BatchRequest breq{};
+        breq.prompt_tokens = prompt_529;
+        breq.max_new_tokens = 1;
+        breq.eos_id = -1;
+        breq.cfg.window_size = 1;
+        breq.cfg.temperature = 0.0f;
+        breq.cfg.mm_spans.push_back(sp_529);
+        auto h = sched.submit(std::move(breq));
+        const auto bres = h->wait();
+        AXD_EXPECT(bres.error.empty() && !bres.spec.tokens.empty() && bres.spec.tokens[0] == ref_tok,
+                   "ContinuousBatchScheduler (prefill_chunk=128) accepts 529-token Gemma 4 image and matches intact prefill");
+        std::printf(" [PASS] v0.7.5 ContinuousBatchScheduler 529-tok Gemma 4 Image (max_batch=%d, chunk=128, tok=%d==%d)\n",
+                    eng_s.max_batch_tokens(), bres.spec.tokens.empty() ? -1 : bres.spec.tokens[0], ref_tok);
       }
     }
   }

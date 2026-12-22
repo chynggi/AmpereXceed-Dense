@@ -11,6 +11,7 @@
 //   4. Optional VRAM-Gated GeGLU Dynamic Sparsity ("Runtime MoEification"): keeps `W_gate_cpu` (`1/3` of CPU FFN) in VRAM
 //      so GPU filters active GeGLU channels and CPU only reads `up + down^T` slabs for active neurons (`~30-45%`)!
 #include <cstdint>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -45,6 +46,27 @@ inline TpLinkMode parse_tp_link_mode(std::string_view s) {
   if (s == "p2p" || s == "nvlink") return TpLinkMode::P2P;
   if (s == "host" || s == "ring") return TpLinkMode::Host;
   vx::fail("Unknown --tp-link '{}' (expected auto, p2p, or host)", s);
+}
+
+inline void validate_parallel_devices(ParallelPref parallel_pref,
+                                      std::span<const int> devices,
+                                      std::string_view context) {
+  if (parallel_pref == ParallelPref::TensorParallel) {
+    if (devices.size() != 2 || devices[0] == devices[1]) {
+      vx::fail("{}: --parallel tp requires exactly 2 distinct GPUs (e.g. --devices 0,1), got {} device(s)",
+               context, devices.size());
+    }
+  }
+}
+
+inline bool model_heads_tp2_compatible(const model::DenseModelSpec& m) noexcept {
+  if (m.layers.empty()) return false;
+  for (const auto& ls : m.layers) {
+    if (ls.n_head < 2 || (ls.n_head % 2) != 0) return false;
+    // TP=2 shards Q heads 50/50 across ranks; replicating KV heads is exact only when n_head_kv == 1 (MQA).
+    if (ls.n_head_kv > 1 && (ls.n_head_kv % 2) != 0) return false;
+  }
+  return true;
 }
 
 struct HardwareEnvelope {

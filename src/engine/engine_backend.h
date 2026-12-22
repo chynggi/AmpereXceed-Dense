@@ -173,7 +173,8 @@ std::unique_ptr<EngineBackend> make_fitq1_engine_backend(const fitq::Fitq1DenseW
 
 bool can_use_fitq1_tp2(const fitq::Fitq1DenseWeights& weights,
                        const plan::SplitPlan& split_plan,
-                       const EngineConfig& cfg);
+                       const EngineConfig& cfg,
+                       std::string* why_not = nullptr);
 
 std::unique_ptr<EngineBackend> make_fitq1_tp2_engine_backend(const fitq::Fitq1DenseWeights& weights,
                                                              const plan::SplitPlan& split_plan,

@@ -316,6 +316,20 @@ axd::plan::SplitPlan build_companion_drafter_plan(const axd::model::DenseModelSp
   dpopts.wddm_margin_bytes = vram_margin_bytes;
   return axd::plan::build_split_plan(draft_spec, dhw, dpopts);
 }
+
+axd::engine::EngineConfig make_companion_drafter_config(const axd::engine::EngineConfig& target_cfg,
+                                                        int device,
+                                                        uint64_t reserved_vram_after_engine) {
+  axd::engine::EngineConfig decfg = target_cfg;
+  decfg.device = device;
+  decfg.devices.clear();
+  decfg.parallel_pref = axd::plan::ParallelPref::Auto;
+  decfg.tp_link_mode = axd::plan::TpLinkMode::Auto;
+  decfg.tp_keep_full_head_on_rank0 = false;
+  decfg.lora_adapters.clear();
+  decfg.reserved_vram_after_engine = reserved_vram_after_engine;
+  return decfg;
+}
 #endif
 
 void print_usage() {
@@ -481,6 +495,7 @@ int cmd_plan(int argc, char** argv) {
   } else {
     cards.push_back(axd::plan::make_preset_card(card));
   }
+  axd::plan::validate_parallel_devices(popts.parallel_pref, popts.devices, "axd plan");
 
   for (const auto& hw : cards) {
     const auto sp = axd::plan::build_split_plan(mspec, hw, popts);
@@ -1398,7 +1413,9 @@ int cmd_run(int argc, char** argv) {
     for (const auto& g : pr.gpus) {
       if (g.index == device) { gpu_pci_id = g.pci_bus_id; break; }
     }
-  } else if (devices_list.size() == 2 && parallel_pref != axd::plan::ParallelPref::Pipeline) {
+  }
+  axd::plan::validate_parallel_devices(parallel_pref, devices_list, "axd run");
+  if (!devices_auto && devices_list.size() == 2 && parallel_pref != axd::plan::ParallelPref::Pipeline) {
     resolved_tp_nvlink = vx::probe::all_pairs_nvlink(devices_list);
   }
   popts.devices = devices_list;
@@ -1503,8 +1520,7 @@ int cmd_run(int argc, char** argv) {
   } else if (use_companion && draft_rw) {
     const auto dplan = build_companion_drafter_plan(
         draft_rw->spec, hw, splan, max_ctx, kv_q8, vram_margin_bytes);
-    axd::engine::EngineConfig decfg = ecfg;
-    decfg.reserved_vram_after_engine = vision_vram_reserve;
+    const auto decfg = make_companion_drafter_config(ecfg, device, vision_vram_reserve);
     draft_eng = std::make_unique<axd::engine::HybridDenseEngine>(*draft_rw, dplan, decfg);
     draft_rw.reset();
     draft_mf.reset();
@@ -1978,7 +1994,9 @@ int cmd_serve(int argc, char** argv) {
     resolve_auto_devices(model_spec, pr, popts, parallel_pref, tp_link_mode,
                          drafter_vram_reserve, use_dflash, devices_list, device, resolved_tp_nvlink);
     hw = axd::plan::envelope_from_probe(pr, device);
-  } else if (devices_list.size() == 2 && parallel_pref != axd::plan::ParallelPref::Pipeline) {
+  }
+  axd::plan::validate_parallel_devices(parallel_pref, devices_list, "axd serve");
+  if (!devices_auto && devices_list.size() == 2 && parallel_pref != axd::plan::ParallelPref::Pipeline) {
     resolved_tp_nvlink = vx::probe::all_pairs_nvlink(devices_list);
   }
   popts.devices = devices_list;
@@ -2062,8 +2080,7 @@ int cmd_serve(int argc, char** argv) {
   } else if (use_companion && draft_rw) {
     const auto dplan = build_companion_drafter_plan(
         draft_rw->spec, hw, splan, max_ctx, kv_q8, vram_margin_bytes);
-    axd::engine::EngineConfig decfg = ecfg;
-    decfg.reserved_vram_after_engine = vision_vram_reserve;
+    const auto decfg = make_companion_drafter_config(ecfg, device, vision_vram_reserve);
     draft_eng = std::make_unique<axd::engine::HybridDenseEngine>(*draft_rw, dplan, decfg);
     draft_rw.reset();
     draft_mf.reset();
@@ -2220,7 +2237,9 @@ int cmd_chat(int argc, char** argv) {
     resolve_auto_devices(model_spec, pr, popts, parallel_pref, tp_link_mode,
                          drafter_vram_reserve, use_dflash, devices_list, device, resolved_tp_nvlink);
     hw = axd::plan::envelope_from_probe(pr, device);
-  } else if (devices_list.size() == 2 && parallel_pref != axd::plan::ParallelPref::Pipeline) {
+  }
+  axd::plan::validate_parallel_devices(parallel_pref, devices_list, "axd chat");
+  if (!devices_auto && devices_list.size() == 2 && parallel_pref != axd::plan::ParallelPref::Pipeline) {
     resolved_tp_nvlink = vx::probe::all_pairs_nvlink(devices_list);
   }
   popts.devices = devices_list;
@@ -2619,7 +2638,9 @@ int cmd_bench_serve(int argc, char** argv) {
     resolve_auto_devices(model_spec, pr, popts, parallel_pref, tp_link_mode,
                          drafter_vram_reserve, use_dflash, devices_list, device, resolved_tp_nvlink);
     hw = axd::plan::envelope_from_probe(pr, device);
-  } else if (devices_list.size() == 2 && parallel_pref != axd::plan::ParallelPref::Pipeline) {
+  }
+  axd::plan::validate_parallel_devices(parallel_pref, devices_list, "axd bench-serve");
+  if (!devices_auto && devices_list.size() == 2 && parallel_pref != axd::plan::ParallelPref::Pipeline) {
     resolved_tp_nvlink = vx::probe::all_pairs_nvlink(devices_list);
   }
   popts.devices = devices_list;

@@ -154,7 +154,7 @@ python3 tools/fitq128/convert_hf_dflash_fitq.py \
   # 선택적 INT8 압축 PCIe 통신 와이어(약 +10~18% 추가 가속, 옵트인): AXD_TP2_WIRE_I8=1
 ```
 
-> `FITQ-128` `.gguf` 백엔드 실행 시 `--model ./models/muse_glimmer_1_5_30b_fitq_t3p5_t4.gguf`로 동일하게 실행할 수 있습니다. 표준 `sparkDash` EN / KO 프롬프트는 [`AmpereXceed`](https://github.com/wjsghk7664/AmpereXceed/tree/main/benchmarks/prompts/qwen4_35b) 저장소에 포함되어 있습니다.
+> `FITQ-128` `.gguf` 백엔드는 동일한 단일 GPU 플래그로 실행할 수 있습니다(멀티 GPU GGUF는 `--parallel pp` 또는 `--parallel auto`를 사용하세요; `--parallel tp`는 네이티브 `FITQ 1.0` `.fitq` 모델 전용입니다). 표준 `sparkDash` EN / KO 프롬프트는 [`AmpereXceed`](https://github.com/wjsghk7664/AmpereXceed/tree/main/benchmarks/prompts/qwen4_35b) 저장소에 포함되어 있습니다.
 
 ---
 
@@ -374,7 +374,7 @@ NVLink 없는 `NODE` PCIe 4.0 x16 환경에서도 `TP=2`가 **전 프롬프트�
 | **`structured_c16` (`FP4-KV`)** | **`C=8` / `C=16`** | — | *(단일 FP4: `509.39` 구조화 / `393.49` 코드)* | **`1,060.20 / 1,420.51`** · **`1,114.30 / 1,555.11`** | `15.94` | *(KV `340.9 MiB/GPU`, GPU당 `+14.20 GiB` 여유)* | — | 100% (`lossless=yes`) |
 | *옵트인 `AXD_TP2_WIRE_I8=1`* | **`C=16`** (`structured_c16`) | `997.38 / 1,481.96` | — | *`1,577.91 / 2,316.36 tok/s`* (`98.6/u`, TTFT `51.2 ms`) | `15.94` | *(128-원소 블록 스케일 INT8 PCIe 통신)* | *`+58.2%` / `+56.3%`* | `16/16` (`옵트인`) |
 
-> **기본 무손실 통신 정책**: `TP=2` 기본값은 **`3Tier-F16`**(`PCIe-Host-DMA`)으로 EN+KO 전 프롬프트에서 **100% 비트-일치 무손실(`parity=16/16`)**을 보장합니다. `AXD_TP2_WIRE_I8=1`(128원소 블록 스케일 INT8 와이어, `1.031 B/elem`)은 고엔트로피 산문/JSON 토큰에서 미세한 그리디 동률 분기가 발생할 수 있으므로 **최대 처리량용 옵트인**(`+9.5%` 디코드 / `+17.9%` 4K 프리필)으로만 제공합니다.
+> **기본 무손실 통신 정책**: `TP=2` 기본값은 **`3Tier-F16`**(`PCIe-Host-DMA`)으로 전 구간 `lossless=yes` 및 **`structured_c16` `C=1` 기준 100% 비트-일치(`16/16`)**를 달성합니다(`code_c16` `C>=8`의 `7/8`, `10/16` 차이는 `M=1` GEMV와 배치 `M>=4` 텐서코어 GEMM 간 FP32 누적 순서에 따른 근소 로짓 동률 분기에서 기인합니다). `AXD_TP2_WIRE_I8=1`(128원소 블록 스케일 INT8 와이어, `1.031 B/elem`)은 고엔트로피 산문/JSON 토큰에서 미세한 그리디 동률 분기가 발생할 수 있으므로 **최대 처리량용 옵트인**(`+9.5%` 디코드 / `+17.9%` 4K 프리필)으로만 제공합니다.
 
 ### 4. GPU당 VRAM 배치 및 샤딩 KV 용량 (`axd plan --devices 0,1 --parallel tp`)
 
@@ -489,7 +489,7 @@ TTFT와 분리된 순수 프리필(`--prefill-only`, `sc_cap=4096, micro=256`, B
 
 ### 4. `v0.8.0` 네이티브 듀얼 GPU 텐서 병렬화 (`TP=2`) 및 `DP=2` 투기적 디코딩
 - **`Fitq1Tp2Backend` & `DualRankExecutor`**: 락-프리 듀얼 워커 랭크 실행기(`--devices 0,1 --parallel tp`)로 회전 경계 정렬(`lcm(rot_out, rot_in)`) 가로 FFN 샤딩, `sharded-2x` KV 헤드 분할, 행-샤딩 `o_proj`+AllGather(`WoMode=row-sharded+AG`), 어휘-샤딩 LM 헤드(랭크 간 정확한 분산 Argmax + 온라인-LSE `T>0` SpecInfer 샘플링)를 지원합니다.
-- **3단계 적응형 그래프 캡처 컬렉티브 (`--tp-link auto|p2p|host-dma|nccl`)**:
+- **3단계 적응형 그래프 캡처 컬렉티브 (`--tp-link auto|p2p|host`)**:
   - NVLink / P2P 지원 브리지에서는 **Direct-Push P2P LL128**(`cudaDeviceCanAccessPeer`)을 자동 사용합니다.
   - NVLink 없는 소비자용 `NODE` / `SYS` PCIe 토폴로지에서는 호스트 동기화 없는 **`PCIe-Host-DMA`**를 자동 가동합니다: 1단계 `1-CTA LL128`(`<= 28,672` 원소, 단일 64B 플래그, Rank 0 == Rank 1 비트 대칭), 2단계 `4-슬롯 순환 하드웨어 Copy Engine Host-DMA`(`< 768 KiB`), 3단계 `전이중 2-스트림 파이프라인 DMA`(`Pipe2`/`Pipe4` `>= 768 KiB`, `comm_rx_stream`으로 `D2H || H2D` 중첩). 최대 처리량용 옵트인 `AXD_TP2_WIRE_I8=1`(`blk128` INT8 와이어) 제공.
 - **듀얼 GPU 데이터 병렬 `DFlash-2` (`DP=2`)**: `TP=2`에서 `max_slots >= 2`일 때 자동 활성화되어 배치 투기 드래프트(`propose_batch` / `ingest_batch_indexed_taps`)를 GPU `(0, 1)`에 50:50(짝/홀 슬롯) 분산하고 각 GPU의 로컬 타깃 탭 버퍼를 직접 소비해 GPU 간 텐서 이동을 0으로 제거합니다.

@@ -2320,6 +2320,18 @@ class Fitq1EngineBackend final : public EngineBackend {
       vx::fail("Fitq1EngineBackend::decode_one: seq_len {} reached max_context {}",
                seq_len_, cfg_.max_context);
     }
+    if (use_paged_kv_) {
+      BatchSeqWindow w;
+      w.slot_id = 0;
+      w.tokens = {token_id};
+      int32_t next_tok = 0;
+      evaluate_batch_internal(std::span<const BatchSeqWindow>(&w, 1), &next_tok,
+                              keep_device_logits || (logits_out != nullptr), nullptr, nullptr, nullptr);
+      if (logits_out) copy_logit_row(0, logits_out);
+      BatchSlotCommit c{0, {0}};
+      commit_batch_paths(std::span<const BatchSlotCommit>(&c, 1));
+      return next_tok;
+    }
     const auto t0 = std::chrono::steady_clock::now();
     const int32_t pos = seq_len_;
     forward_body(&token_id, 1, seq_len_, &pos, nullptr, nullptr, nullptr,
@@ -2368,6 +2380,21 @@ class Fitq1EngineBackend final : public EngineBackend {
         static_cast<int64_t>(cfg_.max_context) + kMaxSpecWindow) {
       vx::fail("Fitq1EngineBackend::evaluate_tree: seq_len {} + M {} exceeds KV buffer capacity",
                seq_len_, M);
+    }
+    if (use_paged_kv_) {
+      BatchSeqWindow w;
+      w.slot_id = 0;
+      w.tokens = tree.tokens;
+      w.parent = tree.parent;
+      evaluate_batch_internal(std::span<const BatchSeqWindow>(&w, 1), argmax_per_node,
+                              keep_device_logits || (logits_out != nullptr), nullptr, nullptr, top20_out);
+      last_tree_m_ = M;
+      if (logits_out) {
+        for (int m = 0; m < M; ++m) {
+          copy_logit_row(m, logits_out + static_cast<size_t>(m) * spec_.n_vocab);
+        }
+      }
+      return;
     }
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<int32_t> depth(static_cast<size_t>(M), 0);
@@ -2669,6 +2696,11 @@ class Fitq1EngineBackend final : public EngineBackend {
 
   void commit_tree_path(std::span<const int32_t> accepted_nodes) override {
     if (accepted_nodes.empty()) return;
+    if (use_paged_kv_) {
+      BatchSlotCommit c{0, std::vector<int32_t>(accepted_nodes.begin(), accepted_nodes.end())};
+      commit_batch_paths(std::span<const BatchSlotCommit>(&c, 1));
+      return;
+    }
     AXD_F1_CK(cudaSetDevice(cfg_.device));
     const int K = static_cast<int>(accepted_nodes.size());
     if (K > kMaxSpecWindow) vx::fail("commit_tree_path: accepted_nodes.size() {} > {}", K, kMaxSpecWindow);
@@ -2711,7 +2743,8 @@ class Fitq1EngineBackend final : public EngineBackend {
                                int32_t* argmax_out,
                                bool keep_device_logits,
                                const float* h_in_hidden,
-                               float* h_out_hidden) {
+                               float* h_out_hidden,
+                               Top20Row* top20_out = nullptr) {
     AXD_F1_CK(cudaSetDevice(cfg_.device));
     const int n_seqs = static_cast<int>(windows.size());
     if (n_seqs <= 0 || n_seqs > max_slots_) {
@@ -2896,10 +2929,11 @@ class Fitq1EngineBackend final : public EngineBackend {
     bargs.d_bt_glob = use_paged_kv_ ? d_block_tables_glob_ : nullptr;
     bargs.bt_stride = use_paged_kv_ ? bt_stride_ : 0;
 
+    const bool want_top20 = (stage_.is_last && top20_out != nullptr);
     forward_body(flat_tokens.data(), total_m, max_prefix_len,
                  flat_pos.data(), flat_slots_swa.data(), flat_slots_glob.data(),
                  flat_mask.data(), /*is_prefill_chunk=*/false, /*last_token_logits_only=*/false,
-                 /*need_host_logits=*/false, /*want_top20=*/false,
+                 /*need_host_logits=*/false, want_top20,
                  /*skip_lm_head=*/(!stage_.is_last), {}, keep_device_logits, &bargs,
                  nullptr, nullptr, h_in_hidden, h_out_hidden);
 
@@ -2908,9 +2942,24 @@ class Fitq1EngineBackend final : public EngineBackend {
                                 static_cast<size_t>(total_m) * sizeof(int32_t),
                                 cudaMemcpyDeviceToHost, compute_stream_));
     }
+    if (want_top20) {
+      const size_t k_cnt = static_cast<size_t>(total_m) * kern::gpu::kTopK20;
+      AXD_F1_CK(cudaMemcpyAsync(h_top20_val_pin_, d_top20_val_,
+                                k_cnt * sizeof(float), cudaMemcpyDeviceToHost, compute_stream_));
+      AXD_F1_CK(cudaMemcpyAsync(h_top20_idx_pin_, d_top20_idx_,
+                                k_cnt * sizeof(int32_t), cudaMemcpyDeviceToHost, compute_stream_));
+    }
     AXD_F1_CK(cudaStreamSynchronize(compute_stream_));
     if (stage_.is_last && argmax_out) {
       std::memcpy(argmax_out, h_argmax_pin_, static_cast<size_t>(total_m) * sizeof(int32_t));
+    }
+    if (want_top20) {
+      for (int m = 0; m < total_m; ++m) {
+        std::memcpy(top20_out[m].vals, h_top20_val_pin_ + static_cast<size_t>(m) * Top20Row::kK,
+                    Top20Row::kK * sizeof(float));
+        std::memcpy(top20_out[m].ids, h_top20_idx_pin_ + static_cast<size_t>(m) * Top20Row::kK,
+                    Top20Row::kK * sizeof(int32_t));
+      }
     }
     const auto t1 = std::chrono::steady_clock::now();
     stats_.decode_steps += 1;

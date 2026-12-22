@@ -61,11 +61,12 @@ class DualRankExecutor {
     cur_job_ = &job;
     const uint64_t next_gen = job_gen_ + 1;
     job_gen_ = next_gen;
-    job_gen_fast_.store(next_gen, std::memory_order_release);
-    if (worker_sleeping_.load(std::memory_order_acquire)) {
+    // Dekker seq_cst store-load pair with worker's `worker_sleeping_` prevents lost wakeups while
+    // keeping the hot spin-wakeup path completely lock-free.
+    job_gen_fast_.store(next_gen, std::memory_order_seq_cst);
+    if (worker_sleeping_.load(std::memory_order_seq_cst)) {
       {
         std::lock_guard<std::mutex> lk(mu_);
-        worker_done_ = false;
       }
       cv_start_.notify_one();
     }
@@ -130,9 +131,9 @@ class DualRankExecutor {
     if (!worker_.joinable()) return;
     {
       std::lock_guard<std::mutex> lk(mu_);
-      stop_ = true;
+      stop_.store(true, std::memory_order_seq_cst);
       ++job_gen_;
-      job_gen_fast_.store(job_gen_, std::memory_order_release);
+      job_gen_fast_.store(job_gen_, std::memory_order_seq_cst);
     }
     cv_start_.notify_one();
     worker_.join();
@@ -167,14 +168,20 @@ class DualRankExecutor {
         }
       }
       if (g == seen_gen) {
-        worker_sleeping_.store(true, std::memory_order_release);
-        std::unique_lock<std::mutex> lk(mu_);
-        cv_start_.wait(lk, [&]() { return job_gen_fast_.load(std::memory_order_acquire) != seen_gen || stop_; });
+        worker_sleeping_.store(true, std::memory_order_seq_cst);
+        g = job_gen_fast_.load(std::memory_order_seq_cst);
+        if (g == seen_gen && !stop_.load(std::memory_order_seq_cst)) {
+          std::unique_lock<std::mutex> lk(mu_);
+          cv_start_.wait(lk, [&]() {
+            return job_gen_fast_.load(std::memory_order_acquire) != seen_gen ||
+                   stop_.load(std::memory_order_acquire);
+          });
+          g = job_gen_fast_.load(std::memory_order_acquire);
+        }
         worker_sleeping_.store(false, std::memory_order_release);
-        g = job_gen_fast_.load(std::memory_order_acquire);
       }
       seen_gen = g;
-      if (stop_) return;
+      if (stop_.load(std::memory_order_acquire)) return;
       std::function<void(int)>* job = cur_job_;
       try {
         (*job)(1);
@@ -185,7 +192,6 @@ class DualRankExecutor {
       worker_done_fast_.store(seen_gen, std::memory_order_release);
       {
         std::lock_guard<std::mutex> lk(mu_);
-        worker_done_ = true;
       }
       cv_done_.notify_one();
     }
@@ -197,8 +203,7 @@ class DualRankExecutor {
   std::condition_variable cv_start_;
   std::condition_variable cv_done_;
   bool worker_ready_ = false;
-  bool stop_ = false;
-  bool worker_done_ = true;
+  std::atomic<bool> stop_{false};
   uint64_t job_gen_ = 0;
   alignas(64) std::atomic<uint64_t> job_gen_fast_{0};
   alignas(64) std::atomic<uint64_t> worker_done_fast_{0};

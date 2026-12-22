@@ -153,7 +153,7 @@ python3 tools/fitq128/convert_hf_dflash_fitq.py \
   # Optional opt-in INT8 compressed PCIe collective wire (approx +10-18% throughput): AXD_TP2_WIRE_I8=1
 ```
 
-> Pass `--model ./models/muse_glimmer_1_5_30b_fitq_t3p5_t4.gguf` to run the `FITQ-128` `.gguf` backend with the same flags. Standard `sparkDash` EN / KO JSON prompts are available in [`AmpereXceed`](https://github.com/wjsghk7664/AmpereXceed/tree/main/benchmarks/prompts/qwen4_35b).
+> Pass `--model ./models/muse_glimmer_1_5_30b_fitq_t3p5_t4.gguf` to run the `FITQ-128` `.gguf` backend with the same single-GPU flags (for multi-GPU GGUF, use `--parallel pp` or `--parallel auto`; `--parallel tp` is for native `FITQ 1.0` `.fitq` models). Standard `sparkDash` EN / KO JSON prompts are available in [`AmpereXceed`](https://github.com/wjsghk7664/AmpereXceed/tree/main/benchmarks/prompts/qwen4_35b).
 
 ---
 
@@ -373,7 +373,7 @@ Measured with `axd bench-serve --devices 0,1 --parallel tp --ctx 4096 --max-toke
 | **`structured_c16` (`FP4-KV`)** | **`C=8` / `C=16`** | — | *(Single-stream FP4: `509.39` struct / `393.49` code)* | **`1,060.20 / 1,420.51`** · **`1,114.30 / 1,555.11`** | `15.94` | *(`340.9 MiB/GPU` KV, `+14.20 GiB/GPU` free)* | — | 100% (`lossless=yes`) |
 | *Opt-in `AXD_TP2_WIRE_I8=1`* | **`C=16`** (`structured_c16`) | `997.38 / 1,481.96` | — | *`1,577.91 / 2,316.36 tok/s`* (`98.6/u`, TTFT `51.2 ms`) | `15.94` | *(Per-128 block-scaled INT8 PCIe collective)* | *`+58.2%` / `+56.3%`* | `16/16` (`opt-in`) |
 
-> **Default Lossless Wire Policy**: `TP=2` defaults to **`3Tier-F16`** (`PCIe-Host-DMA`), which preserves **100% bit-exact lossless parity** across all EN + KO prompts (`parity=16/16`). `AXD_TP2_WIRE_I8=1` (`blk128` per-128-element block-scaled INT8 wire, `1.031 B/elem`) is **strictly opt-in** for maximum throughput (`+9.5%` decode / `+17.9%` 4K prefill) because 8-bit collective quantization can trigger minor greedy tie-breaker drift on high-entropy prose/JSON tokens.
+> **Default Lossless Wire Policy**: `TP=2` defaults to **`3Tier-F16`** (`PCIe-Host-DMA`), achieving `lossless=yes` on all runs and **100% exact `C=1` parity on `structured_c16` (`16/16`)** (minor `code_c16` parity differences at `C>=8`, `7/8` and `10/16`, stem from near-tie greedy FP32 accumulation order between `M=1` GEMV and batched `M>=4` Tensor-Core GEMM). `AXD_TP2_WIRE_I8=1` (`blk128` per-128-element block-scaled INT8 wire, `1.031 B/elem`) is **strictly opt-in** for maximum throughput (`+9.5%` decode / `+17.9%` 4K prefill) because 8-bit collective quantization can trigger minor greedy tie-breaker drift on high-entropy prose/JSON tokens.
 
 ### 4. Per-GPU VRAM & Sharded KV Capacity (`axd plan --devices 0,1 --parallel tp`)
 
@@ -488,7 +488,7 @@ Pure prefill separated from TTFT (`--prefill-only`, `sc_cap=4096, micro=256`, Be
 
 ### 4. `v0.8.0` Native Dual-GPU Tensor Parallelism (`TP=2`) & `DP=2` Speculative Decoding
 - **`Fitq1Tp2Backend` & `DualRankExecutor`**: Lock-free dual-worker rank executor (`--devices 0,1 --parallel tp`) with rotation-aligned horizontal FFN slicing (`lcm(rot_out, rot_in)`), `sharded-2x` KV heads, row-sharded `o_proj` + AllGather (`WoMode=row-sharded+AG`), and distributed Vocab-Sharded LM Head (exact distributed argmax + online-LSE `T>0` SpecInfer sampling across ranks).
-- **3-Tier Adaptive Graph-Capturable Collectives (`--tp-link auto|p2p|host-dma|nccl`)**:
+- **3-Tier Adaptive Graph-Capturable Collectives (`--tp-link auto|p2p|host`)**:
   - **Direct-Push P2P LL128** on NVLink / P2P-capable bridges (`cudaDeviceCanAccessPeer`).
   - **Zero-Host-Sync `PCIe-Host-DMA`** on consumer `NODE` / `SYS` PCIe topologies: Tier 1 `1-CTA LL128` (`<= 28,672` elems, single 64B flag, bit-symmetric Rank 0 == Rank 1), Tier 2 `Rotating 4-Slot Hardware Copy Engine Host-DMA` (`< 768 KiB`), and Tier 3 `Full-Duplex 2-Stream Pipelined DMA` (`Pipe2` / `Pipe4` `>= 768 KiB`, overlapping `D2H || H2D` via `comm_rx_stream`). Optional opt-in `AXD_TP2_WIRE_I8=1` (`blk128` INT8 collective wire).
 - **Dual-GPU Data-Parallel `DFlash-2` (`DP=2`)**: Automatically enabled on `TP=2` when `max_slots >= 2`, splitting batched speculative drafting (`propose_batch` & `ingest_batch_indexed_taps`) 50/50 across GPUs `(0, 1)` directly from each GPU's local target tap buffer with zero cross-GPU tensor traffic.

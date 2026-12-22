@@ -4782,6 +4782,18 @@ class GgufEngineBackend final : public EngineBackend {
       vx::fail("HybridDenseEngine::decode_one: seq_len {} reached max_context {}",
                impl_->seq_len, impl_->cfg.max_context);
     }
+    if (impl_->use_paged_kv) {
+      BatchSeqWindow w;
+      w.slot_id = 0;
+      w.tokens = {token_id};
+      int32_t next_tok = 0;
+      evaluate_batch_internal(std::span<const BatchSeqWindow>(&w, 1), &next_tok,
+                              keep_device_logits || (logits_out != nullptr), nullptr, nullptr, nullptr);
+      if (logits_out) copy_logit_row(0, logits_out);
+      BatchSlotCommit c{0, {0}};
+      commit_batch_paths(std::span<const BatchSlotCommit>(&c, 1));
+      return next_tok;
+    }
     const auto t0 = std::chrono::steady_clock::now();
     const int32_t pos = impl_->seq_len;
     impl_->forward_body(&token_id, 1, impl_->seq_len, &pos, nullptr, nullptr, nullptr,
@@ -4832,6 +4844,21 @@ class GgufEngineBackend final : public EngineBackend {
         static_cast<int64_t>(impl_->cfg.max_context) + kMaxSpecWindow) {
       vx::fail("HybridDenseEngine::evaluate_tree: seq_len {} + M {} exceeds KV buffer capacity",
                impl_->seq_len, M);
+    }
+    if (impl_->use_paged_kv) {
+      BatchSeqWindow w;
+      w.slot_id = 0;
+      w.tokens = tree.tokens;
+      w.parent = tree.parent;
+      evaluate_batch_internal(std::span<const BatchSeqWindow>(&w, 1), argmax_per_node,
+                              keep_device_logits || (logits_out != nullptr), nullptr, nullptr, top20_out);
+      impl_->last_tree_m = M;
+      if (logits_out) {
+        for (int m = 0; m < M; ++m) {
+          copy_logit_row(m, logits_out + static_cast<size_t>(m) * impl_->spec.n_vocab);
+        }
+      }
+      return;
     }
 
     const auto t0 = std::chrono::steady_clock::now();
@@ -5130,6 +5157,11 @@ class GgufEngineBackend final : public EngineBackend {
 
   void commit_tree_path(std::span<const int32_t> accepted_nodes) override {
     if (accepted_nodes.empty()) return;
+    if (impl_->use_paged_kv) {
+      BatchSlotCommit c{0, std::vector<int32_t>(accepted_nodes.begin(), accepted_nodes.end())};
+      commit_batch_paths(std::span<const BatchSlotCommit>(&c, 1));
+      return;
+    }
     AXD_CU_CK(cudaSetDevice(impl_->cfg.device));
     const int K = static_cast<int>(accepted_nodes.size());
     if (K > kMaxSpecWindow) vx::fail("commit_tree_path: accepted_nodes.size() {} > {}", K, kMaxSpecWindow);
@@ -5172,7 +5204,8 @@ class GgufEngineBackend final : public EngineBackend {
                                int32_t* argmax_out,
                                bool keep_device_logits,
                                const float* h_in_hidden,
-                               float* h_out_hidden) {
+                               float* h_out_hidden,
+                               Top20Row* top20_out = nullptr) {
     AXD_CU_CK(cudaSetDevice(impl_->cfg.device));
     const int n_seqs = static_cast<int>(windows.size());
     if (n_seqs <= 0 || n_seqs > impl_->max_slots) {
@@ -5352,10 +5385,11 @@ class GgufEngineBackend final : public EngineBackend {
     bargs.d_bt_glob = impl_->use_paged_kv ? impl_->d_block_tables_glob : nullptr;
     bargs.bt_stride = impl_->use_paged_kv ? impl_->bt_stride : 0;
 
+    const bool want_top20 = (impl_->stage.is_last && top20_out != nullptr);
     impl_->forward_body(flat_tokens.data(), total_m, max_prefix_len,
                         flat_pos.data(), flat_slots_swa.data(), flat_slots_glob.data(),
                         flat_mask.data(), /*is_prefill_chunk=*/false, /*last_token_logits_only=*/false,
-                        /*need_host_logits=*/false, /*want_top20=*/false,
+                        /*need_host_logits=*/false, want_top20,
                         /*skip_lm_head=*/(!impl_->stage.is_last), {}, &bargs,
                         nullptr, nullptr, h_in_hidden, h_out_hidden, keep_device_logits);
 
@@ -5364,10 +5398,25 @@ class GgufEngineBackend final : public EngineBackend {
                                 static_cast<size_t>(total_m) * sizeof(int32_t),
                                 cudaMemcpyDeviceToHost, impl_->compute_stream));
     }
+    if (want_top20) {
+      const size_t k_cnt = static_cast<size_t>(total_m) * kern::gpu::kTopK20;
+      AXD_CU_CK(cudaMemcpyAsync(impl_->h_top20_val_pin, impl_->d_top20_val,
+                                k_cnt * sizeof(float), cudaMemcpyDeviceToHost, impl_->compute_stream));
+      AXD_CU_CK(cudaMemcpyAsync(impl_->h_top20_idx_pin, impl_->d_top20_idx,
+                                k_cnt * sizeof(int32_t), cudaMemcpyDeviceToHost, impl_->compute_stream));
+    }
     AXD_CU_CK(cudaStreamSynchronize(impl_->compute_stream));
     impl_->embd_raw_pending = false;
     if (impl_->stage.is_last && argmax_out) {
       std::memcpy(argmax_out, impl_->h_argmax_pin, static_cast<size_t>(total_m) * sizeof(int32_t));
+    }
+    if (want_top20) {
+      for (int m = 0; m < total_m; ++m) {
+        std::memcpy(top20_out[m].vals, impl_->h_top20_val_pin + static_cast<size_t>(m) * Top20Row::kK,
+                    Top20Row::kK * sizeof(float));
+        std::memcpy(top20_out[m].ids, impl_->h_top20_idx_pin + static_cast<size_t>(m) * Top20Row::kK,
+                    Top20Row::kK * sizeof(int32_t));
+      }
     }
     const auto t1 = std::chrono::steady_clock::now();
     impl_->stats.decode_steps += 1;
@@ -5870,6 +5919,7 @@ static std::vector<std::pair<int, StageSlice>> compute_pipeline_stages(
 HybridDenseEngine::HybridDenseEngine(const ref::RawDenseWeights& weights,
                                      const plan::SplitPlan& split_plan,
                                      const EngineConfig& cfg) {
+  plan::validate_parallel_devices(cfg.parallel_pref, cfg.devices, "HybridDenseEngine");
   if (cfg.parallel_pref == plan::ParallelPref::TensorParallel) {
     vx::fail(
         "HybridDenseEngine: --parallel tp is currently supported for native FITQ 1.0 (.fitq) models; "
@@ -5895,16 +5945,18 @@ HybridDenseEngine::HybridDenseEngine(const ref::RawDenseWeights& weights,
 HybridDenseEngine::HybridDenseEngine(const fitq::Fitq1DenseWeights& weights,
                                      const plan::SplitPlan& split_plan,
                                      const EngineConfig& cfg) {
+  plan::validate_parallel_devices(cfg.parallel_pref, cfg.devices, "HybridDenseEngine");
   if (cfg.devices.size() == 2 && cfg.parallel_pref != plan::ParallelPref::Pipeline) {
-    if (can_use_fitq1_tp2(weights, split_plan, cfg)) {
+    std::string why_not;
+    if (can_use_fitq1_tp2(weights, split_plan, cfg, &why_not)) {
       backend_ = make_fitq1_tp2_engine_backend(weights, split_plan, cfg);
       return;
     }
     if (cfg.parallel_pref == plan::ParallelPref::TensorParallel) {
       vx::fail(
           "HybridDenseEngine: --parallel tp requested for FITQ 1.0 model '{}', but 2-GPU TP=2 sharding "
-          "preconditions were not met (requires 2 GPUs, even head counts / rotation-compatible shards, no LoRA)",
-          weights.spec.name);
+          "preconditions were not met ({})",
+          weights.spec.name, why_not.empty() ? "unknown reason" : why_not);
     }
   }
   if (cfg.devices.size() > 1) {

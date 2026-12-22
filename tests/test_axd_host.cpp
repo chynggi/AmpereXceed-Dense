@@ -36,6 +36,9 @@
 #include "vision/vision_image.h"
 #if defined(AXD_HAVE_CUDA)
 #include <cuda_runtime.h>
+#include <chrono>
+#include <thread>
+#include "engine/tp2_executor.h"
 #include "spec/batch_scheduler.h"
 #include "spec/speculative.h"
 #endif
@@ -3399,10 +3402,14 @@ void test_v080_tp2_topology_and_hyper_policies() {
     AXD_EXPECT(d_host.link_kind == CommLinkKind::HostMailbox &&
                    classify_topology(d_host) == TopologyClass::DualHostMailbox,
                "ACS-blocked 2x RTX 3090 falls back to DualHostMailbox");
-    const auto cp_host = plan_dense_collective(d_host, 16, 6656, false, false, false);
-    AXD_EXPECT(cp_host.path == CollectivePath::HostRingLl128 && !cp_host.use_direct_push &&
-                   cp_host.use_low_precision_wire,
-               "HostMailbox M=16 D=6656 dispatches HostRingLl128");
+    const auto cp_host_small = plan_dense_collective(d_host, 4, 6656, false, false, false);
+    AXD_EXPECT(cp_host_small.path == CollectivePath::HostRingLl128 && !cp_host_small.use_direct_push &&
+                   cp_host_small.use_low_precision_wire && cp_host_small.cta_cap == 1,
+               "HostMailbox M=4 D=6656 (<= 28672 elems) dispatches Tier-1 1-CTA HostRingLl128");
+    const auto cp_host_dma = plan_dense_collective(d_host, 16, 6656, false, false, false);
+    AXD_EXPECT(cp_host_dma.path == CollectivePath::BulkRowScaledF16 && !cp_host_dma.use_direct_push &&
+                   cp_host_dma.use_low_precision_wire,
+               "HostMailbox M=16 D=6656 (> 28672 elems) dispatches Tier-2/3 Host-DMA BulkRowScaledF16");
 
     const auto cp_bulk = plan_dense_collective(d_p2p, 512, 6656, false, false, false);
     AXD_EXPECT(cp_bulk.path == CollectivePath::BulkRowScaledF16 && cp_bulk.use_direct_push,
@@ -3464,6 +3471,69 @@ void test_v080_tp2_topology_and_hyper_policies() {
         mspec, gpus, {lk}, po, 1500ull << 20, 0, true, axd::plan::DrafterTopologyKind::DFlashTp1, false);
     AXD_EXPECT(sel_asym.tp_world == 1 && sel_asym.devices.size() == 1 && sel_asym.devices[0] == 1,
                "Asymmetric 12G+24G skips TP=2 and picks stronger 24G single card");
+
+    // 2b) Explicit --parallel tp device validation (#8): must require 2 distinct GPUs
+    auto expect_throws = [](auto&& fn) -> bool {
+      try {
+        fn();
+        return false;
+      } catch (...) {
+        return true;
+      }
+    };
+    const std::vector<int> d_empty = {};
+    const std::vector<int> d_one = {0};
+    const std::vector<int> d_dup = {0, 0};
+    const std::vector<int> d_three = {0, 1, 2};
+    const std::vector<int> d_pair = {0, 1};
+    AXD_EXPECT(expect_throws([&]() { axd::plan::validate_parallel_devices(axd::plan::ParallelPref::TensorParallel, d_empty, "test"); }),
+               "--parallel tp rejects empty device list");
+    AXD_EXPECT(expect_throws([&]() { axd::plan::validate_parallel_devices(axd::plan::ParallelPref::TensorParallel, d_one, "test"); }),
+               "--parallel tp rejects single GPU");
+    AXD_EXPECT(expect_throws([&]() { axd::plan::validate_parallel_devices(axd::plan::ParallelPref::TensorParallel, d_dup, "test"); }),
+               "--parallel tp rejects duplicate GPU pair 0,0");
+    AXD_EXPECT(expect_throws([&]() { axd::plan::validate_parallel_devices(axd::plan::ParallelPref::TensorParallel, d_three, "test"); }),
+               "--parallel tp rejects 3 GPUs 0,1,2");
+    AXD_EXPECT(!expect_throws([&]() { axd::plan::validate_parallel_devices(axd::plan::ParallelPref::TensorParallel, d_pair, "test"); }),
+               "--parallel tp accepts distinct GPU pair 0,1");
+
+    // 2c) Explicit TP=2 Full-VRAM residency enforcement (#7) & Auto PP fallback (#6)
+    const auto hw3070 = axd::plan::make_preset_card("rtx3070-8g");
+    axd::plan::PlanOptions po_small = po;
+    po_small.device_vram_free_bytes.clear();
+    po_small.drafter_vram_bytes = 1380ull << 20;
+    po_small.parallel_pref = axd::plan::ParallelPref::TensorParallel;
+    AXD_EXPECT(expect_throws([&]() { (void)axd::plan::build_split_plan(mspec, hw3070, po_small); }),
+               "Explicit --parallel tp rejects 2x RTX 3070 8GB when Full-VRAM per GPU does not fit");
+    po_small.parallel_pref = axd::plan::ParallelPref::Auto;
+    const auto sp_small_auto = axd::plan::build_split_plan(mspec, hw3070, po_small);
+    AXD_EXPECT(sp_small_auto.tp_world == 1,
+               "Auto parallel mode falls back to PP (tp_world=1) when per-GPU Full-VRAM does not fit");
+
+    // Asymmetric 6GiB + 22GiB in Auto mode must plan PP (tp_world=1), never TP=2
+    axd::plan::PlanOptions po_asym = po;
+    po_asym.device_vram_free_bytes = {6ull << 30, 22ull << 30};
+    po_asym.parallel_pref = axd::plan::ParallelPref::Auto;
+    const auto sp_asym = axd::plan::build_split_plan(mspec, hw3090, po_asym);
+    AXD_EXPECT(sp_asym.tp_world == 1, "Asymmetric 6G+22G in Auto mode plans PP (tp_world=1)");
+
+    // 2d) Odd n_head_kv > 1 GQA mapping guard (#3)
+    auto mspec_odd_kv = mspec;
+    mspec_odd_kv.layers[0].n_head = 24;
+    mspec_odd_kv.layers[0].n_head_kv = 3;
+    AXD_EXPECT(!axd::plan::model_heads_tp2_compatible(mspec_odd_kv),
+               "model_heads_tp2_compatible rejects n_head=24, n_head_kv=3");
+    axd::plan::PlanOptions po_odd_tp = po;
+    po_odd_tp.parallel_pref = axd::plan::ParallelPref::TensorParallel;
+    AXD_EXPECT(expect_throws([&]() { (void)axd::plan::build_split_plan(mspec_odd_kv, hw3090, po_odd_tp); }),
+               "Explicit --parallel tp rejects odd n_head_kv > 1");
+    po_odd_tp.parallel_pref = axd::plan::ParallelPref::Auto;
+    const auto sp_odd_auto = axd::plan::build_split_plan(mspec_odd_kv, hw3090, po_odd_tp);
+    AXD_EXPECT(sp_odd_auto.tp_world == 1, "Auto parallel mode plans PP for odd n_head_kv > 1");
+    auto mspec_mqa = mspec;
+    for (auto& ls : mspec_mqa.layers) ls.n_head_kv = 1;
+    AXD_EXPECT(axd::plan::model_heads_tp2_compatible(mspec_mqa),
+               "model_heads_tp2_compatible allows MQA n_head_kv=1");
   }
 
   // 3) PagedAttn SWA Ring Safety (Codex R4 M>=1 fix!), TopK-64 Online-LSE Shard Merge, & Batch Cohort Policy
@@ -3508,6 +3578,85 @@ void test_v080_tp2_topology_and_hyper_policies() {
                    cohorts[0].slot_indices.size() == 2 && cohorts[1].slot_indices.size() == 2,
                "partition_mixed_k_cohorts splits wide-spread slots into 2 tight cohorts");
   }
+
+#if defined(AXD_HAVE_CUDA)
+  // 4) DualRankExecutor Dekker seq_cst wakeup stress (#10) & Paged KV multi-slot isolation (#2)
+  {
+    int n_cuda_dev = 0;
+    if (cudaGetDeviceCount(&n_cuda_dev) == cudaSuccess && n_cuda_dev > 0) {
+      // 4a) DualRankExecutor spin + sleep wakeup stress test (no lost wakeups across 1000 rounds)
+      axd::engine::DualRankExecutor exec(0, 0);
+      int sum0 = 0, sum1 = 0;
+      for (int it = 0; it < 1000; ++it) {
+        if ((it % 50) == 25) std::this_thread::sleep_for(std::chrono::microseconds(250));
+        exec.run_both([&](int r) {
+          if (r == 0) sum0 += 1;
+          else sum1 += 1;
+        });
+      }
+      AXD_EXPECT(sum0 == 1000 && sum1 == 1000,
+                 "DualRankExecutor executes 1000 spin+sleep wakeup rounds with zero lost wakeups");
+
+      // 4b) Paged KV multi-slot isolation: decode_one() & evaluate_tree()/commit_tree_path() on slot 0
+      // must NEVER overwrite physical KV blocks belonging to slot 1!
+      const auto syn = axd::ref::make_synthetic_gemma4_fitq(
+          2, 256, 512, 64, static_cast<uint32_t>(vx::GgmlType::FITQ_T4), /*swa_window=*/64, /*use_gpu_encoder=*/false);
+      axd::plan::PlanOptions po;
+      po.max_context = 128;
+      po.max_slots = 2;
+      po.paged_kv_pool_tokens = 64;
+      po.spec_window_m = 16;
+      po.kv_fp8_or_q8 = true;
+      const auto sp = axd::plan::build_split_plan(syn.spec, axd::plan::make_preset_card("rtx3090-24g"), po);
+
+      axd::engine::EngineConfig ecfg;
+      ecfg.device = 0;
+      ecfg.max_context = 128;
+      ecfg.max_slots = 2;
+      ecfg.paged_kv_pool_tokens = 64;
+      axd::engine::HybridDenseEngine eng(syn, sp, ecfg);
+      axd::engine::HybridDenseEngine ref_eng(syn, sp, ecfg);
+
+      (void)cudaGetLastError();
+      const std::vector<int32_t> s1_toks = {11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26};
+      const std::vector<int32_t> s0_toks = {3};
+      (void)ref_eng.prefill_slot(1, s1_toks, nullptr);
+      const cudaError_t probe_err = cudaGetLastError();
+      if (probe_err != cudaErrorNoKernelImageForDevice && probe_err != cudaErrorInvalidDeviceFunction) {
+        AXD_EXPECT(probe_err == cudaSuccess, "Paged KV multi-slot isolation prefill probe succeeded");
+
+        (void)eng.prefill_slot(1, s1_toks, nullptr);  // occupies physical block 0 (rows 0..15)
+        (void)eng.prefill_slot(0, s0_toks, nullptr);  // occupies physical block 1 (row 16)
+        (void)eng.decode_one(4, nullptr, false);      // must write row 17 (block 1), NOT row 1 (block 0)!
+
+        axd::engine::TreeWindow tw;
+        tw.tokens = {5, 6, 7};
+        tw.parent = {0, 0, 1};
+        int32_t am[3] = {};
+        eng.evaluate_tree(tw, am, nullptr, nullptr, false);
+        const int32_t acc[2] = {0, 1};
+        eng.commit_tree_path(acc);                    // must commit to rows 18..19 (block 1), NOT rows 2..3!
+
+        axd::engine::BatchSeqWindow w1;
+        w1.slot_id = 1;
+        w1.tokens = {27};
+        int32_t next_eng = -1, next_ref = -2;
+        eng.evaluate_batch(std::span<const axd::engine::BatchSeqWindow>(&w1, 1), &next_eng, true);
+        ref_eng.evaluate_batch(std::span<const axd::engine::BatchSeqWindow>(&w1, 1), &next_ref, true);
+        std::vector<float> l_eng(static_cast<size_t>(syn.spec.n_vocab), 0.0f);
+        std::vector<float> l_ref(static_cast<size_t>(syn.spec.n_vocab), 0.0f);
+        eng.copy_logit_row(0, l_eng.data());
+        ref_eng.copy_logit_row(0, l_ref.data());
+        float max_diff = 0.0f;
+        for (size_t i = 0; i < l_eng.size(); ++i) {
+          max_diff = std::max(max_diff, std::fabs(l_eng[i] - l_ref[i]));
+        }
+        AXD_EXPECT(next_eng == next_ref && max_diff == 0.0f && eng.slot_seq_len(0) == 4 && eng.slot_seq_len(1) == 16,
+                   "Paged KV single-sequence decode_one + evaluate_tree/commit_tree_path never corrupts slot 1 KV");
+      }
+    }
+  }
+#endif
 
   std::printf(" [PASS] v0.8.0 TP=2 Topology/Collective Policy, Planner Ledger, SWA Ring Safety, TopK-LSE & Batch Cohorts\n");
 }

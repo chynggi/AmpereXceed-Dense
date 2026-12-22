@@ -288,11 +288,21 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   p.tp_link_label = "single-gpu";
   p.layer_device.assign(static_cast<size_t>(m.n_layer), opts.devices.empty() ? 0 : opts.devices[0]);
 
+  validate_parallel_devices(opts.parallel_pref, opts.devices, "dense_planner");
+  if (opts.tp_world == 2 && !opts.devices.empty() &&
+      (opts.devices.size() != 2 || opts.devices[0] == opts.devices[1])) {
+    vx::fail("dense_planner: TP=2 requires exactly 2 distinct GPUs, got {} device(s)", opts.devices.size());
+  }
+
   const bool explicit_tp2 = (opts.tp_world == 2) ||
-                            (opts.devices.size() == 2 && opts.parallel_pref == ParallelPref::TensorParallel);
+                            (opts.parallel_pref == ParallelPref::TensorParallel);
   const bool distinct_pair = (opts.devices.size() == 2 && opts.devices[0] != opts.devices[1]);
+  const bool heads_tp2_ok = model_heads_tp2_compatible(m);
+  if (explicit_tp2 && !heads_tp2_ok) {
+    vx::fail("dense_planner: --parallel tp requires even n_head and even n_head_kv (or MQA n_head_kv=1) across all layers");
+  }
   const bool auto_try_tp2 = (!explicit_tp2 && distinct_pair && m.is_fitq1_container &&
-                             opts.parallel_pref == ParallelPref::Auto);
+                             heads_tp2_ok && opts.parallel_pref == ParallelPref::Auto);
   bool use_tp2 = explicit_tp2;
 
   if (auto_try_tp2) {
@@ -455,6 +465,20 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   const uint64_t all_vram_needed = p.kv_cache_vram_bytes + base_ws + p.drafter_vram_bytes +
                                    eff_head_bytes + m.bytes_norms + eff_attn_bytes + eff_ffn_bytes;
   const bool fits_all_vram = (all_vram_needed <= p.usable_vram_budget);
+
+  // TP=2 backend currently requires 100% Full-VRAM weight residency per GPU (no host DMA/CPU spill).
+  if (p.tp_world == 2 && !fits_all_vram) {
+    if (explicit_tp2) {
+      const double need_g = static_cast<double>(all_vram_needed) / 1073741824.0;
+      const double avail_g = static_cast<double>(p.usable_vram_budget) / 1073741824.0;
+      vx::fail("dense_planner: --parallel tp requires Full-VRAM residency per GPU, but {:.2f} GiB/GPU needed exceeds {:.2f} GiB/GPU usable (shortfall {:.2f} GiB/GPU; use --parallel pp or lower --ctx / --kv-mode fp4)",
+               need_g, avail_g, need_g - avail_g);
+    }
+    PlanOptions pp_opts = opts;
+    pp_opts.parallel_pref = ParallelPref::Pipeline;
+    pp_opts.tp_world = 1;
+    return build_split_plan(m, hw, pp_opts);
+  }
 
   // Reserve exact 2-layer prefill CPU-stream + decode DMA ping-pong buffers when model spills to host RAM:
   p.dma_pingpong_vram_bytes = (!fits_all_vram) ? std::min<uint64_t>(360ull * 1024 * 1024, max_l_ffn * 3 + 16ull * 1024 * 1024) : 0ull;
@@ -882,7 +906,7 @@ TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model
   sel.link_label = "single-gpu";
   sel.reason = "single GPU selected";
 
-  if (!allow_tp2 || gpus.size() < 2) return sel;
+  if (!allow_tp2 || gpus.size() < 2 || !model_heads_tp2_compatible(model)) return sel;
 
   auto find_link = [&](int a, int b) -> const GpuPairLink* {
     for (const auto& lk : links) {

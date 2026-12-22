@@ -649,6 +649,10 @@ bool compute_fitq1_tp2_layer_shards(const fitq::Fitq1DenseWeights& fw,
                 (!lw.wv.valid() || row_slice_ok(lw.wv, kv_half, kv_half));
       }
     }
+    if (!kv_ok && ls.n_head_kv > 1) {
+      if (why_not) *why_not = "n_head_kv > 1 cannot be evenly sharded across TP=2 ranks";
+      return false;
+    }
     sm.kv_sharded = kv_ok;
     sm.n_head_kv_local = kv_ok ? (ls.n_head_kv / 2) : ls.n_head_kv;
     sm.kv_local = sm.n_head_kv_local * ls.head_dim;
@@ -856,6 +860,8 @@ struct Tp2RankState {
   int32_t* d_slots_swa = nullptr;
   int32_t* d_slots_glob = nullptr;
   uint32_t* d_tree_mask = nullptr;
+  int32_t* d_vision_block_id = nullptr;
+  std::vector<int32_t> h_vision_block_id;
   Tp2StepMeta* d_step_meta = nullptr;
   Tp2StepMeta* h_step_meta_pin = nullptr;
   int32_t* h_positions_pin = nullptr;
@@ -1496,6 +1502,18 @@ class Fitq1Tp2Backend final : public EngineBackend {
     if (seq_len_ >= cfg_.max_context) {
       vx::fail("Fitq1Tp2Backend::decode_one: seq_len {} reached max_context {}", seq_len_, cfg_.max_context);
     }
+    if (use_paged_kv_) {
+      BatchSeqWindow w;
+      w.slot_id = 0;
+      w.tokens = {token_id};
+      int32_t next_tok = 0;
+      evaluate_batch_impl(std::span<const BatchSeqWindow>(&w, 1), &next_tok,
+                          keep_device_logits || (logits_out != nullptr), nullptr);
+      if (logits_out) copy_logit_row(0, logits_out);
+      BatchSlotCommit c{0, {0}};
+      commit_batch_paths(std::span<const BatchSlotCommit>(&c, 1));
+      return next_tok;
+    }
     const auto t0 = std::chrono::steady_clock::now();
     const int32_t pos = seq_len_;
     forward_tp2(&token_id, 1, seq_len_, &pos, nullptr, nullptr, nullptr,
@@ -1527,6 +1545,21 @@ class Fitq1Tp2Backend final : public EngineBackend {
     if (seq_len_ >= cfg_.max_context) vx::fail("evaluate_tree: seq_len reached max_context");
     if (static_cast<int64_t>(seq_len_) + M > static_cast<int64_t>(cfg_.max_context) + kMaxSpecWindow) {
       vx::fail("evaluate_tree: seq_len + M exceeds KV buffer");
+    }
+    if (use_paged_kv_) {
+      BatchSeqWindow w;
+      w.slot_id = 0;
+      w.tokens = tree.tokens;
+      w.parent = tree.parent;
+      evaluate_batch_impl(std::span<const BatchSeqWindow>(&w, 1), argmax_per_node,
+                          keep_device_logits || (logits_out != nullptr), top20_out);
+      last_tree_m_ = M;
+      if (logits_out) {
+        for (int m = 0; m < M; ++m) {
+          copy_logit_row(m, logits_out + static_cast<size_t>(m) * spec_.n_vocab);
+        }
+      }
+      return;
     }
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<int32_t> depth(static_cast<size_t>(M), 0);
@@ -1583,6 +1616,13 @@ class Fitq1Tp2Backend final : public EngineBackend {
   void evaluate_batch(std::span<const BatchSeqWindow> windows,
                       int32_t* argmax_out,
                       bool keep_device_logits) override {
+    evaluate_batch_impl(windows, argmax_out, keep_device_logits, nullptr);
+  }
+
+  void evaluate_batch_impl(std::span<const BatchSeqWindow> windows,
+                           int32_t* argmax_out,
+                           bool keep_device_logits,
+                           Top20Row* top20_out) {
     const int n_seqs = static_cast<int>(windows.size());
     if (n_seqs <= 0 || n_seqs > max_slots_) {
       vx::fail("Fitq1Tp2Backend::evaluate_batch: n_seqs={} out of [1, {}]", n_seqs, max_slots_);
@@ -1739,13 +1779,18 @@ class Fitq1Tp2Backend final : public EngineBackend {
     bargs.max_prefix_len = max_prefix_len;
     bargs.bt_stride = use_paged_kv_ ? bt_stride_ : 0;
 
+    const bool want_top20 = (top20_out != nullptr);
     forward_tp2(flat_tokens.data(), total_m, max_prefix_len,
                 flat_pos.data(), flat_slots_swa.data(), flat_slots_glob.data(),
                 flat_mask.data(), /*is_prefill_chunk=*/false, /*last_token_logits_only=*/false,
-                /*need_host_logits=*/false, /*want_top20=*/false, /*skip_lm_head=*/false,
+                /*need_host_logits=*/false, want_top20, /*skip_lm_head=*/false,
                 {}, keep_device_logits, &bargs, -1);
 
-    collect_merged_argmax(total_m, argmax_out);
+    if (want_top20) {
+      collect_merged_top20(total_m, top20_out, argmax_out);
+    } else {
+      collect_merged_argmax(total_m, argmax_out);
+    }
     const auto t1 = std::chrono::steady_clock::now();
     stats_.decode_steps += 1;
     stats_.decode_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -1753,6 +1798,11 @@ class Fitq1Tp2Backend final : public EngineBackend {
 
   void commit_tree_path(std::span<const int32_t> accepted_nodes) override {
     if (accepted_nodes.empty()) return;
+    if (use_paged_kv_) {
+      BatchSlotCommit c{0, std::vector<int32_t>(accepted_nodes.begin(), accepted_nodes.end())};
+      commit_batch_paths(std::span<const BatchSlotCommit>(&c, 1));
+      return;
+    }
     const int K = static_cast<int>(accepted_nodes.size());
     if (K > kMaxSpecWindow) vx::fail("commit_tree_path: K {} > {}", K, kMaxSpecWindow);
     if (seq_len_ + K > cfg_.max_context) vx::fail("commit_tree_path: seq_len + K exceeds max_context");
@@ -2969,34 +3019,27 @@ class Fitq1Tp2Backend final : public EngineBackend {
         total_kv_rows = static_cast<size_t>(rt.kv_cap_tokens) * static_cast<size_t>(max_slots_);
       }
 
+      // Always allocate independent K and V caches/scales even when `ls.k_eq_v` is true:
+      // `k_eq_v` shares only the raw linear projection; K receives learned k_norm + RoPE while V
+      // receives independent RMSNorm (no RoPE), matching `Fitq1EngineBackend`.
       if (kv_fp4_) {
         const size_t kvb = total_kv_rows * static_cast<size_t>(sm.kv_local >> 1);
         const size_t sc_cnt = total_kv_rows * static_cast<size_t>(sm.kv_local >> 5);
         rt.d_k_cache = tp2_alloc_padded(kvb);
         rt.d_k_scale = static_cast<__half*>(tp2_alloc_padded(sc_cnt * sizeof(__half)));
-        if (ls.k_eq_v) {
-          rt.d_v_cache = rt.d_k_cache;
-          rt.d_v_scale = rt.d_k_scale;
-        } else {
-          rt.d_v_cache = tp2_alloc_padded(kvb);
-          rt.d_v_scale = static_cast<__half*>(tp2_alloc_padded(sc_cnt * sizeof(__half)));
-        }
+        rt.d_v_cache = tp2_alloc_padded(kvb);
+        rt.d_v_scale = static_cast<__half*>(tp2_alloc_padded(sc_cnt * sizeof(__half)));
       } else if (kv_int8_) {
         const size_t kvb = total_kv_rows * static_cast<size_t>(sm.kv_local);
         const size_t sc_cnt = total_kv_rows * static_cast<size_t>(sm.n_head_kv_local);
         rt.d_k_cache = tp2_alloc_padded(kvb);
         rt.d_k_scale = static_cast<__half*>(tp2_alloc_padded(sc_cnt * sizeof(__half)));
-        if (ls.k_eq_v) {
-          rt.d_v_cache = rt.d_k_cache;
-          rt.d_v_scale = rt.d_k_scale;
-        } else {
-          rt.d_v_cache = tp2_alloc_padded(kvb);
-          rt.d_v_scale = static_cast<__half*>(tp2_alloc_padded(sc_cnt * sizeof(__half)));
-        }
+        rt.d_v_cache = tp2_alloc_padded(kvb);
+        rt.d_v_scale = static_cast<__half*>(tp2_alloc_padded(sc_cnt * sizeof(__half)));
       } else {
         const size_t kvb = total_kv_rows * static_cast<size_t>(sm.kv_local) * sizeof(__half);
         rt.d_k_cache = tp2_alloc_padded(kvb);
-        rt.d_v_cache = ls.k_eq_v ? rt.d_k_cache : tp2_alloc_padded(kvb);
+        rt.d_v_cache = tp2_alloc_padded(kvb);
       }
 
       h_kv_descs[static_cast<size_t>(l)] = Tp2KvCommitDesc{
@@ -3086,6 +3129,8 @@ class Fitq1Tp2Backend final : public EngineBackend {
     AXD_TP2_CK(cudaMalloc(&rs.d_slots_swa, static_cast<size_t>(rs.h_meta_pin_cap) * sizeof(int32_t)));
     AXD_TP2_CK(cudaMalloc(&rs.d_slots_glob, static_cast<size_t>(rs.h_meta_pin_cap) * sizeof(int32_t)));
     AXD_TP2_CK(cudaMalloc(&rs.d_tree_mask, static_cast<size_t>(rs.h_meta_pin_cap) * sizeof(uint32_t)));
+    AXD_TP2_CK(cudaMalloc(&rs.d_vision_block_id, static_cast<size_t>(rs.h_meta_pin_cap) * sizeof(int32_t)));
+    rs.h_vision_block_id.assign(static_cast<size_t>(rs.h_meta_pin_cap), -1);
     AXD_TP2_CK(cudaMalloc(&rs.d_step_meta, sizeof(Tp2StepMeta)));
     AXD_TP2_CK(cudaMallocHost(&rs.h_step_meta_pin, sizeof(Tp2StepMeta)));
     AXD_TP2_CK(cudaMallocHost(&rs.h_positions_pin, static_cast<size_t>(rs.h_meta_pin_cap) * sizeof(int32_t)));
@@ -3697,12 +3742,14 @@ class Fitq1Tp2Backend final : public EngineBackend {
                          const int32_t* d_prefix_len_ptr,
                          const Tp2BatchRunArgs* batch_args,
                          int single_paged_slot,
+                         bool has_vision_blocks,
                          bool prof_step) {
     auto& rs = ranks_[r];
     const float post_eps = spec_.effective_post_rms_eps();
     const int32_t* d_ss = has_slots_swa ? rs.d_slots_swa : nullptr;
     const int32_t* d_sg = has_slots_glob ? rs.d_slots_glob : nullptr;
     const uint32_t* d_tm = has_tree_mask ? rs.d_tree_mask : nullptr;
+    const int32_t* d_vis_bid = has_vision_blocks ? rs.d_vision_block_id : nullptr;
     const int32_t* single_bt_swa = (single_paged_slot >= 0 && has_swa_layers_)
                                        ? (rs.d_block_tables_swa + static_cast<size_t>(single_paged_slot) * bt_stride_)
                                        : nullptr;
@@ -3882,7 +3929,7 @@ class Fitq1Tp2Backend final : public EngineBackend {
               sm.n_head_local, sm.n_head_kv_local, ls.head_dim,
               ls.attn_scale, ls.attn_softcap, ls.is_sliding, ls.sliding_window, ring_or_cap,
               rs.d_positions, d_attn_slots, d_tm, rs.d_attn_out,
-              d_layer_bt_single, d_layer_bt_single ? 1 : 0, d_prefix_len_ptr, nullptr);
+              d_layer_bt_single, d_layer_bt_single ? 1 : 0, d_prefix_len_ptr, d_vis_bid);
         }
       } else if (kv_int8_) {
         kern::gpu::launch_qkv_prep_and_cache_write<true>(
@@ -3910,7 +3957,7 @@ class Fitq1Tp2Backend final : public EngineBackend {
               M, prefix_before, sm.n_head_local, sm.n_head_kv_local, ls.head_dim,
               ls.attn_scale, ls.attn_softcap, ls.is_sliding, ls.sliding_window, ring_or_cap,
               rs.d_positions, d_attn_slots, d_tm, rs.d_attn_out, k_scale_eff, v_scale_eff,
-              d_prefix_len_ptr, can_fuse_comb_sg ? &defer_comb : nullptr, d_layer_bt_single, nullptr);
+              d_prefix_len_ptr, can_fuse_comb_sg ? &defer_comb : nullptr, d_layer_bt_single, d_vis_bid);
         }
       } else {
         kern::gpu::launch_qkv_prep_and_cache_write<false>(
@@ -3938,7 +3985,7 @@ class Fitq1Tp2Backend final : public EngineBackend {
               M, prefix_before, sm.n_head_local, sm.n_head_kv_local, ls.head_dim,
               ls.attn_scale, ls.attn_softcap, ls.is_sliding, ls.sliding_window, ring_or_cap,
               rs.d_positions, d_attn_slots, d_tm, rs.d_attn_out, nullptr, nullptr,
-              d_prefix_len_ptr, can_fuse_comb_sg ? &defer_comb : nullptr, d_layer_bt_single, nullptr);
+              d_prefix_len_ptr, can_fuse_comb_sg ? &defer_comb : nullptr, d_layer_bt_single, d_vis_bid);
         }
       }
 
@@ -4038,6 +4085,7 @@ class Fitq1Tp2Backend final : public EngineBackend {
       // ========== 2. FFN SUB-LAYER ==========
       ptic();
       const int fn = rt.n_ff_local;
+      bool gate_rot_ready = ffn_in_ready;
       if (!ffn_in_ready) {
         const bool fused_ffn_nr =
             !cfg_.exact_fp32_fitq && rt.gu_share_rot && spec_.norm_kind == model::NormKind::RMSNorm && !rt.d_ffn_norm_bias &&
@@ -4046,12 +4094,15 @@ class Fitq1Tp2Backend final : public EngineBackend {
                 rs.d_x, rt.d_ffn_norm, spec_.rms_eps, spec_.norm_add_unit_offset,
                 rt.d_ffn_gate_sign_in, M, spec_.n_embd, rt.ffn_gate_rot_in,
                 rs.d_ffn_in_i8, rs.d_ffn_in_scale, rs.d_ffn_in_sum, nullptr, rs.compute_stream);
-        if (!fused_ffn_nr) {
+        if (fused_ffn_nr) {
+          gate_rot_ready = true;
+        } else {
           apply_norm(rs, rs.d_x, rt.d_ffn_norm, rt.d_ffn_norm_bias, M, rs.d_x_norm);
-          if (rt.gu_fused_ok || (!rt.ffn_up.is_exact && (!ls.has_ffn_gate || !rt.ffn_gate.is_exact))) {
+          if (rt.gu_fused_ok) {
             rotate_input(rs, rs.d_x_norm, rt.d_ffn_gate_sign_in, M, spec_.n_embd, rt.ffn_gate_rot_in,
                          rs.d_ffn_in_i8, rs.d_ffn_in_scale, rs.d_ffn_in_sum,
                          cfg_.exact_fp32_fitq ? rs.d_ffn_in_rot_f32 : rs.d_rot_f32_tmp);
+            gate_rot_ready = true;
           }
         }
       }
@@ -4071,6 +4122,12 @@ class Fitq1Tp2Backend final : public EngineBackend {
         add_bias(rs, rs.d_up_buf, fn, rt.d_b_ffn_up, M, fn);
       } else {
         if (ls.has_ffn_gate) {
+          if (!rt.ffn_gate.is_exact && !gate_rot_ready) {
+            rotate_input(rs, rs.d_x_norm, rt.d_ffn_gate_sign_in, M, spec_.n_embd, rt.ffn_gate_rot_in,
+                         rs.d_ffn_in_i8, rs.d_ffn_in_scale, rs.d_ffn_in_sum,
+                         cfg_.exact_fp32_fitq ? rs.d_ffn_in_rot_f32 : rs.d_rot_f32_tmp);
+            gate_rot_ready = true;
+          }
           linear_prerot(rs, rt.ffn_gate, M, rs.d_ffn_in_i8, rs.d_ffn_in_scale, rs.d_ffn_in_sum,
                         cfg_.exact_fp32_fitq ? rs.d_ffn_in_rot_f32 : nullptr,
                         rs.d_gate_buf, fn, false, nullptr, rs.d_x_norm, spec_.n_embd);
@@ -4080,7 +4137,7 @@ class Fitq1Tp2Backend final : public EngineBackend {
         const float* usc = rs.d_ffn_in_scale;
         const int32_t* usm = rs.d_ffn_in_sum;
         const float* uf32 = cfg_.exact_fp32_fitq ? rs.d_ffn_in_rot_f32 : nullptr;
-        if (!rt.gu_share_rot && !rt.ffn_up.is_exact) {
+        if (!rt.ffn_up.is_exact && !(gate_rot_ready && rt.gu_share_rot)) {
           rotate_input(rs, rs.d_x_norm, rt.d_ffn_up_sign_in, M, spec_.n_embd, rt.ffn_up_rot_in,
                        rs.d_act_i8, rs.d_act_scale, rs.d_act_sum, rs.d_rot_f32_tmp);
           ui8 = rs.d_act_i8;
@@ -4231,12 +4288,6 @@ class Fitq1Tp2Backend final : public EngineBackend {
         }
         for (auto& w : workers) w.join();
       }
-      for (const auto& sp : chunk_mm_spans) {
-        if (sp.num_tokens > 0 && sp.embeds_f32 && sp.token_offset >= 0 && sp.token_offset + sp.num_tokens <= M) {
-          std::memcpy(dst_buf + static_cast<size_t>(sp.token_offset) * spec_.n_embd,
-                      sp.embeds_f32, static_cast<size_t>(sp.num_tokens) * spec_.n_embd * sizeof(float));
-        }
-      }
     };
     float* h_emb_src = h_embd_stage_pin_;
     if (M > h_embd_stage_cap_ || !h_emb_src) {
@@ -4245,7 +4296,24 @@ class Fitq1Tp2Backend final : public EngineBackend {
     }
     fill_embeds(h_emb_src);
 
-    // 2. Upload embeddings + step metadata to BOTH GPUs in parallel.
+    // Build Gemma 4 bidirectional intra-image SWA block IDs when multimodal spans are present.
+    bool has_vision_blocks = false;
+    if (M >= 1 && spec_.family == model::Family::Gemma4 && !chunk_mm_spans.empty() &&
+        M <= static_cast<int>(ranks_[0].h_vision_block_id.size())) {
+      auto& h_bid = ranks_[0].h_vision_block_id;
+      std::fill_n(h_bid.data(), M, -1);
+      int next_bid = 0;
+      for (const auto& sp : chunk_mm_spans) {
+        if (sp.num_tokens > 0 && sp.embeds_f32 != nullptr &&
+            sp.token_offset >= 0 && sp.token_offset + sp.num_tokens <= M) {
+          std::fill_n(h_bid.data() + sp.token_offset, sp.num_tokens, next_bid++);
+        }
+      }
+      has_vision_blocks = (next_bid > 0);
+    }
+
+    // 2. Upload text embeddings -> apply optional text-only embed RMSNorm -> overlay multimodal spans
+    //    (exact match with `Fitq1EngineBackend`: image vectors are NOT re-normalized by text embed norm!).
     const size_t emb_bytes = static_cast<size_t>(M) * spec_.n_embd * sizeof(float);
     exec_->run_both([&](int r) {
       auto& rs = ranks_[r];
@@ -4253,6 +4321,19 @@ class Fitq1Tp2Backend final : public EngineBackend {
       if (spec_.has_embed_norm) {
         kern::gpu::k_rmsnorm_rows<<<M, 256, 0, rs.compute_stream>>>(
             rs.d_x, spec_.n_embd, nullptr, spec_.n_embd, spec_.rms_eps, false, rs.d_x, spec_.n_embd);
+      }
+      for (const auto& sp : chunk_mm_spans) {
+        if (sp.num_tokens > 0 && sp.embeds_f32 && sp.token_offset >= 0 && sp.token_offset + sp.num_tokens <= M) {
+          AXD_TP2_CK(cudaMemcpyAsync(rs.d_x + static_cast<size_t>(sp.token_offset) * spec_.n_embd,
+                                     sp.embeds_f32,
+                                     static_cast<size_t>(sp.num_tokens) * spec_.n_embd * sizeof(float),
+                                     cudaMemcpyHostToDevice, rs.compute_stream));
+        }
+      }
+      if (has_vision_blocks && rs.d_vision_block_id != nullptr) {
+        AXD_TP2_CK(cudaMemcpyAsync(rs.d_vision_block_id, ranks_[0].h_vision_block_id.data(),
+                                   static_cast<size_t>(M) * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, rs.compute_stream));
       }
       std::memcpy(rs.h_positions_pin, h_positions, static_cast<size_t>(M) * sizeof(int32_t));
       AXD_TP2_CK(cudaMemcpyAsync(rs.d_positions, rs.h_positions_pin,
@@ -4361,7 +4442,7 @@ class Fitq1Tp2Backend final : public EngineBackend {
                                 h_tree_mask != nullptr, false, last_token_logits_only, need_host_logits,
                                 want_top20, skip_lm_head, keep_device_logits, /*allow_ll128=*/true,
                                 batch_args ? nullptr : &rs.d_step_meta->prefix_len,
-                                batch_args, single_paged_slot, false);
+                                batch_args, single_paged_slot, /*has_vision_blocks=*/false, false);
               if (cudaStreamEndCapture(rs.compute_stream, &graphs[r]) == cudaSuccess && graphs[r] != nullptr) {
                 if (cudaGraphInstantiate(&execs[r], graphs[r], nullptr, nullptr, 0) == cudaSuccess) {
                   cap_ok[r] = true;
@@ -4396,7 +4477,7 @@ class Fitq1Tp2Backend final : public EngineBackend {
       run_tp2_body_rank(r, M, prefix_before, h_slots_swa != nullptr, h_slots_glob != nullptr,
                         h_tree_mask != nullptr, is_prefill_chunk, last_token_logits_only,
                         need_host_logits, want_top20, skip_lm_head, keep_device_logits,
-                        allow_ll128, nullptr, batch_args, single_paged_slot, prof_step);
+                        allow_ll128, nullptr, batch_args, single_paged_slot, has_vision_blocks, prof_step);
     });
   }
 
@@ -4478,6 +4559,7 @@ class Fitq1Tp2Backend final : public EngineBackend {
           fdev(rs.d_top20_s1_val); fdev(rs.d_top20_s1_idx);
           fdev(rs.d_top20_val); fdev(rs.d_top20_idx);
           fdev(rs.d_positions); fdev(rs.d_slots_swa); fdev(rs.d_slots_glob); fdev(rs.d_tree_mask);
+          fdev(rs.d_vision_block_id);
           fdev(rs.d_step_meta); fhost(rs.h_step_meta_pin);
           fhost(rs.h_positions_pin); fhost(rs.h_slots_swa_pin);
           fhost(rs.h_slots_glob_pin); fhost(rs.h_tree_mask_pin);
@@ -4614,16 +4696,33 @@ class Fitq1Tp2Backend final : public EngineBackend {
 
 bool can_use_fitq1_tp2(const fitq::Fitq1DenseWeights& weights,
                        const plan::SplitPlan& split_plan,
-                       const EngineConfig& cfg) {
-  if (cfg.devices.size() != 2) return false;
-  if (cfg.parallel_pref == plan::ParallelPref::Pipeline) return false;
-  if (!cfg.lora_adapters.empty()) return false;
-  if (cfg.parallel_pref == plan::ParallelPref::Auto && split_plan.tp_world != 2 &&
-      split_plan.ffn_vram_ratio < 0.999) {
+                       const EngineConfig& cfg,
+                       std::string* why_not) {
+  if (cfg.devices.size() != 2 || cfg.devices[0] == cfg.devices[1]) {
+    if (why_not) *why_not = "requires exactly 2 distinct GPUs";
+    return false;
+  }
+  if (cfg.parallel_pref == plan::ParallelPref::Pipeline) {
+    if (why_not) *why_not = "--parallel pp selected";
+    return false;
+  }
+  if (!cfg.lora_adapters.empty()) {
+    if (why_not) *why_not = "runtime LoRA adapters are not supported in TP=2";
+    return false;
+  }
+  if (split_plan.tp_world != 2) {
+    if (why_not) *why_not = "planner selected non-TP=2 mode (asymmetric or insufficient per-GPU VRAM)";
+    return false;
+  }
+  if (split_plan.ffn_vram_ratio < 0.999 ||
+      split_plan.attn_layers_in_vram < weights.spec.n_layer ||
+      split_plan.host_pinned_dma_bytes > 0 ||
+      split_plan.host_avx2_ram_bytes > 0) {
+    if (why_not) *why_not = "TP=2 requires 100% Full-VRAM weight residency per GPU";
     return false;
   }
   std::vector<Tp2LayerShardMeta> tmp;
-  return compute_fitq1_tp2_layer_shards(weights, tmp, nullptr);
+  return compute_fitq1_tp2_layer_shards(weights, tmp, why_not);
 }
 
 std::unique_ptr<EngineBackend> make_fitq1_tp2_engine_backend(const fitq::Fitq1DenseWeights& weights,

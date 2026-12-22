@@ -24,20 +24,22 @@
 #include <cstdint>
 #include <cstring>
 
+#include "multi/collective_policy.h"
+
 namespace axd::kern::tp2 {
 
 inline constexpr int kLl128RingSlots = 4;
 inline constexpr int kLl128ElemsPerCta = 512;
-inline constexpr int kLl128MaxElemsF16 = 2097152;  // 2M elems (covers M=256 * D=6656 = 1.70M in 1 CUDA Graph launch!)
-inline constexpr int kLl128MaxElemsF32 = 524288;   // 512K elems in exact FP32 mode (covers M=64 * D=6656)
+inline constexpr int kLl128MaxElemsF16 = static_cast<int>(axd::multi::kP2pLl128F16MaxElems);  // 2M elems (covers M=256 * D=6656 = 1.70M in 1 CUDA Graph launch!)
+inline constexpr int kLl128MaxElemsF32 = static_cast<int>(axd::multi::kP2pLl128F32MaxElems);  // 512K elems in exact FP32 mode (covers M=64 * D=6656)
 inline constexpr int kLl128MaxBlksF16 = (kLl128MaxElemsF16 + kLl128ElemsPerCta - 1) / kLl128ElemsPerCta;  // 4096
 inline constexpr int kLl128MaxBlksF32 = (kLl128MaxElemsF32 + kLl128ElemsPerCta - 1) / kLl128ElemsPerCta;  // 1024
 
 // Adaptive 3-Tier PCIe Host-DMA constants (for non-P2P / NODE / PHB multi-GPU topologies):
 //   Tier 1 (n <= kHostLl1281CtaMaxElems)  : 1-CTA Single-Flag Block-Scaled LL128-F16 (1x 64B flag, 20-30 us)
-//   Tier 2 (total_bytes < 2 MiB)          : Graph-Capturable 1-Barrier Rotating-Slot Hardware DMA (D2H + H2D)
-//   Tier 3 (total_bytes >= 2 MiB)         : Graph-Capturable 2-Stream 4-Chunk Full-Duplex Pipelined DMA (D2H || H2D)
-inline constexpr int kHostLl1281CtaMaxElems = 28672;  // M=1..4 at D=6656, M=1..8 at D=3328, M=1..14 at D=2048
+//   Tier 2 (total_bytes < 768 KiB)        : Graph-Capturable 1-Barrier Rotating-Slot Hardware DMA (D2H + H2D)
+//   Tier 3 (total_bytes >= 768 KiB)       : Graph-Capturable 2-Stream Pipe2/Pipe4 Full-Duplex Pipelined DMA (D2H || H2D)
+inline constexpr int kHostLl1281CtaMaxElems = static_cast<int>(axd::multi::kHostMailboxLl128MaxElems);  // M=1..4 at D=6656, M=1..8 at D=3328, M=1..14 at D=2048
 inline constexpr int kHostDmaPipeChunks = 4;
 inline constexpr size_t kHostDmaPipeMinBytes = 2ULL * 1024ULL * 1024ULL;  // 2 MiB wire crossover
 

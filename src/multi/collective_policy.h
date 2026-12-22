@@ -62,6 +62,10 @@ inline int collective_cta_cap_for_topology(const ExecTopologyDesc& topo,
   return 0;
 }
 
+inline constexpr int64_t kHostMailboxLl128MaxElems = 28672;  // Tier-1 1-CTA LL128 crossover (M=1..4 @ D=6656); above uses Host-DMA
+inline constexpr int64_t kP2pLl128F16MaxElems = 2097152;
+inline constexpr int64_t kP2pLl128F32MaxElems = 524288;
+
 inline CollectivePlan plan_dense_collective(const ExecTopologyDesc& topo,
                                             int M,
                                             int D,
@@ -86,9 +90,9 @@ inline CollectivePlan plan_dense_collective(const ExecTopologyDesc& topo,
   const bool low_prec_ok = allow_symmetric_wire_f16(!exact_fp32, require_batch_invariance, verify, env_f16_on);
   const int64_t total_elems = static_cast<int64_t>(std::max(0, M)) * static_cast<int64_t>(std::max(0, D));
   const int total_blks = static_cast<int>((total_elems + 511) / 512);
-  constexpr int64_t kLl128F16MaxElems = 2097152;
-  constexpr int64_t kLl128F32MaxElems = 524288;
-  const int64_t ll128_cap = low_prec_ok ? kLl128F16MaxElems : kLl128F32MaxElems;
+  const int64_t ll128_cap = (topo.link_kind == CommLinkKind::HostMailbox)
+                                ? kHostMailboxLl128MaxElems
+                                : (low_prec_ok ? kP2pLl128F16MaxElems : kP2pLl128F32MaxElems);
 
   plan.use_low_precision_wire = low_prec_ok;
   if (total_elems <= 0 || total_elems > ll128_cap) {
@@ -101,7 +105,7 @@ inline CollectivePlan plan_dense_collective(const ExecTopologyDesc& topo,
   if (topo.link_kind == CommLinkKind::HostMailbox) {
     plan.path = CollectivePath::HostRingLl128;
     plan.use_direct_push = false;
-    plan.cta_cap = collective_cta_cap_for_topology(topo, total_blks, 32);
+    plan.cta_cap = 1;  // Tier-1 single-CTA single-flag LL128 matching Fitq1Tp2Backend
     return plan;
   }
 

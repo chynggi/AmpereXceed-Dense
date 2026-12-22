@@ -1792,6 +1792,7 @@ struct DFlashDrafter::Impl {
   float eff_embd_scale = 1.0f;
   bool use_wmma_fp16 = false;
   bool fitq_uses_wmma = false;
+  bool async_ingest_pending = false;
 
   double total_ms = 0.0;
   double last_prop_ms = 0.0;
@@ -2784,6 +2785,9 @@ void DFlashDrafter::ingest_indexed_taps(const uint16_t* d_taps_bf16,
   if (sync_after) {
     AXD_DF_CK(cudaStreamSynchronize(impl_->stream));
     impl_->row_idx_event_pending = false;
+    impl_->async_ingest_pending = false;
+  } else {
+    impl_->async_ingest_pending = true;
   }
   impl_->slot_committed[0] = start_pos + total;
   impl_->slot_max_committed[0] = std::max(impl_->slot_max_committed[0], impl_->slot_committed[0]);
@@ -2874,6 +2878,9 @@ void DFlashDrafter::ingest_batch_indexed_taps_single(const uint16_t* d_taps_bf16
   if (sync_after) {
     AXD_DF_CK(cudaStreamSynchronize(impl_->stream));
     impl_->row_idx_event_pending = false;
+    impl_->async_ingest_pending = false;
+  } else {
+    impl_->async_ingest_pending = true;
   }
   if (!peer_r1_) {
     const auto t1 = std::chrono::steady_clock::now();
@@ -2888,6 +2895,7 @@ void DFlashDrafter::sync_stream() const {
         AXD_DF_CK(cudaSetDevice(impl_->device));
         AXD_DF_CK(cudaStreamSynchronize(impl_->stream));
         impl_->row_idx_event_pending = false;
+        impl_->async_ingest_pending = false;
       } else {
         peer_r1_->sync_stream();
       }
@@ -2897,6 +2905,7 @@ void DFlashDrafter::sync_stream() const {
   AXD_DF_CK(cudaSetDevice(impl_->device));
   AXD_DF_CK(cudaStreamSynchronize(impl_->stream));
   impl_->row_idx_event_pending = false;
+  impl_->async_ingest_pending = false;
 }
 
 void DFlashDrafter::propose_block(int32_t root_token,
@@ -3348,6 +3357,7 @@ void DFlashDrafter::propose_block(int32_t root_token,
   }
   AXD_DF_CK(cudaStreamSynchronize(impl_->stream));
   impl_->row_idx_event_pending = false;
+  impl_->async_ingest_pending = false;
 
   {
     const int top_k = impl_->proposal_top_k_val;
@@ -3731,7 +3741,7 @@ void DFlashDrafter::propose_batch(std::span<const BatchDraftRequest> reqs,
     propose_batch_single(reqs, outs, want_proposals, /*record_stats=*/true);
     return;
   }
-  if (C == 1 && reqs[0].slot_id == 0) {
+  if (C == 1 && reqs[0].slot_id == 0 && !peer_r1_->impl_->async_ingest_pending) {
     propose_batch_single(reqs, outs, want_proposals, /*record_stats=*/true);
     return;
   }
@@ -3761,9 +3771,20 @@ void DFlashDrafter::propose_batch(std::span<const BatchDraftRequest> reqs,
   const auto t0 = std::chrono::steady_clock::now();
   impl_->target.tp2_executor()->run_both([&](int r) {
     if (r == 0) {
-      if (!reqs0.empty()) propose_batch_single(reqs0, outs0, want_proposals, /*record_stats=*/false);
+      if (!reqs0.empty()) {
+        propose_batch_single(reqs0, outs0, want_proposals, /*record_stats=*/false);
+      } else if (impl_->async_ingest_pending) {
+        AXD_DF_CK(cudaSetDevice(impl_->device));
+        AXD_DF_CK(cudaStreamSynchronize(impl_->stream));
+        impl_->row_idx_event_pending = false;
+        impl_->async_ingest_pending = false;
+      }
     } else {
-      if (!reqs1.empty()) peer_r1_->propose_batch_single(reqs1, outs1, want_proposals, /*record_stats=*/false);
+      if (!reqs1.empty()) {
+        peer_r1_->propose_batch_single(reqs1, outs1, want_proposals, /*record_stats=*/false);
+      } else if (peer_r1_->impl_->async_ingest_pending) {
+        peer_r1_->sync_stream();
+      }
     }
   });
   for (size_t k = 0; k < idx0.size(); ++k) outs[static_cast<size_t>(idx0[k])] = std::move(outs0[k]);
@@ -3786,7 +3807,15 @@ void DFlashDrafter::propose_batch_single(std::span<const BatchDraftRequest> reqs
   // Fast path: single request on slot 0 delegates directly to CUDA-Graph `propose_block`!
   if (C == 1 && reqs[0].slot_id == 0) {
     const auto& r = reqs[0];
-    if (r.verify_size <= 1) return;
+    if (r.verify_size <= 1) {
+      if (impl_->async_ingest_pending) {
+        AXD_DF_CK(cudaSetDevice(impl_->device));
+        AXD_DF_CK(cudaStreamSynchronize(impl_->stream));
+        impl_->row_idx_event_pending = false;
+        impl_->async_ingest_pending = false;
+      }
+      return;
+    }
     const int q_len = std::min(r.verify_size, impl_->spec.block_size);
     const int n_draft = (r.max_draft_out > 0 && r.max_draft_out < (q_len - 1)) ? r.max_draft_out : (q_len - 1);
     auto& o = outs[0];
@@ -4247,6 +4276,7 @@ void DFlashDrafter::propose_batch_single(std::span<const BatchDraftRequest> reqs
                             cudaMemcpyDeviceToHost, impl_->stream));
   AXD_DF_CK(cudaStreamSynchronize(impl_->stream));
   impl_->row_idx_event_pending = false;
+  impl_->async_ingest_pending = false;
 
   for (int i = 0; i < C; ++i) {
     auto& o = outs[static_cast<size_t>(i)];

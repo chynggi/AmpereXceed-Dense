@@ -967,7 +967,28 @@ bool ContinuousBatchScheduler::step_one_prefill_chunk() {
 
   ActiveSlot& slot = slots_[static_cast<size_t>(chosen)];
   const int total_prompt = static_cast<int>(slot.req.prompt_tokens.size());
-  const int chunk_len = std::min(prefill_chunk_size_, total_prompt - slot.prefill_cursor);
+  const int engine_max_batch = std::max(1, target_.max_batch_tokens());
+  if (!slot.req.cfg.mm_spans.empty()) {
+    try {
+      engine::validate_prefill_mm_spans(target_.spec().family, target_.spec().n_embd,
+                                        static_cast<size_t>(total_prompt),
+                                        static_cast<size_t>(engine_max_batch),
+                                        slot.req.cfg.mm_spans);
+    } catch (const std::exception& e) {
+      finish_slot(slot, /*cancelled=*/false, e.what());
+      return true;
+    }
+  }
+  const int pref_chunk = std::min(prefill_chunk_size_, engine_max_batch);
+  const int chunk_len = static_cast<int>(engine::plan_prefill_chunk_size(
+      target_.spec().family,
+      static_cast<size_t>(slot.prefill_cursor),
+      static_cast<size_t>(total_prompt),
+      target_.slot_seq_len(chosen),
+      static_cast<size_t>(pref_chunk),
+      /*l2_adaptive_pf_chunk=*/false,
+      slot.req.cfg.mm_spans,
+      static_cast<size_t>(engine_max_batch)));
   const bool is_last_chunk = (slot.prefill_cursor + chunk_len == total_prompt);
 
   // Slice multimodal spans overlapping [slot.prefill_cursor, slot.prefill_cursor + chunk_len)

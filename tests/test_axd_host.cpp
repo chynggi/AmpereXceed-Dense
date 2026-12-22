@@ -2347,11 +2347,47 @@ void test_v075_all28_ggml_mxfp4_and_rope_freqs() {
                      std::fabs(o256[64] - 0.5f) < 1e-6f,
                  "TQ2_0 exact dequant");
 
+      // MXFP4 GGML ground-truth indexing: low nibbles -> y[0..15], high nibbles -> y[16..31].
       uint8_t mxfp4[17]{};
       mxfp4[0] = 128u;  // 2^(128-127) = 2.0
-      mxfp4[1] = 0x92u; // lo=2 (+1.0 -> +2.0), hi=9 (-0.5 -> -1.0)
+      mxfp4[1] = 0x92u; // i=0: lo=2 (+1.0 -> y[0]=+2.0), hi=9 (-0.5 -> y[16]=-1.0)
+      mxfp4[2] = 0xB3u; // i=1: lo=3 (+1.5 -> y[1]=+3.0), hi=11 (-1.5 -> y[17]=-3.0)
+      mxfp4[16] = 0xF7u; // i=15: lo=7 (+6.0 -> y[15]=+12.0), hi=15 (-6.0 -> y[31]=-12.0)
       vx::quant::dequant_row(static_cast<uint32_t>(vx::GgmlType::MXFP4), mxfp4, 32, o32);
-      AXD_EXPECT(std::fabs(o32[0] - 2.0f) < 1e-6f && std::fabs(o32[1] - (-1.0f)) < 1e-6f, "MXFP4 exact dequant");
+      AXD_EXPECT(std::fabs(o32[0] - 2.0f) < 1e-6f && std::fabs(o32[1] - 3.0f) < 1e-6f &&
+                     std::fabs(o32[2]) < 1e-6f && std::fabs(o32[15] - 12.0f) < 1e-6f &&
+                     std::fabs(o32[16] - (-1.0f)) < 1e-6f && std::fabs(o32[17] - (-3.0f)) < 1e-6f &&
+                     std::fabs(o32[18]) < 1e-6f && std::fabs(o32[31] - (-12.0f)) < 1e-6f,
+                 "MXFP4 GGML split-half exact dequant (all 32 elems)");
+
+      // GGML_NVFP4 (type 40, 64 elems, 36B): 4 subblocks of 16 elems; per subblock low -> out[0..7], high -> out[8..15].
+      uint8_t nvfp4[36]{};
+      nvfp4[0] = 0x38u;  // sb0: exp=7, mant=0 -> 1.0
+      nvfp4[1] = 0x40u;  // sb1: exp=8, mant=0 -> 2.0
+      nvfp4[2] = 0x04u;  // sb2: subnormal exp=0, mant=4 -> 4/512 = 1/128
+      nvfp4[3] = 0x7Fu;  // sb3: NaN/invalid -> 0.0
+      nvfp4[4 + 0] = 0x92u;  // sb0 i=0: lo=2 (+1.0), hi=9 (-0.5) -> y[0]=+1.0, y[8]=-0.5
+      nvfp4[4 + 7] = 0xF7u;  // sb0 i=7: lo=7 (+6.0), hi=15 (-6.0) -> y[7]=+6.0, y[15]=-6.0
+      nvfp4[4 + 8] = 0xC4u;  // sb1 i=0: lo=4 (+2.0*2=+4.0), hi=12 (-2.0*2=-4.0) -> y[16]=+4.0, y[24]=-4.0
+      nvfp4[4 + 16] = 0xE6u; // sb2 i=0: lo=6 (+4.0/128), hi=14 (-4.0/128) -> y[32]=+0.03125, y[40]=-0.03125
+      nvfp4[4 + 24] = 0x77u; // sb3 i=0: scale=0 -> y[48]=0, y[56]=0
+      float o64[64]{};
+      vx::quant::dequant_row(static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4), nvfp4, 64, o64);
+      AXD_EXPECT(std::fabs(o64[0] - 1.0f) < 1e-6f && std::fabs(o64[1]) < 1e-6f &&
+                     std::fabs(o64[7] - 6.0f) < 1e-6f && std::fabs(o64[8] - (-0.5f)) < 1e-6f &&
+                     std::fabs(o64[15] - (-6.0f)) < 1e-6f &&
+                     std::fabs(o64[16] - 4.0f) < 1e-6f && std::fabs(o64[24] - (-4.0f)) < 1e-6f &&
+                     std::fabs(o64[32] - 0.03125f) < 1e-6f && std::fabs(o64[40] - (-0.03125f)) < 1e-6f &&
+                     std::fabs(o64[48]) < 1e-6f && std::fabs(o64[56]) < 1e-6f,
+                 "GGML_NVFP4 4-subblock split-half exact dequant (all 64 elems)");
+
+      // Single-source-of-truth capability table agreement across Host, GPU, and DFlash!
+      AXD_EXPECT(vx::quant::can_dequant_type(static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4)) &&
+                     vx::quant::can_gpu_linear_type(static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4)) &&
+                     vx::is_standard_ggml_gpu_type(static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4)) &&
+                     axd::spec::df_type_is_standard_ggml_gpu(static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4)) &&
+                     !vx::quant::can_gpu_linear_type(999u),
+                 "Unified Host/GPU/DFlash GGML support table matches GGML_NVFP4 and rejects unknown types");
     }
   }
 
@@ -3159,6 +3195,100 @@ void test_v075_m32_spectree_dflash_unbiased_and_mm_chunking() {
                  "Gemma 4 Layer-0 SWA attends bidirectionally inside image span [2,8) (even M<16) while keeping text pos 1 causal");
       std::printf(" [PASS] v0.7.5 Live GPU CUDA Graph Isolation & Gemma 4 Bidir Image SWA (text_diff=%d, img0_diff=%d/256)\n",
                   diff_text_pos1, diff_img_pos2);
+
+      // 4) Scheduler vision-safe chunk expansion (prefill_chunk=128 < image_tokens=256 <= engine max_batch=512)
+      {
+        const float dummy_e = 0.0f;
+        const axd::engine::MultimodalEmbedSpan sp_sched[2] = {
+            {10, 256, &dummy_e, 256, 256},
+            {270, 256, &dummy_e, 256, 256},
+        };
+        const size_t c0 = axd::engine::plan_prefill_chunk_size(
+            axd::model::Family::Gemma4, 0, 560, 0, 128, false, sp_sched, 512);
+        const size_t c1 = axd::engine::plan_prefill_chunk_size(
+            axd::model::Family::Gemma4, 10, 560, 10, 128, false, sp_sched, 512);
+        const size_t c2 = axd::engine::plan_prefill_chunk_size(
+            axd::model::Family::Gemma4, 270, 560, 270, 128, false, sp_sched, 512);
+        AXD_EXPECT(c0 == 10 && c1 == 260 && c2 == 290,
+                   "Continuous batching prefill chunk planner expands to engine max_batch at Gemma 4 image start without splitting either image");
+      }
+
+      // 5) Gemma 4 tools + enable_thinking + response_format=json_object channel separation (streaming + non-streaming)
+      {
+        axd::server::Gemma4ControlTokens ctrl{};
+        axd::server::ToolDef tool_fn;
+        tool_fn.name = "get_weather";
+        std::vector<axd::server::ToolDef> tools = {tool_fn};
+        const std::string raw = "<|channel>thought\nDeciding JSON response.<channel|>{\"answer\":42}";
+
+        // Non-streaming (single chunk)
+        axd::server::Gemma4OutputStreamParser p_batch(
+            nullptr, ctrl, /*parse_channels=*/true, /*initial_in_thought=*/false,
+            tools, /*tools_active=*/true, axd::server::ToolChoiceMode::Auto, "", true);
+        axd::server::MuseParsedChunk c_b1, c_b2;
+        p_batch.push_text(raw, c_b1);
+        p_batch.finish(c_b2);
+        const std::string r_b = c_b1.reasoning_delta + c_b2.reasoning_delta;
+        const std::string t_b = c_b1.content_delta + c_b2.content_delta;
+        AXD_EXPECT(r_b == "Deciding JSON response." && t_b == "{\"answer\":42}",
+                   "Gemma 4 non-streaming tools+JSON+thinking separates thought channel cleanly");
+
+        // Streaming (1 byte at a time)
+        axd::server::Gemma4OutputStreamParser p_stream(
+            nullptr, ctrl, /*parse_channels=*/true, /*initial_in_thought=*/false,
+            tools, /*tools_active=*/true, axd::server::ToolChoiceMode::Auto, "", true);
+        std::string r_s, t_s;
+        for (size_t i = 0; i < raw.size(); ++i) {
+          axd::server::MuseParsedChunk ck;
+          p_stream.push_text(std::string_view(raw.data() + i, 1), ck);
+          r_s += ck.reasoning_delta;
+          t_s += ck.content_delta;
+        }
+        axd::server::MuseParsedChunk ck_fin;
+        p_stream.finish(ck_fin);
+        r_s += ck_fin.reasoning_delta;
+        t_s += ck_fin.content_delta;
+        AXD_EXPECT(r_s == "Deciding JSON response." && t_s == "{\"answer\":42}",
+                   "Gemma 4 1-byte streaming tools+JSON+thinking separates thought channel with 0% marker leak");
+      }
+
+      // 6) Multi-GPU 2-stage pipeline preserves Gemma 4 bidirectional vision mask on subsequent stages!
+      {
+        const auto syn4 = axd::ref::make_synthetic_gemma4_fitq(
+            4, 256, 512, 64, static_cast<uint32_t>(vx::GgmlType::FITQ_T4), /*swa_window=*/64, /*use_gpu_encoder=*/false);
+        axd::plan::PlanOptions po1;
+        po1.max_context = 512;
+        po1.spec_window_m = 16;
+        po1.kv_fp8_or_q8 = true;
+        po1.devices = {0};
+        const auto plan1 = axd::plan::build_split_plan(syn4.spec, axd::plan::make_preset_card("rtx3090-24g"), po1);
+
+        axd::plan::PlanOptions po2 = po1;
+        po2.devices = {0, 0};
+        po2.device_vram_free_bytes = {24ull << 30, 24ull << 30};
+        const auto plan2 = axd::plan::build_split_plan(syn4.spec, axd::plan::make_preset_card("rtx3090-24g"), po2);
+
+        axd::engine::EngineConfig ec1;
+        ec1.device = 0;
+        ec1.devices = {0};
+        ec1.max_context = 512;
+        axd::engine::EngineConfig ec2 = ec1;
+        ec2.devices = {0, 0};
+
+        axd::engine::HybridDenseEngine eng1(syn4, plan1, ec1);
+        axd::engine::HybridDenseEngine eng2(syn4, plan2, ec2);
+
+        std::vector<float> logits1(syn4.spec.n_vocab, 0.0f), logits2(syn4.spec.n_vocab, 0.0f);
+        (void)eng1.prefill(short_mm, logits1.data(), std::span<const axd::engine::MultimodalEmbedSpan>(&sp_a, 1));
+        (void)eng2.prefill(short_mm, logits2.data(), std::span<const axd::engine::MultimodalEmbedSpan>(&sp_a, 1));
+        float max_diff = 0.0f;
+        for (size_t i = 0; i < logits1.size(); ++i) {
+          max_diff = std::max(max_diff, std::fabs(logits1[i] - logits2[i]));
+        }
+        AXD_EXPECT(max_diff < 1e-3f,
+                   "2-stage multi-GPU pipeline preserves Gemma 4 bidirectional vision mask across later stages");
+        std::printf(" [PASS] v0.7.5 Multi-GPU 2-Stage Gemma 4 Bidir Vision Parity (max_logit_diff=%.2e)\n", max_diff);
+      }
     }
   }
 #endif

@@ -18,8 +18,10 @@
 #include <mma.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <mutex>
 
 #include "kern/arch_policy.cuh"
 #include "model/dense_model.h"
@@ -63,9 +65,62 @@ __device__ __forceinline__ float fast_tanhf(float x) {
 #endif
 }
 
+inline constexpr int kAxdMaxCudaDevices = 64;
+
+struct AxdGpuDevInfo {
+  int cc_major = 7;
+  int cc_minor = 0;
+  int sms = 28;
+  int max_smem = 49152;
+  size_t l2_bytes = 6ull << 20;
+};
+
+inline AxdGpuDevInfo axd_current_gpu_info(int* out_dev = nullptr) {
+  static std::atomic<uint8_t> s_ready[kAxdMaxCudaDevices]{};
+  static AxdGpuDevInfo s_info[kAxdMaxCudaDevices]{};
+  static std::mutex s_mu;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) dev = 0;
+  if (out_dev) *out_dev = dev;
+  if (dev < kAxdMaxCudaDevices && s_ready[dev].load(std::memory_order_acquire) != 0) {
+    return s_info[dev];
+  }
+  AxdGpuDevInfo info{};
+  int maj = 7, min_v = 0, sms = 28, max_smem = 49152, l2_b = 6 << 20;
+  if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess || maj <= 0) maj = 7;
+  if (cudaDeviceGetAttribute(&min_v, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess || min_v < 0) min_v = 0;
+  if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sms <= 0) sms = 28;
+  if (cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess || max_smem < 49152) {
+    max_smem = 49152;
+  }
+  if (cudaDeviceGetAttribute(&l2_b, cudaDevAttrL2CacheSize, dev) != cudaSuccess || l2_b < (2 << 20)) {
+    l2_b = 6 << 20;
+  }
+  info.cc_major = maj;
+  info.cc_minor = min_v;
+  info.sms = sms;
+  info.max_smem = max_smem;
+  info.l2_bytes = static_cast<size_t>(l2_b);
+  if (dev < kAxdMaxCudaDevices) {
+    std::lock_guard<std::mutex> lk(s_mu);
+    if (s_ready[dev].load(std::memory_order_relaxed) == 0) {
+      s_info[dev] = info;
+      s_ready[dev].store(1, std::memory_order_release);
+    }
+    return s_info[dev];
+  }
+  return info;
+}
+
+struct AxdSmemAttrCache {
+  std::atomic<uint8_t> done[kAxdMaxCudaDevices]{};
+};
+
 template <typename KernelT>
-inline bool axd_configure_smem_attr(KernelT fn, int dyn_smem_bytes, bool& flag, cudaStream_t stream) {
-  if (flag) return true;
+inline bool axd_configure_smem_attr(KernelT fn, int dyn_smem_bytes, AxdSmemAttrCache& cache, cudaStream_t stream) {
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) dev = 0;
+  if (dev < kAxdMaxCudaDevices && cache.done[dev].load(std::memory_order_acquire) != 0) return true;
   cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
   if (stream != nullptr && cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
       cap_st != cudaStreamCaptureStatusNone) {
@@ -80,7 +135,7 @@ inline bool axd_configure_smem_attr(KernelT fn, int dyn_smem_bytes, bool& flag, 
   } else if (dyn_smem_bytes > 0) {
     (void)cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, dyn_smem_bytes);
   }
-  flag = true;
+  if (dev < kAxdMaxCudaDevices) cache.done[dev].store(1, std::memory_order_release);
   return true;
 }
 
@@ -5241,30 +5296,12 @@ inline void launch_flash_attention(
     FlashSpecDeferCombine* defer_combine = nullptr,
     const int32_t* d_block_table = nullptr,
     const int32_t* d_vision_block_id = nullptr) {
-  static int cached_cc = 0;
-  static int cached_cc_min = 0;
-  static int cached_sms = 0;
-  static int cached_max_smem = 49152;
-  static size_t cached_l2_bytes = 6ull << 20;
-  if (cached_cc == 0) {
-    int dev = 0;
-    (void)cudaGetDevice(&dev);
-    int maj = 7, min_v = 0, sms = 28, max_smem = 49152, l2_b = 6 << 20;
-    if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess || maj <= 0) maj = 7;
-    if (cudaDeviceGetAttribute(&min_v, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess || min_v < 0) min_v = 0;
-    if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sms <= 0) sms = 28;
-    if (cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess || max_smem < 49152) {
-      max_smem = 49152;
-    }
-    if (cudaDeviceGetAttribute(&l2_b, cudaDevAttrL2CacheSize, dev) != cudaSuccess || l2_b < (2 << 20)) {
-      l2_b = 6 << 20;
-    }
-    cached_cc = maj;
-    cached_cc_min = min_v;
-    cached_sms = sms;
-    cached_max_smem = max_smem;
-    cached_l2_bytes = static_cast<size_t>(l2_b);
-  }
+  const AxdGpuDevInfo ginfo = axd_current_gpu_info();
+  const int cached_cc = ginfo.cc_major;
+  const int cached_cc_min = ginfo.cc_minor;
+  const int cached_sms = ginfo.sms;
+  const int cached_max_smem = ginfo.max_smem;
+  const size_t cached_l2_bytes = ginfo.l2_bytes;
   const bool prefill_eligible =
       ((M >= 16) || (M >= 1 && d_vision_block_id != nullptr)) &&
       d_tree_mask == nullptr && d_kv_slots == nullptr && d_prefix_len_ptr == nullptr &&
@@ -5277,7 +5314,7 @@ inline void launch_flash_attention(
   // 1) Ampere/Ada/Blackwell 2x Full-Rate `m16n8k16` FlashPrefill for Gemma 4 Global `D=512` (96 KiB XOR SMEM, Split-D)
   if (prefill_eligible && cached_cc >= 8 && head_dim == 512 && d_vision_block_id == nullptr &&
       cached_max_smem >= static_cast<int>(sizeof(FlashPrefillSm86D512Smem))) {
-    static bool pf_d512_ng = false, pf_d512_hg = false;
+    static AxdSmemAttrCache pf_d512_ng{}, pf_d512_hg{};
     const int gqa = n_head / n_head_kv;
     const unsigned n_qt = static_cast<unsigned>((M * gqa + 63) / 64);
     if (use_head_grouped &&
@@ -5303,7 +5340,7 @@ inline void launch_flash_attention(
   // 2) Ampere/Ada/Blackwell 2x Full-Rate `m16n8k16` FlashPrefill for Gemma 4 Local `D=256` (+ Bidirectional Vision Blocks!)
   if (prefill_eligible && cached_cc >= 8 && head_dim == 256 &&
       cached_max_smem >= static_cast<int>(sizeof(FlashPrefillSm86D256Smem))) {
-    static bool pf_d256_ng = false, pf_d256_hg = false;
+    static AxdSmemAttrCache pf_d256_ng{}, pf_d256_hg{};
     const int gqa = n_head / n_head_kv;
     const unsigned n_qt = static_cast<unsigned>((M * gqa + 63) / 64);
     if (use_head_grouped && d_vision_block_id == nullptr &&
@@ -5333,7 +5370,7 @@ inline void launch_flash_attention(
     const dim3 grid(static_cast<unsigned>(n_head_kv),
                     static_cast<unsigned>((total_q + FlashPrefillWmmaSmem::kBQ - 1) / FlashPrefillWmmaSmem::kBQ));
     if (cached_cc >= 8 && head_dim == 128) {
-      static bool sm86_attr_ng = false, sm86_attr_hg = false;
+      static AxdSmemAttrCache sm86_attr_ng{}, sm86_attr_hg{};
       const unsigned n_qt = static_cast<unsigned>((total_q + 127) / 128);
       if (use_head_grouped) {
         (void)axd_configure_smem_attr(k_flash_prefill_m16n8k16_d128_sm86<KV_INT8, true>, 0, sm86_attr_hg, stream);
@@ -5353,12 +5390,8 @@ inline void launch_flash_attention(
       return;
     }
     if (cached_cc == 7 && cached_cc_min == 0 && head_dim == 128 && d_block_table == nullptr) {
-      static bool sm70_attr_set = false;
-      if (!sm70_attr_set) {
-        (void)cudaFuncSetAttribute(k_flash_prefill_m8n8k4_d128_sm70<KV_INT8>,
-                                   cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        sm70_attr_set = true;
-      }
+      static AxdSmemAttrCache sm70_attr_set{};
+      (void)axd_configure_smem_attr(k_flash_prefill_m8n8k4_d128_sm70<KV_INT8>, 0, sm70_attr_set, stream);
       const dim3 sm70_grid(static_cast<unsigned>(n_head_kv),
                            static_cast<unsigned>((total_q + 127) / 128));
       k_flash_prefill_m8n8k4_d128_sm70<KV_INT8><<<sm70_grid, 256, 0, stream>>>(
@@ -5368,31 +5401,21 @@ inline void launch_flash_attention(
       return;
     }
     constexpr size_t smem_bytes = sizeof(FlashPrefillWmmaSmem);
-    static bool attr_set = false;
-    if (!attr_set) {
-      auto cfg_fn = [&](auto fn_ptr) {
-        (void)cudaFuncSetAttribute(fn_ptr, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        if (smem_bytes >= 48 * 1024) {
-          (void)cudaFuncSetAttribute(fn_ptr, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                     static_cast<int>(smem_bytes));
-        }
-      };
-      cfg_fn(k_flash_prefill_wmma_gqa<KV_INT8, 0>);
-      cfg_fn(k_flash_prefill_wmma_gqa<KV_INT8, 8>);
-      cfg_fn(k_flash_prefill_wmma_gqa<KV_INT8, 16>);
-      attr_set = true;
-    }
+    static AxdSmemAttrCache wmma_attr0{}, wmma_attr8{}, wmma_attr16{};
     if (head_dim == 128) {
+      (void)axd_configure_smem_attr(k_flash_prefill_wmma_gqa<KV_INT8, 8>, static_cast<int>(smem_bytes), wmma_attr8, stream);
       k_flash_prefill_wmma_gqa<KV_INT8, 8><<<grid, 128, smem_bytes, stream>>>(
           d_q, d_k_cache, d_v_cache, M, prefix_len, n_head, n_head_kv, head_dim,
           attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
           d_attn_out, d_k_scale, d_v_scale, d_block_table);
     } else if (head_dim == 256) {
+      (void)axd_configure_smem_attr(k_flash_prefill_wmma_gqa<KV_INT8, 16>, static_cast<int>(smem_bytes), wmma_attr16, stream);
       k_flash_prefill_wmma_gqa<KV_INT8, 16><<<grid, 128, smem_bytes, stream>>>(
           d_q, d_k_cache, d_v_cache, M, prefix_len, n_head, n_head_kv, head_dim,
           attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
           d_attn_out, d_k_scale, d_v_scale, d_block_table);
     } else {
+      (void)axd_configure_smem_attr(k_flash_prefill_wmma_gqa<KV_INT8, 0>, static_cast<int>(smem_bytes), wmma_attr0, stream);
       k_flash_prefill_wmma_gqa<KV_INT8, 0><<<grid, 128, smem_bytes, stream>>>(
           d_q, d_k_cache, d_v_cache, M, prefix_len, n_head, n_head_kv, head_dim,
           attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
@@ -5433,7 +5456,7 @@ inline void launch_flash_attention(
                          static_cast<unsigned>(n_q_tiles),
                          static_cast<unsigned>(n_splits));
     if (head_dim == 128) {
-      static bool spec_c100_set = false;
+      static AxdSmemAttrCache spec_c100_set{};
       (void)axd_configure_smem_attr(k_flash_spec_m16n8k16_d128_sm86<KV_INT8>, 0, spec_c100_set, stream);
       k_flash_spec_m16n8k16_d128_sm86<KV_INT8><<<spec_grid, 128, 0, stream>>>(
           d_q, d_k_cache, d_v_cache, M, prefix_len, n_head, n_head_kv,
@@ -5455,7 +5478,7 @@ inline void launch_flash_attention(
       return;
     }
     if (head_dim == 256 && cached_max_smem >= static_cast<int>(sizeof(FlashSpecSm86D256Smem))) {
-      static bool spec_d256_attr = false;
+      static AxdSmemAttrCache spec_d256_attr{};
       if (axd_configure_smem_attr(k_flash_tc_spec_batch_d256_sm86<KV_INT8, false>,
                                   static_cast<int>(sizeof(FlashSpecSm86D256Smem)), spec_d256_attr, stream)) {
         k_flash_tc_spec_batch_d256_sm86<KV_INT8, false><<<spec_grid, 128, sizeof(FlashSpecSm86D256Smem), stream>>>(
@@ -5479,7 +5502,7 @@ inline void launch_flash_attention(
       }
     }
     if (head_dim == 512 && cached_max_smem >= static_cast<int>(sizeof(FlashSpecSm86D512Smem))) {
-      static bool spec_d512_attr = false;
+      static AxdSmemAttrCache spec_d512_attr{};
       if (axd_configure_smem_attr(k_flash_tc_spec_batch_d512_sm86<KV_INT8, false>,
                                   static_cast<int>(sizeof(FlashSpecSm86D512Smem)), spec_d512_attr, stream)) {
         k_flash_tc_spec_batch_d512_sm86<KV_INT8, false><<<spec_grid, 128, sizeof(FlashSpecSm86D512Smem), stream>>>(
@@ -6595,20 +6618,10 @@ static __global__ void __launch_bounds__(256, 2) k_flash_batch_prefill_m16n8k16_
 inline int compute_flash_batch_splits(int total_M, int n_seqs, int max_seq_toks, int max_prefix_len,
                                       int n_head, int n_head_kv, int head_dim,
                                       bool is_sliding, int sliding_window) {
-  static int cached_cc = -1;
-  static int cached_sms = 28;
-  static int cached_max_smem = 49152;
-  if (cached_cc < 0) {
-    int dev = 0;
-    cudaDeviceProp prop{};
-    if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
-      cached_cc = prop.major;
-      cached_sms = std::max(1, prop.multiProcessorCount);
-      cached_max_smem = static_cast<int>(prop.sharedMemPerBlockOptin);
-    } else {
-      cached_cc = 7;
-    }
-  }
+  const AxdGpuDevInfo ginfo = axd_current_gpu_info();
+  const int cached_cc = ginfo.cc_major;
+  const int cached_sms = ginfo.sms;
+  const int cached_max_smem = ginfo.max_smem;
   const bool d_ok = (head_dim == 128) ||
                     (head_dim == 256 && cached_max_smem >= static_cast<int>(sizeof(FlashSpecSm86D256Smem))) ||
                     (head_dim == 512 && cached_max_smem >= static_cast<int>(sizeof(FlashSpecSm86D512Smem)));
@@ -6659,26 +6672,15 @@ inline void launch_flash_attention_batch(
     const int32_t* d_block_tables = nullptr,
     int block_table_stride = 0) {
   if (defer_combine) *defer_combine = FlashSpecDeferCombine{};
-  static int cached_cc = -1;
-  static int cached_sms = 28;
-  static int cached_max_smem = 49152;
-  if (cached_cc < 0) {
-    int dev = 0;
-    cudaDeviceProp prop{};
-    if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
-      cached_cc = prop.major;
-      cached_sms = std::max(1, prop.multiProcessorCount);
-      cached_max_smem = static_cast<int>(prop.sharedMemPerBlockOptin);
-    } else {
-      cached_cc = 7;
-    }
-  }
+  const AxdGpuDevInfo ginfo = axd_current_gpu_info();
+  const int cached_cc = ginfo.cc_major;
+  const int cached_max_smem = ginfo.max_smem;
   // 1) Batched Multi-Sequence Causal Prefill fast paths (`max_seq_toks > 32`, `tree_mask == nullptr`, D=128/256/512)!
   if (cached_cc >= 8 && d_tree_mask == nullptr && n_seqs >= 1 && max_seq_toks > 32 &&
       n_head_kv > 0 && (n_head % n_head_kv == 0)) {
     const int gqa = n_head / n_head_kv;
     if (head_dim == 128) {
-      static bool batch_pf_c100_set = false;
+      static AxdSmemAttrCache batch_pf_c100_set{};
       (void)axd_configure_smem_attr(k_flash_batch_prefill_m16n8k16_d128_sm86<KV_INT8>, 0, batch_pf_c100_set, stream);
       const int tiles_per_seq = (max_seq_toks * gqa + 127) / 128;
       const dim3 grid(static_cast<unsigned>(n_head_kv), static_cast<unsigned>(n_seqs * tiles_per_seq));
@@ -6689,7 +6691,7 @@ inline void launch_flash_attention_batch(
       return;
     }
     if (head_dim == 256 && cached_max_smem >= static_cast<int>(sizeof(FlashPrefillSm86D256Smem))) {
-      static bool batch_pf_d256_attr = false;
+      static AxdSmemAttrCache batch_pf_d256_attr{};
       if (axd_configure_smem_attr(k_flash_prefill_m16n8k16_d256_sm86<KV_INT8, false, true>,
                                   static_cast<int>(sizeof(FlashPrefillSm86D256Smem)), batch_pf_d256_attr, stream)) {
         const int tiles_per_seq = (max_seq_toks * gqa + 63) / 64;
@@ -6702,7 +6704,7 @@ inline void launch_flash_attention_batch(
       }
     }
     if (head_dim == 512 && cached_max_smem >= static_cast<int>(sizeof(FlashPrefillSm86D512Smem))) {
-      static bool batch_pf_d512_attr = false;
+      static AxdSmemAttrCache batch_pf_d512_attr{};
       if (axd_configure_smem_attr(k_flash_prefill_m16n8k16_d512_sm86<KV_INT8, false, true>,
                                   static_cast<int>(sizeof(FlashPrefillSm86D512Smem)), batch_pf_d512_attr, stream)) {
         const int tiles_per_seq = (max_seq_toks * gqa + 63) / 64;
@@ -6735,7 +6737,7 @@ inline void launch_flash_attention_batch(
                     static_cast<unsigned>(n_seqs * tiles_per_seq),
                     static_cast<unsigned>(n_splits));
     if (head_dim == 128) {
-      static bool batch_c100_set = false;
+      static AxdSmemAttrCache batch_c100_set{};
       (void)axd_configure_smem_attr(k_flash_batch_m16n8k16_d128_sm86<KV_INT8>, 0, batch_c100_set, stream);
       k_flash_batch_m16n8k16_d128_sm86<KV_INT8><<<grid, 128, 0, stream>>>(
           d_q, d_k_cache, d_v_cache, d_seqs, n_seqs, tiles_per_seq,
@@ -6757,7 +6759,7 @@ inline void launch_flash_attention_batch(
       return;
     }
     if (head_dim == 256 && cached_max_smem >= static_cast<int>(sizeof(FlashSpecSm86D256Smem))) {
-      static bool batch_d256_attr = false;
+      static AxdSmemAttrCache batch_d256_attr{};
       if (axd_configure_smem_attr(k_flash_tc_spec_batch_d256_sm86<KV_INT8, true>,
                                   static_cast<int>(sizeof(FlashSpecSm86D256Smem)), batch_d256_attr, stream)) {
         k_flash_tc_spec_batch_d256_sm86<KV_INT8, true><<<grid, 128, sizeof(FlashSpecSm86D256Smem), stream>>>(
@@ -6781,7 +6783,7 @@ inline void launch_flash_attention_batch(
       }
     }
     if (head_dim == 512 && cached_max_smem >= static_cast<int>(sizeof(FlashSpecSm86D512Smem))) {
-      static bool batch_d512_attr = false;
+      static AxdSmemAttrCache batch_d512_attr{};
       if (axd_configure_smem_attr(k_flash_tc_spec_batch_d512_sm86<KV_INT8, true>,
                                   static_cast<int>(sizeof(FlashSpecSm86D512Smem)), batch_d512_attr, stream)) {
         k_flash_tc_spec_batch_d512_sm86<KV_INT8, true><<<grid, 128, sizeof(FlashSpecSm86D512Smem), stream>>>(

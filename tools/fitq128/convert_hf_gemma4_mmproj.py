@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
 AmpereXceed-Dense (`axd`) Gemma 4 27L Vision Tower + Multimodal Embedder mmproj Converter
-for `google/gemma-4-31B-it`, `google/gemma-4-12B-it`, `google/gemma-4-4B-it`, and compatible Gemma 4 checkpoints.
+for `google/gemma-4-31B-it` and compatible Gemma 4 checkpoints using the dedicated 27-layer `gemma4_vision` tower
+(checkpoints using `gemma4_unified_vision`, such as `google/gemma-4-12B-it`, are not supported by this converter).
 
 Produces a compact `gemma4_vision` GGUF consumable directly by `axd vision-check`, `axd run`,
 and `axd serve --mmproj`:
@@ -30,7 +31,7 @@ from convert_hf_muse_glimmer_mmproj_vtq import (  # noqa: E402
     kv_u32,
     load_safetensors_headers,
     raw_to_f32_bytes,
-    read_raw,
+    read_hf_tensor_raw as read_raw,
     write_kv,
     write_str,
 )
@@ -45,7 +46,7 @@ def pick_tensor(tensors: dict, *candidates: str) -> str:
 
 def main():
     ap = argparse.ArgumentParser(description="AmpereXceed-Dense Gemma 4 27L Vision mmproj Converter")
-    ap.add_argument("hf_dir", help="Input HF Gemma 4 directory (e.g. google/gemma-4-31B-it or google/gemma-4-12B-it)")
+    ap.add_argument("hf_dir", help="Input HF Gemma 4 27L vision tower directory (e.g. google/gemma-4-31B-it)")
     ap.add_argument("out_gguf", help="Output gemma4_vision mmproj GGUF path")
     ap.add_argument("--quant", default="f16", choices=["f16"], help="Layer projection precision (f16)")
     ap.add_argument("--name", default="", help="Optional GGUF general.name override")
@@ -55,8 +56,17 @@ def main():
     out_path = Path(args.out_gguf)
     cfg = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
     vcfg = cfg.get("vision_config")
-    if not vcfg:
+    if not isinstance(vcfg, dict) or not vcfg:
         raise ValueError(f"Missing 'vision_config' in {model_dir / 'config.json'}")
+    v_model_type = str(vcfg.get("model_type", ""))
+    req_keys = ("num_hidden_layers", "hidden_size", "intermediate_size", "num_attention_heads")
+    missing_keys = [k for k in req_keys if k not in vcfg]
+    if v_model_type == "gemma4_unified_vision" or missing_keys:
+        raise ValueError(
+            f"Unsupported vision_config (model_type={v_model_type!r}, missing={missing_keys}) in "
+            f"{model_dir / 'config.json'}: this converter targets Gemma 4 checkpoints with a dedicated "
+            f"27-layer vision tower (e.g. google/gemma-4-31B-it) and does not support gemma4_unified_vision."
+        )
     tcfg = cfg.get("text_config", {})
 
     arch = "gemma4_vision"

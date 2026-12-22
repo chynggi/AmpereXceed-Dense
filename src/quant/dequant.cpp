@@ -405,8 +405,8 @@ void deq_blk_mxfp4(const uint8_t* b, float* y) {
   const uint8_t* q = b + 1;
   for (int i = 0; i < 16; ++i) {
     const uint8_t byte = q[i];
-    y[2 * i] = e2m1_to_f32_host(byte & 0xFu) * d;
-    y[2 * i + 1] = e2m1_to_f32_host(byte >> 4) * d;
+    y[i] = e2m1_to_f32_host(byte & 0xFu) * d;
+    y[i + 16] = e2m1_to_f32_host(byte >> 4) * d;
   }
 }
 void deq_blk_nvfp4(const uint8_t* b, float* y) {
@@ -416,8 +416,8 @@ void deq_blk_nvfp4(const uint8_t* b, float* y) {
     float* out = y + sb * 16;
     for (int i = 0; i < 8; ++i) {
       const uint8_t byte = q[i];
-      out[2 * i] = e2m1_to_f32_host(byte & 0xFu) * d;
-      out[2 * i + 1] = e2m1_to_f32_host(byte >> 4) * d;
+      out[i] = e2m1_to_f32_host(byte & 0xFu) * d;
+      out[i + 8] = e2m1_to_f32_host(byte >> 4) * d;
     }
   }
 }
@@ -473,53 +473,11 @@ uint16_t fp32_to_bf16(float f) {
 }
 
 bool can_dequant_type(uint32_t type) {
-  switch (static_cast<GgmlType>(type)) {
-    case GgmlType::F32:
-    case GgmlType::F16:
-    case GgmlType::BF16:
-    case GgmlType::Q4_0:
-    case GgmlType::Q4_1:
-    case GgmlType::Q5_0:
-    case GgmlType::Q5_1:
-    case GgmlType::Q8_0:
-    case GgmlType::Q8_1:
-    case GgmlType::Q1_0:
-    case GgmlType::Q2_0:
-    case GgmlType::Q2_K:
-    case GgmlType::Q3_K:
-    case GgmlType::Q4_K:
-    case GgmlType::Q5_K:
-    case GgmlType::Q6_K:
-    case GgmlType::Q8_K:
-    case GgmlType::IQ1_S:
-    case GgmlType::IQ1_M:
-    case GgmlType::IQ2_XXS:
-    case GgmlType::IQ2_XS:
-    case GgmlType::IQ2_S:
-    case GgmlType::IQ3_XXS:
-    case GgmlType::IQ3_S:
-    case GgmlType::IQ4_NL:
-    case GgmlType::IQ4_XS:
-    case GgmlType::TQ1_0:
-    case GgmlType::TQ2_0:
-    case GgmlType::MXFP4:
-    case GgmlType::GGML_NVFP4:
-    case GgmlType::FITQ_T2:
-    case GgmlType::FITQ_T2P5:
-    case GgmlType::FITQ_T3:
-    case GgmlType::FITQ_T3P5:
-    case GgmlType::FITQ_T4:
-    case GgmlType::FITQ_T5:
-    case GgmlType::VTQ_T2:
-    case GgmlType::VTQ_T2P5:
-    case GgmlType::VTQ_T3:
-    case GgmlType::VTQ_T3P5:
-    case GgmlType::VTQ_T4:
-    case GgmlType::VTQ_T5:
-      return true;
-    default:
-      return false;
-  }
+  return vx::can_gpu_linear_type(type);
+}
+
+bool can_gpu_linear_type(uint32_t type) {
+  return vx::can_gpu_linear_type(type);
 }
 
 size_t row_bytes(uint32_t type, int ncols) {

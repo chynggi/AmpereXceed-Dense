@@ -473,6 +473,18 @@ BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf) {
   }
   s.embd_type = bm.token_embd->type;
   s.head_type = bm.output_head->type;
+  if (!vx::quant::can_dequant_type(s.embd_type)) {
+    vx::fail("bind_dense_gguf: token_embd.weight uses unsupported GGUF quant type {}",
+             vx::ggml_type_name(s.embd_type));
+  }
+  if (!vx::quant::can_gpu_linear_type(s.head_type)) {
+    vx::fail("bind_dense_gguf: output.weight uses unsupported GPU GGUF quant type {}",
+             vx::ggml_type_name(s.head_type));
+  }
+  if (bm.ple_model_proj && !vx::quant::can_gpu_linear_type(bm.ple_model_proj->type)) {
+    vx::fail("bind_dense_gguf: per_layer_model_proj.weight uses unsupported GPU GGUF quant type {}",
+             vx::ggml_type_name(bm.ple_model_proj->type));
+  }
   if (bm.ple_table) {
     s.bytes_ple_ram = bm.ple_table->nbytes;
     if (s.n_layer > 0 && s.n_vocab > 0) {
@@ -579,8 +591,8 @@ BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf) {
       if (ti->shape.size() != 2) {
         vx::fail("bind_dense_gguf: layer {} {} must be 2D (got {}D)", l, role, ti->shape.size());
       }
-      if (!vx::quant::can_dequant_type(ti->type)) {
-        vx::fail("bind_dense_gguf: layer {} {} uses unsupported GGUF quant type {}",
+      if (!vx::quant::can_gpu_linear_type(ti->type)) {
+        vx::fail("bind_dense_gguf: layer {} {} uses unsupported GPU GGUF quant type {}",
                  l, role, vx::ggml_type_name(ti->type));
       }
     };

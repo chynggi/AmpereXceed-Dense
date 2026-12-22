@@ -13,8 +13,11 @@ uint16_t fp32_to_fp16(float f);
 float bf16_to_fp32(uint16_t b);
 uint16_t fp32_to_bf16(float f);
 
-// Returns true if dequant_row supports `type`.
+// Returns true if host dequant_row supports `type`.
 bool can_dequant_type(uint32_t type);
+
+// Returns true if GPU dense linear projection kernels support `type`.
+bool can_gpu_linear_type(uint32_t type);
 
 // Byte stride of one row of `ncols` elements in format `type`. Throws vx::Error if unsupported or misaligned.
 size_t row_bytes(uint32_t type, int ncols);

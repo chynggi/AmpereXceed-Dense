@@ -5129,7 +5129,7 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
       cs->gemma4_parser = std::make_unique<Gemma4OutputStreamParser>(
           &tok_,
           gemma4_ctrl_,
-          /*parse_channels=*/schema_json.empty(),
+          /*parse_channels=*/true,
           /*initial_in_thought=*/false,
           fmt_opts.tools,
           tools_active,

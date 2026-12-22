@@ -59,6 +59,7 @@ enum : int {
   T_TQ1_0 = 34,
   T_TQ2_0 = 35,
   T_MXFP4 = 39,
+  T_GGML_NVFP4 = 40,
   T_Q1_0 = 41,
   T_Q2_0 = 42,
 };
@@ -75,6 +76,7 @@ template <> struct Fmt<T_Q8_0> { static constexpr int BE = 32, BB = 34; };
 template <> struct Fmt<T_Q8_1> { static constexpr int BE = 32, BB = 36; };
 template <> struct Fmt<T_IQ4_NL> { static constexpr int BE = 32, BB = 18; };
 template <> struct Fmt<T_MXFP4> { static constexpr int BE = 32, BB = 17; };
+template <> struct Fmt<T_GGML_NVFP4> { static constexpr int BE = 64, BB = 36; };
 template <> struct Fmt<T_Q1_0> { static constexpr int BE = 128, BB = 18; };
 template <> struct Fmt<T_Q2_0> { static constexpr int BE = 64, BB = 18; };
 template <> struct Fmt<T_Q2_K> { static constexpr int BE = 256, BB = 84; };
@@ -109,21 +111,7 @@ struct alignas(16) GgmlIqLutBlob {
 };
 
 inline bool is_standard_ggml_gpu_type(uint32_t t) {
-  switch (static_cast<int>(t)) {
-    case T_F32: case T_F16: case T_BF16:
-    case T_Q4_0: case T_Q4_1: case T_Q5_0: case T_Q5_1: case T_Q8_0: case T_Q8_1:
-    case T_Q1_0: case T_Q2_0:
-    case T_Q2_K: case T_Q3_K: case T_Q4_K: case T_Q5_K: case T_Q6_K: case T_Q8_K:
-    case T_IQ1_S: case T_IQ1_M:
-    case T_IQ2_XXS: case T_IQ2_XS: case T_IQ2_S:
-    case T_IQ3_XXS: case T_IQ3_S:
-    case T_IQ4_NL: case T_IQ4_XS:
-    case T_TQ1_0: case T_TQ2_0:
-    case T_MXFP4:
-      return true;
-    default:
-      return false;
-  }
+  return vx::is_standard_ggml_gpu_type(t);
 }
 
 inline bool needs_iq_tables(uint32_t t) {
@@ -144,6 +132,7 @@ inline int standard_ggml_block_elems(uint32_t t) {
     case T_Q4_0: case T_Q4_1: case T_Q5_0: case T_Q5_1: case T_Q8_0: case T_Q8_1:
     case T_IQ4_NL: case T_MXFP4:
       return 32;
+    case T_GGML_NVFP4:
     case T_Q2_0:
       return 64;
     case T_Q1_0:
@@ -413,6 +402,14 @@ template <> __device__ __forceinline__ void deq32<T_Q8_1>(const uint8_t* b, int,
   for (int j = 0; j < 32; ++j) y[j] = fm(static_cast<float>(static_cast<int8_t>(w.byte(4 + j))), d);
 }
 
+__device__ __forceinline__ float ue4m3_f32(uint32_t b) {
+  const uint32_t exp = (b >> 3) & 0xfu;
+  const uint32_t mant = b & 0x7u;
+  if (exp == 0xfu && mant == 0x7u) return 0.0f;
+  if (exp == 0u) return static_cast<float>(mant) * (1.0f / 512.0f);
+  return __uint_as_float(((exp + 120u) << 23) | (mant << 20));
+}
+
 template <> __device__ __forceinline__ void deq32<T_MXFP4>(const uint8_t* b, int, float (&y)[32], const GgmlIqLutBlob*) {
   Words<5> w;
   w.load(b);
@@ -421,8 +418,27 @@ template <> __device__ __forceinline__ void deq32<T_MXFP4>(const uint8_t* b, int
 #pragma unroll
   for (int i = 0; i < 16; ++i) {
     const uint32_t qb = w.byte(1 + i);
-    y[2 * i] = fm(e2m1_f32(qb & 0xfu), d);
-    y[2 * i + 1] = fm(e2m1_f32(qb >> 4), d);
+    y[i] = fm(e2m1_f32(qb & 0xfu), d);
+    y[i + 16] = fm(e2m1_f32(qb >> 4), d);
+  }
+}
+
+template <> __device__ __forceinline__ void deq32<T_GGML_NVFP4>(const uint8_t* b, int g, float (&y)[32], const GgmlIqLutBlob*) {
+  Words<1> sc;
+  sc.load(b);
+  Words<4> qs;
+  qs.load(b + 4 + 16 * g);
+#pragma unroll
+  for (int s = 0; s < 2; ++s) {
+    const float d = ue4m3_f32(sc.byte(2 * g + s));
+    const int qoff = 8 * s;
+    const int yoff = 16 * s;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const uint32_t qb = qs.byte(qoff + i);
+      y[yoff + i] = fm(e2m1_f32(qb & 0xfu), d);
+      y[yoff + i + 8] = fm(e2m1_f32(qb >> 4), d);
+    }
   }
 }
 
@@ -1146,6 +1162,7 @@ inline bool dispatch_ggml_standard_linear_sm86(cudaStream_t stream, uint32_t typ
     AXD_GGML_CASE(T_TQ1_0)
     AXD_GGML_CASE(T_TQ2_0)
     AXD_GGML_CASE(T_MXFP4)
+    AXD_GGML_CASE(T_GGML_NVFP4)
     default:
       return false;
   }

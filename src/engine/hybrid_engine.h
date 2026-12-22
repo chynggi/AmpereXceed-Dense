@@ -248,17 +248,22 @@ inline size_t plan_prefill_chunk_size(model::Family family,
                                       int cur_seq_len,
                                       size_t pf_chunk_cap,
                                       bool l2_adaptive_pf_chunk,
-                                      std::span<const MultimodalEmbedSpan> mm_spans) {
-  if (off >= total || pf_chunk_cap == 0) return 0;
+                                      std::span<const MultimodalEmbedSpan> mm_spans,
+                                      size_t hard_max_batch_cap = 0) {
+  const size_t max_cap = std::max(pf_chunk_cap, hard_max_batch_cap);
+  if (off >= total || max_cap == 0) return 0;
   size_t step_cap =
       (l2_adaptive_pf_chunk && cur_seq_len < 24576) ? std::min<size_t>(1024, pf_chunk_cap) : pf_chunk_cap;
+  if (step_cap == 0) step_cap = max_cap;
   if (family == model::Family::Gemma4 && !mm_spans.empty()) {
     for (const auto& sp : mm_spans) {
       if (sp.num_tokens <= 0) continue;
       const size_t s_lo = static_cast<size_t>(sp.token_offset);
       const size_t s_hi = s_lo + static_cast<size_t>(sp.num_tokens);
       if (s_lo <= off && s_hi > off) {
-        step_cap = pf_chunk_cap;
+        // Expand up to the engine's actual max batch cap so an intact Gemma 4 vision block
+        // is never sliced across chunks even when the scheduler's preferred prefill chunk is smaller.
+        step_cap = max_cap;
         break;
       }
     }

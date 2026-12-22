@@ -857,19 +857,71 @@ class Fitq1EngineBackend final : public EngineBackend {
     slot_seq_len_.assign(static_cast<size_t>(max_slots_), 0);
     slot_max_seq_.assign(static_cast<size_t>(max_slots_), 0);
     int uniform_swa_win = 0;
+    size_t swa_kv_row_bytes = 0;
     for (int l = stage_.l_begin; l < stage_.l_end; ++l) {
       const auto& ls = spec_.layers[static_cast<size_t>(l)];
       if (ls.is_sliding) {
         uniform_swa_win = std::max(uniform_swa_win, ls.sliding_window);
         min_swa_win_ = (min_swa_win_ == 0) ? ls.sliding_window : std::min(min_swa_win_, ls.sliding_window);
+        const size_t kv_row =
+            kv_fp4_ ? (static_cast<size_t>(ls.kv_dim() >> 1) * 2ull + static_cast<size_t>(ls.kv_dim() >> 5) * 4ull)
+                    : (kv_int8_ ? (static_cast<size_t>(ls.kv_dim()) * 2ull + static_cast<size_t>(ls.n_head_kv) * 4ull)
+                                : (static_cast<size_t>(ls.kv_dim()) * 4ull));
+        swa_kv_row_bytes += kv_row;
       }
     }
     has_swa_layers_ = (uniform_swa_win > 0);
-    uniform_swa_ring_cap_ = (uniform_swa_win > 0) ? (uniform_swa_win + kPrefillChunkSize) : 0;
+    use_paged_kv_ = (max_slots_ > 1) && (cfg_.paged_kv_pool_tokens > 0 || plan_.paged_kv_global_blocks > 0);
+
+    int env_max_batch_req = 0;
+    {
+      const char* mb_env = std::getenv("AXD_MAX_BATCH");
+      if (!mb_env || !*mb_env) mb_env = std::getenv("BXD_MAX_BATCH");
+      if (!mb_env || !*mb_env) mb_env = std::getenv("VXD_MAX_BATCH");
+      if (mb_env && *mb_env) {
+        char* endp = nullptr;
+        const long parsed = std::strtol(mb_env, &endp, 10);
+        if (endp != mb_env && parsed > 0) {
+          const int clamped = static_cast<int>(std::clamp<long>(parsed, 64l, 4096l));
+          env_max_batch_req = std::max(64, (clamped / 64) * 64);
+        }
+      }
+    }
+
+    int swa_ring_slack = kPrefillChunkSize;
+    if (has_swa_layers_ && !use_paged_kv_) {
+      const bool planned_full_vram = (plan_.host_pinned_dma_bytes == 0 && plan_.host_avx2_ram_bytes == 0);
+      int want_slack = kPrefillChunkSize;
+      if (env_max_batch_req > kPrefillChunkSize) {
+        want_slack = env_max_batch_req;
+      } else if (env_max_batch_req == 0 && planned_full_vram) {
+        if (spec_.family == model::Family::Gemma4) want_slack = 2048;
+        else if (max_slots_ > 1) want_slack = 1024;
+      }
+      if (want_slack > kPrefillChunkSize) {
+        const uint64_t plan_reserved = plan_.drafter_vram_bytes + plan_.opts.vision_vram_bytes;
+        const uint64_t extra_reserved = (cfg_.reserved_vram_after_engine > plan_reserved)
+                                            ? (cfg_.reserved_vram_after_engine - plan_reserved)
+                                            : 0ull;
+        const uint64_t raw_spare = (plan_.usable_vram_budget > plan_.total_vram_used_bytes)
+                                       ? (plan_.usable_vram_budget - plan_.total_vram_used_bytes)
+                                       : 0ull;
+        const uint64_t spare_vram = (raw_spare > extra_reserved) ? (raw_spare - extra_reserved) : 0ull;
+        while (want_slack > kPrefillChunkSize) {
+          const uint64_t extra_swa_bytes = static_cast<uint64_t>(want_slack - kPrefillChunkSize) *
+                                           static_cast<uint64_t>(swa_kv_row_bytes) *
+                                           static_cast<uint64_t>(max_slots_);
+          const uint64_t act_guard = (want_slack > 1024) ? (960ull << 20) : (512ull << 20);
+          if (spare_vram >= extra_swa_bytes + act_guard) break;
+          want_slack = std::max(kPrefillChunkSize, (want_slack / 2) & ~63);
+        }
+        swa_ring_slack = want_slack;
+      }
+    }
+    uniform_swa_ring_cap_ = (uniform_swa_win > 0) ? (uniform_swa_win + swa_ring_slack) : 0;
     uniform_swa_slot_stride_ = (uniform_swa_ring_cap_ > 0) ? (uniform_swa_ring_cap_ + kMaxSpecWindow + 8) : 0;
     uniform_glob_slot_stride_ = cfg_.max_context + kMaxSpecWindow + 8;
 
-    use_paged_kv_ = (max_slots_ > 1) && (cfg_.paged_kv_pool_tokens > 0 || plan_.paged_kv_global_blocks > 0);
     if (use_paged_kv_) {
       bt_stride_ = (cfg_.max_context + kKvBlockSize - 1) / kKvBlockSize;
       const int req_glob_blks = (cfg_.paged_kv_pool_tokens > 0)
@@ -1255,19 +1307,8 @@ class Fitq1EngineBackend final : public EngineBackend {
                      ? std::max(kPrefillChunkSize, 1024)
                      : kPrefillChunkSize;
     {
-      const char* mb_env = std::getenv("AXD_MAX_BATCH");
-      if (!mb_env || !*mb_env) mb_env = std::getenv("BXD_MAX_BATCH");
-      if (!mb_env || !*mb_env) mb_env = std::getenv("VXD_MAX_BATCH");
-      int env_req = 0;
-      if (mb_env && *mb_env) {
-        char* endp = nullptr;
-        const long parsed = std::strtol(mb_env, &endp, 10);
-        if (endp != mb_env && parsed > 0) {
-          const int clamped = static_cast<int>(std::clamp<long>(parsed, 64l, 4096l));
-          env_req = std::max(64, (clamped / 64) * 64);
-          max_batch_ = env_req;
-        }
-      }
+      const int env_req = env_max_batch_req;
+      if (env_req > 0) max_batch_ = env_req;
       size_t free_vram_now = 0, total_vram_now = 0;
       if (cudaMemGetInfo(&free_vram_now, &total_vram_now) == cudaSuccess) {
         const uint64_t nvml_free = plan::query_physical_free_vram_bytes(cfg_.device, dev_pci_bus_id_);
@@ -1292,6 +1333,11 @@ class Fitq1EngineBackend final : public EngineBackend {
                 static_cast<size_t>(max_batch_) * per_tok_bytes > (free_vram_now - min_headroom))) {
           max_batch_ /= 2;
         }
+      }
+      // Hard safety invariant: a contiguous SWA ring of capacity `sliding_window + slack` cannot accept
+      // a prefill chunk larger than `slack` without aliasing live in-window K/V rows before attention.
+      if (!use_paged_kv_ && has_swa_layers_ && uniform_swa_ring_cap_ > uniform_swa_win) {
+        max_batch_ = std::min(max_batch_, uniform_swa_ring_cap_ - uniform_swa_win);
       }
     }
     stats_.max_batch = max_batch_;
@@ -2478,7 +2524,7 @@ class Fitq1EngineBackend final : public EngineBackend {
                  /*need_host_logits=*/(run_head && last_logits_out != nullptr),
                  /*want_top20=*/false,
                  /*skip_lm_head=*/(!run_head),
-                 stage_.is_first ? mm_spans : std::span<const MultimodalEmbedSpan>{},
+                 mm_spans,
                  /*keep_device_logits=*/(run_head && keep_device_logits),
                  nullptr, d_bt_swa, d_bt_glob, h_in_hidden, h_out_hidden);
     cur_seq += chunk;

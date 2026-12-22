@@ -89,4 +89,58 @@ inline constexpr uint32_t kAllFormats[44] = {
 #undef VX_FMT_ID_ITEM
 };
 
+// Single authoritative capability table shared across Host dequant, Ampere/Volta GPU linear dispatch,
+// DFlash activation planning, and GGUF model binding (zero duplicated format switches).
+inline constexpr bool is_standard_ggml_gpu_type(uint32_t id) {
+  switch (static_cast<GgmlType>(id)) {
+    case GgmlType::F32:
+    case GgmlType::F16:
+    case GgmlType::BF16:
+    case GgmlType::Q4_0:
+    case GgmlType::Q4_1:
+    case GgmlType::Q5_0:
+    case GgmlType::Q5_1:
+    case GgmlType::Q8_0:
+    case GgmlType::Q8_1:
+    case GgmlType::Q1_0:
+    case GgmlType::Q2_0:
+    case GgmlType::Q2_K:
+    case GgmlType::Q3_K:
+    case GgmlType::Q4_K:
+    case GgmlType::Q5_K:
+    case GgmlType::Q6_K:
+    case GgmlType::Q8_K:
+    case GgmlType::IQ1_S:
+    case GgmlType::IQ1_M:
+    case GgmlType::IQ2_XXS:
+    case GgmlType::IQ2_XS:
+    case GgmlType::IQ2_S:
+    case GgmlType::IQ3_XXS:
+    case GgmlType::IQ3_S:
+    case GgmlType::IQ4_NL:
+    case GgmlType::IQ4_XS:
+    case GgmlType::TQ1_0:
+    case GgmlType::TQ2_0:
+    case GgmlType::MXFP4:
+    case GgmlType::GGML_NVFP4:
+      return true;
+    default:
+      return false;
+  }
+}
+
+inline constexpr bool is_fitq128_type(uint32_t id) {
+  return id >= static_cast<uint32_t>(GgmlType::FITQ_T2) &&
+         id <= static_cast<uint32_t>(GgmlType::FITQ_T5);
+}
+
+inline constexpr bool is_vtq128_type(uint32_t id) {
+  return id >= static_cast<uint32_t>(GgmlType::VTQ_T2) &&
+         id <= static_cast<uint32_t>(GgmlType::VTQ_T5);
+}
+
+inline constexpr bool can_gpu_linear_type(uint32_t id) {
+  return is_standard_ggml_gpu_type(id) || is_fitq128_type(id) || is_vtq128_type(id);
+}
+
 }  // namespace vx

@@ -1054,6 +1054,14 @@ int cmd_vision_check(int argc, char** argv) {
   return 0;
 }
 
+inline bool has_companion_drafter_path(std::string_view drafter_arg) {
+  return !drafter_arg.empty() && drafter_arg != "suffix" && drafter_arg != "none";
+}
+
+inline bool should_load_companion_drafter(std::string_view drafter_arg, int spec_m) {
+  return has_companion_drafter_path(drafter_arg) && spec_m != 1;
+}
+
 int cmd_run(int argc, char** argv) {
   std::string model_path;
   std::string drafter_arg = "suffix";
@@ -1224,8 +1232,8 @@ int cmd_run(int argc, char** argv) {
   bool use_dflash = false;
 
   uint64_t drafter_vram_reserve = 0;
-  const bool has_drafter_path = (!drafter_arg.empty() && drafter_arg != "suffix" && drafter_arg != "none");
-  const bool use_companion = (drafter_arg != "none") && (spec_m != 1) && has_drafter_path;
+  const bool has_drafter_path = has_companion_drafter_path(drafter_arg);
+  const bool use_companion = should_load_companion_drafter(drafter_arg, spec_m);
   if (has_drafter_path && !use_companion) {
     std::printf("[DRAFTER] --spec-m 1 disables speculative decoding; skipping drafter '%s'\n", drafter_arg.c_str());
   }
@@ -1776,8 +1784,8 @@ int cmd_serve(int argc, char** argv) {
   bool use_dflash = false;
 
   uint64_t drafter_vram_reserve = 0;
-  const bool has_drafter_path = (!drafter_arg.empty() && drafter_arg != "suffix" && drafter_arg != "none");
-  const bool use_companion = (srv_cfg.default_spec_window > 1) && has_drafter_path;
+  const bool has_drafter_path = has_companion_drafter_path(drafter_arg);
+  const bool use_companion = should_load_companion_drafter(drafter_arg, srv_cfg.default_spec_window);
   if (has_drafter_path && !use_companion) {
     std::printf("[DRAFTER] --spec-m 1 disables speculative decoding; skipping drafter '%s'\n", drafter_arg.c_str());
   }
@@ -2020,7 +2028,12 @@ int cmd_chat(int argc, char** argv) {
   std::unique_ptr<axd::spec::DFlashDrafter> dflash_eng;
   uint64_t drafter_vram_reserve = 0;
   bool use_dflash = false;
-  if (!drafter_arg.empty() && drafter_arg != "suffix" && drafter_arg != "none") {
+  const bool has_drafter_path = has_companion_drafter_path(drafter_arg);
+  const bool use_companion = should_load_companion_drafter(drafter_arg, spec_m);
+  if (has_drafter_path && !use_companion) {
+    std::printf("[DRAFTER] --spec-m 1 disables speculative decoding; skipping drafter '%s'\n", drafter_arg.c_str());
+  }
+  if (use_companion) {
     draft_mf = std::make_unique<vx::gguf::ModelFiles>(vx::gguf::ModelFiles::open(vx::platform::utf8_path(drafter_arg)));
     if (axd::spec::is_dflash_gguf(*draft_mf)) {
       use_dflash = true;
@@ -2390,7 +2403,12 @@ int cmd_bench_serve(int argc, char** argv) {
   std::unique_ptr<axd::spec::DFlashDrafter> dflash_eng;
   uint64_t drafter_vram_reserve = 0;
   bool use_dflash = false;
-  if (!drafter_arg.empty() && drafter_arg != "none" && drafter_arg != "suffix") {
+  const bool has_drafter_path = has_companion_drafter_path(drafter_arg);
+  const bool use_companion = should_load_companion_drafter(drafter_arg, spec_m);
+  if (has_drafter_path && !use_companion) {
+    std::printf("[DRAFTER] --spec-m 1 disables speculative decoding; skipping drafter '%s'\n", drafter_arg.c_str());
+  }
+  if (use_companion) {
     draft_mf = std::make_unique<vx::gguf::ModelFiles>(vx::gguf::ModelFiles::open(vx::platform::utf8_path(drafter_arg)));
     if (axd::spec::is_dflash_gguf(*draft_mf)) {
       use_dflash = true;

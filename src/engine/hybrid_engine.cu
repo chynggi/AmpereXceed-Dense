@@ -838,11 +838,29 @@ struct GgufEngineImpl {
                                      ? (plan.usable_vram_budget - plan.total_vram_used_bytes)
                                      : 0ull;
       const uint64_t spare_vram = (raw_spare > extra_reserved) ? (raw_spare - extra_reserved) : 0ull;
-      if (spare_vram > (1700ull * 1024 * 1024)) {
+      uint64_t swa_kv_row_bytes = 0;
+      if (!use_paged_kv) {
+        for (int l = stage.l_begin; l < stage.l_end; ++l) {
+          const auto& ls = spec.layers[l];
+          if (!ls.is_sliding) continue;
+          swa_kv_row_bytes +=
+              kv_fp4 ? (static_cast<uint64_t>(ls.kv_dim() >> 1) * 2ull + static_cast<uint64_t>(ls.kv_dim() >> 5) * 4ull)
+                     : (kv_int8 ? (static_cast<uint64_t>(ls.kv_dim()) * 2ull + static_cast<uint64_t>(ls.n_head_kv) * 4ull)
+                                : (static_cast<uint64_t>(ls.kv_dim()) * 4ull));
+        }
+      }
+      auto fits_promo = [&](int cand, uint64_t base_guard) {
+        const uint64_t extra_swa =
+            (cand > kPrefillChunkSize)
+                ? (static_cast<uint64_t>(cand - kPrefillChunkSize) * swa_kv_row_bytes * static_cast<uint64_t>(max_slots))
+                : 0ull;
+        return spare_vram > (base_guard + extra_swa);
+      };
+      if (fits_promo(std::min(4096, promo_cap), 1700ull * 1024 * 1024)) {
         max_batch = std::min(4096, promo_cap);
-      } else if (spare_vram > (1200ull * 1024 * 1024)) {
+      } else if (fits_promo(std::min(2048, promo_cap), 1200ull * 1024 * 1024)) {
         max_batch = std::min(2048, promo_cap);
-      } else if (spare_vram > (900ull * 1024 * 1024)) {
+      } else if (fits_promo(std::min(1024, promo_cap), 900ull * 1024 * 1024)) {
         max_batch = std::min(1024, promo_cap);
       }
     }
@@ -4570,7 +4588,7 @@ class GgufEngineBackend final : public EngineBackend {
                         sl_glob.empty() ? nullptr : sl_glob.data(),
                         nullptr, (chunk > 16), true, (run_head && last_logits_out != nullptr),
                         false, !run_head,
-                        (impl_->stage.is_first || impl_->has_ple) ? mm_spans : std::span<const MultimodalEmbedSpan>{},
+                        mm_spans,
                         nullptr, d_bt_swa, d_bt_glob, h_in_hidden, h_out_hidden);
     sl += chunk;
     impl_->slot_max_seq[static_cast<size_t>(slot_id)] = std::max(impl_->slot_max_seq[static_cast<size_t>(slot_id)], sl);

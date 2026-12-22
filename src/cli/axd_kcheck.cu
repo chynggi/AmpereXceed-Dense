@@ -1421,7 +1421,7 @@ int run_gpu_kcheck(int device) {
         static_cast<uint32_t>(vx::GgmlType::IQ3_XXS), static_cast<uint32_t>(vx::GgmlType::IQ3_S),
         static_cast<uint32_t>(vx::GgmlType::IQ4_NL),  static_cast<uint32_t>(vx::GgmlType::IQ4_XS),
         static_cast<uint32_t>(vx::GgmlType::TQ1_0),   static_cast<uint32_t>(vx::GgmlType::TQ2_0),
-        static_cast<uint32_t>(vx::GgmlType::MXFP4),
+        static_cast<uint32_t>(vx::GgmlType::MXFP4),   static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4),
     };
 
     auto set_f16_le = [](uint8_t* p, float v) {
@@ -1513,6 +1513,12 @@ int run_gpu_kcheck(int device) {
               case vx::GgmlType::MXFP4:
                 blk[0] = static_cast<uint8_t>(124 + ((r + b) & 3));
                 break;
+              case vx::GgmlType::GGML_NVFP4:
+                blk[0] = static_cast<uint8_t>(0x30u + ((r + b) & 7));
+                blk[1] = static_cast<uint8_t>(0x38u + ((r + b + 1) & 7));
+                blk[2] = static_cast<uint8_t>(0x28u + ((r + b + 2) & 7));
+                blk[3] = static_cast<uint8_t>(0x34u + ((r + b + 3) & 7));
+                break;
               default:
                 break;
             }
@@ -1566,8 +1572,64 @@ int run_gpu_kcheck(int device) {
       }
     }
     (void)cudaFree(dx_u); (void)cudaFree(dy_gemv); (void)cudaFree(dy_pf); (void)cudaFree(d_sc_u);
-    std::printf(" [%s] Universal GGML-28 + MXFP4 Formats (GEMV M=5 + cuBLAS FP16 Prefill M=32, N=131): %d/%d passed\n",
+    std::printf(" [%s] Universal GGML-28 + MXFP4 + NVFP4 Formats (GEMV M=5 + cuBLAS FP16 Prefill M=32, N=131): %d/%d passed\n",
                 (u_pass == u_total) ? "PASS" : "FAIL", u_pass, u_total);
+
+    // Direct independent GGML ground-truth vector check on GPU for MXFP4 (32 elems) & GGML_NVFP4 (64 elems)
+    // using unit basis vectors e_k so a shared CPU+GPU indexing error can never cancel out!
+    {
+      uint8_t h_mxfp4[17]{};
+      h_mxfp4[0] = 128u;  // d = 2.0
+      h_mxfp4[1] = 0x92u; // y[0]=+2.0, y[16]=-1.0
+      h_mxfp4[2] = 0xB3u; // y[1]=+3.0, y[17]=-3.0
+
+      uint8_t h_nvfp4[36]{};
+      h_nvfp4[0] = 0x38u;  // sb0 d = 1.0
+      h_nvfp4[1] = 0x40u;  // sb1 d = 2.0
+      h_nvfp4[4 + 0] = 0x92u;  // y[0]=+1.0, y[8]=-0.5
+      h_nvfp4[4 + 8] = 0xC4u;  // y[16]=+4.0, y[24]=-4.0
+
+      std::vector<float> h_eye64(64 * 64, 0.0f);
+      for (int k = 0; k < 64; ++k) h_eye64[static_cast<size_t>(k) * 64 + k] = 1.0f;
+      std::vector<float> h_eye32(32 * 32, 0.0f);
+      for (int k = 0; k < 32; ++k) h_eye32[static_cast<size_t>(k) * 32 + k] = 1.0f;
+
+      uint8_t *d_mx = nullptr, *d_nv = nullptr;
+      float *d_e32 = nullptr, *d_e64 = nullptr, *d_o32 = nullptr, *d_o64 = nullptr;
+      (void)cudaMalloc(&d_mx, 64); (void)cudaMemset(d_mx, 0, 64);
+      (void)cudaMalloc(&d_nv, 64); (void)cudaMemset(d_nv, 0, 64);
+      (void)cudaMalloc(&d_e32, 32 * 32 * sizeof(float));
+      (void)cudaMalloc(&d_e64, 64 * 64 * sizeof(float));
+      (void)cudaMalloc(&d_o32, 32 * sizeof(float));
+      (void)cudaMalloc(&d_o64, 64 * sizeof(float));
+      (void)cudaMemcpy(d_mx, h_mxfp4, sizeof(h_mxfp4), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(d_nv, h_nvfp4, sizeof(h_nvfp4), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(d_e32, h_eye32.data(), h_eye32.size() * sizeof(float), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(d_e64, h_eye64.data(), h_eye64.size() * sizeof(float), cudaMemcpyHostToDevice);
+
+      kern::gpu::launch_dense_linear_cuda(nullptr, static_cast<uint32_t>(vx::GgmlType::MXFP4),
+                                          d_mx, 17, 1, 32, d_e32, 32, nullptr, nullptr, nullptr, 32, d_o32, 1,
+                                          false, /*exact_fp32=*/true, /*allow_tc=*/false);
+      kern::gpu::launch_dense_linear_cuda(nullptr, static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4),
+                                          d_nv, 36, 1, 64, d_e64, 64, nullptr, nullptr, nullptr, 64, d_o64, 1,
+                                          false, /*exact_fp32=*/true, /*allow_tc=*/false);
+      (void)cudaDeviceSynchronize();
+      float g_mx[32]{}, g_nv[64]{};
+      (void)cudaMemcpy(g_mx, d_o32, sizeof(g_mx), cudaMemcpyDeviceToHost);
+      (void)cudaMemcpy(g_nv, d_o64, sizeof(g_nv), cudaMemcpyDeviceToHost);
+      (void)cudaFree(d_mx); (void)cudaFree(d_nv); (void)cudaFree(d_e32);
+      (void)cudaFree(d_e64); (void)cudaFree(d_o32); (void)cudaFree(d_o64);
+
+      const bool ok_mx = (std::fabs(g_mx[0] - 2.0f) < 1e-5f) && (std::fabs(g_mx[1] - 3.0f) < 1e-5f) &&
+                         (std::fabs(g_mx[2]) < 1e-5f) && (std::fabs(g_mx[16] - (-1.0f)) < 1e-5f) &&
+                         (std::fabs(g_mx[17] - (-3.0f)) < 1e-5f);
+      const bool ok_nv = (std::fabs(g_nv[0] - 1.0f) < 1e-5f) && (std::fabs(g_nv[1]) < 1e-5f) &&
+                         (std::fabs(g_nv[8] - (-0.5f)) < 1e-5f) && (std::fabs(g_nv[16] - 4.0f) < 1e-5f) &&
+                         (std::fabs(g_nv[24] - (-4.0f)) < 1e-5f);
+      if (!ok_mx || !ok_nv) ++failures;
+      std::printf(" [%s] GPU Direct GGML Ground-Truth Indexing (MXFP4 y[0]=%.1f,y[16]=%.1f | NVFP4 y[0]=%.1f,y[8]=%.1f,y[16]=%.1f,y[24]=%.1f)\n",
+                  (ok_mx && ok_nv) ? "PASS" : "FAIL", g_mx[0], g_mx[16], g_nv[0], g_nv[8], g_nv[16], g_nv[24]);
+    }
 
     // 7b) End-to-End Heterogeneous Q4_K / Q6_K / Q8_0 + LayerNorm + Non-Gated GELU + Biases + head_dim=80 + YaRN RoPE Engine vs Golden CPU!
     {

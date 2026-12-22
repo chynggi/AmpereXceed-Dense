@@ -34,6 +34,10 @@ struct RawLayerWeights {
   std::vector<float> post_ffn_norm;
   float layer_scalar = 1.0f;
   bool has_layer_scalar = false;
+  // Gemma 4 E2B / E4B Per-Layer Embeddings (PLE) layer weights:
+  RawTensor ple_gate;              // [ple_dim, n_embd]
+  RawTensor ple_proj;              // [n_embd, ple_dim]
+  std::vector<float> ple_post_norm; // [n_embd]
 };
 
 struct RawDenseWeights {
@@ -42,6 +46,10 @@ struct RawDenseWeights {
   std::vector<float> output_norm;
   std::vector<float> output_norm_bias;
   RawTensor output_head;
+  // Gemma 4 E2B / E4B Per-Layer Embeddings (PLE) global weights:
+  RawTensor ple_table;             // [n_vocab, n_layer * ple_dim]
+  RawTensor ple_model_proj;        // [n_layer * ple_dim, n_embd]
+  std::vector<float> ple_proj_norm; // [ple_dim]
   std::vector<RawLayerWeights> layers;
 };
 

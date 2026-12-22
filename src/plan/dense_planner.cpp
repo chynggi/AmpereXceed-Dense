@@ -279,23 +279,79 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   const uint64_t free_safe = (hw.vram_free_bytes > margin) ? (hw.vram_free_bytes - margin) : (hw.vram_free_bytes / 2);
   p.usable_vram_budget = std::min(cap_total, free_safe);
 
-  // 2. Exact KV Cache sizing matching HybridDenseEngine / Fitq1EngineBackend allocations (`2 * kv_dim` per layer, SWA ring + prefill/spec margin).
-  const double elem_bytes = opts.kv_fp8_or_q8 ? 1.03125 : 2.0;
+  // Multi-GPU Pipeline Parallelism (`opts.devices.size() > 1`): sum usable VRAM across all selected GPUs and
+  // assign contiguous layer ranges proportionally to each GPU's free VRAM capacity (reserving head on the last GPU).
+  p.layer_device.assign(static_cast<size_t>(m.n_layer), opts.devices.empty() ? 0 : opts.devices[0]);
+  if (opts.devices.size() > 1) {
+    const size_t ng = opts.devices.size();
+    std::vector<uint64_t> dev_avail(ng, p.usable_vram_budget);
+    uint64_t total_multi_vram = 0;
+    for (size_t g = 0; g < ng; ++g) {
+      if (g < opts.device_vram_free_bytes.size() && opts.device_vram_free_bytes[g] > 0) {
+        const uint64_t raw_g = opts.device_vram_free_bytes[g];
+        dev_avail[g] = (raw_g > margin) ? (raw_g - margin) : (raw_g / 2);
+      }
+      total_multi_vram += dev_avail[g];
+    }
+    p.usable_vram_budget = total_multi_vram;
+    // Account for LM Head + workspace weight on last GPU when apportioning layers:
+    std::vector<double> w_share(ng, 0.0);
+    double w_sum = 0.0;
+    for (size_t g = 0; g < ng; ++g) {
+      uint64_t eff = dev_avail[g];
+      if (g + 1 == ng) {
+        const uint64_t head_res = m.bytes_head + m.bytes_norms;
+        eff = (eff > head_res) ? (eff - head_res) : (eff / 4);
+      }
+      w_share[g] = static_cast<double>(std::max<uint64_t>(1ull, eff));
+      w_sum += w_share[g];
+    }
+    int assigned = 0;
+    for (size_t g = 0; g < ng; ++g) {
+      const int end_l = (g + 1 == ng)
+                            ? m.n_layer
+                            : std::clamp(assigned + std::max(1, static_cast<int>(std::llround(
+                                            static_cast<double>(m.n_layer) * (w_share[g] / w_sum)))),
+                                         assigned + 1,
+                                         m.n_layer - static_cast<int>(ng - 1 - g));
+      for (int l = assigned; l < end_l; ++l) {
+        p.layer_device[static_cast<size_t>(l)] = opts.devices[g];
+      }
+      assigned = end_l;
+    }
+  }
+
+  // 2. Exact KV Cache sizing matching HybridDenseEngine / Fitq1EngineBackend allocations (`2 * kv_dim` per layer).
+  //    FP4-KV (NVFP4-E2M1 + FWHT-32 + 1 fp16 scale / 32 dims) = 0.5625 B/elem (-45.5% vs INT8, -71.9% vs FP16!).
+  const double elem_bytes = opts.kv_fp4 ? 0.5625 : (opts.kv_fp8_or_q8 ? 1.03125 : 2.0);
   uint64_t kv_opt = 0;
   uint64_t kv_naive = 0;
   const int ctx = std::max(64, opts.max_context);
+  const int slots = std::clamp(opts.max_slots, 1, 32);
   const int spec_pad = std::max(32, opts.spec_window_m) + 8;  // matches kMaxSpecWindow (32) + 8
+  if (slots > 1 && opts.paged_kv_pool_tokens > 0) {
+    const int pool_toks = std::max(ctx, opts.paged_kv_pool_tokens);
+    p.paged_kv_global_blocks = (pool_toks + 15) / 16;
+    p.paged_kv_swa_blocks = (pool_toks + 15) / 16;
+  }
   for (int l = 0; l < m.n_layer; ++l) {
     const auto& ls = m.layers[l];
     // Naive baseline is always FP16 full-context (2 B * K + V on all layers).
-    kv_naive += static_cast<uint64_t>(ctx) * 2ull * ls.kv_dim() * 2ull;
+    kv_naive += static_cast<uint64_t>(ctx) * 2ull * ls.kv_dim() * 2ull * static_cast<uint64_t>(slots);
 
     // Engines allocate `sliding_window + 512 + spec_pad` for SWA layers and `ctx + spec_pad` for Global layers,
-    // with separate K and V buffers (even when k_eq_v is true, until single-buffer unified KV is implemented).
-    const int eff_tokens = ls.is_sliding
-                               ? (ls.sliding_window + 512 + spec_pad)
-                               : (ctx + spec_pad);
-    kv_opt += static_cast<uint64_t>(std::ceil(static_cast<double>(eff_tokens) * 2.0 * ls.kv_dim() * elem_bytes));
+    // with separate K and V buffers per concurrent KV slot (or unified paged block pool when `paged_kv_pool_tokens > 0`).
+    uint64_t layer_tok_rows = 0;
+    if (slots > 1 && opts.paged_kv_pool_tokens > 0) {
+      const int pool_blks = ls.is_sliding ? p.paged_kv_swa_blocks : p.paged_kv_global_blocks;
+      layer_tok_rows = static_cast<uint64_t>(pool_blks) * 16ull + static_cast<uint64_t>(slots) * static_cast<uint64_t>(spec_pad);
+    } else {
+      const int eff_tokens = ls.is_sliding
+                                 ? (ls.sliding_window + 512 + spec_pad)
+                                 : (ctx + spec_pad);
+      layer_tok_rows = static_cast<uint64_t>(eff_tokens) * static_cast<uint64_t>(slots);
+    }
+    kv_opt += static_cast<uint64_t>(std::ceil(static_cast<double>(layer_tok_rows) * 2.0 * ls.kv_dim() * elem_bytes));
   }
   p.kv_cache_vram_bytes = kv_opt;
   p.naive_kv_cache_bytes = kv_naive;
@@ -303,7 +359,9 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   // 3. Exact Activation + Prefill/DMA Staging Workspace (accounts for 256-512 token prefill buffers + 2-slot prefill/DMA ping-pong!).
   uint64_t max_l_ffn = 0;
   for (uint64_t fb : m.layer_ffn_bytes) max_l_ffn = std::max(max_l_ffn, fb);
-  const uint64_t base_ws = (m.is_fitq1_container ? (368ull * 1024 * 1024) : (224ull * 1024 * 1024)) + opts.vision_vram_bytes;
+  const uint64_t batch_ws_extra = (slots > 1) ? (128ull * 1024 * 1024) : 0ull;
+  const uint64_t base_ws =
+      (m.is_fitq1_container ? (368ull * 1024 * 1024) : (224ull * 1024 * 1024)) + batch_ws_extra + opts.vision_vram_bytes;
   p.drafter_vram_bytes = (opts.spec_window_m > 1) ? opts.drafter_vram_bytes : 0;
   const uint64_t all_vram_needed = p.kv_cache_vram_bytes + base_ws + p.drafter_vram_bytes +
                                    m.bytes_head + m.bytes_norms + m.bytes_attn_total + m.bytes_ffn_total;
@@ -699,7 +757,7 @@ std::string format_split_plan(const model::DenseModelSpec& m, const SplitPlan& p
 
   std::string out;
   out += std::format("================================================================================\n");
-  out += std::format(" AmpereXceed-Dense v0.6 (`axd`) sm_86 / sm_80 Full-VRAM & 3-Way Offload Plan\n");
+  out += std::format(" AmpereXceed-Dense v0.7 (`axd`) sm_86 / sm_80 Full-VRAM & 3-Way Offload Plan\n");
   out += std::format("================================================================================\n");
   out += std::format(" Model          : {} ({}, {}, {:.2f}B params, {} layers)\n",
                      m.name, model::family_name(m.family), model::act_name(m.act),
@@ -715,18 +773,40 @@ std::string format_split_plan(const model::DenseModelSpec& m, const SplitPlan& p
                        vx::ggml_type_name(m.attn_type), vx::ggml_type_name(m.ffn_type),
                        vx::ggml_type_name(m.global_ffn_type), m.effective_bpw(), gib(m.total_model_bytes()));
   }
-  out += std::format(" Target GPU     : {} | Usable {:.2f} / {:.2f} GiB ({})\n",
-                     p.hw.gpu_name, gib(p.usable_vram_budget), gib(p.hw.vram_total_bytes),
-                     p.hw.is_wddm ? "WDDM Guard" : "Linux TCC/HBM2");
+  const int n_dev = std::max(1, static_cast<int>(p.opts.devices.size()));
+  if (n_dev > 1) {
+    out += std::format(" Target GPU     : {}x {} | Usable {:.2f} / {:.2f} GiB ({})\n",
+                       n_dev, p.hw.gpu_name, gib(p.usable_vram_budget),
+                       gib(p.hw.vram_total_bytes * static_cast<uint64_t>(n_dev)),
+                       p.hw.is_wddm ? "WDDM Guard" : "Linux TCC/HBM2");
+  } else {
+    out += std::format(" Target GPU     : {} | Usable {:.2f} / {:.2f} GiB ({})\n",
+                       p.hw.gpu_name, gib(p.usable_vram_budget), gib(p.hw.vram_total_bytes),
+                       p.hw.is_wddm ? "WDDM Guard" : "Linux TCC/HBM2");
+  }
   out += std::format(" Bandwidths     : HBM/GDDR {:.1f} GB/s | PCIe H2D {:.2f} GB/s | NUMA[{}] INT8-AVX2 {:.1f} GB/s ({} cores)\n",
                      p.hw.gddr_bw_gbs, p.hw.pcie_h2d_bw_gbs, numa_str, p.hw.cpu_avx2_bw_gbs, p.hw.cpu_workers);
   out += std::format("--------------------------------------------------------------------------------\n");
   out += std::format(" VRAM Allocation Ledger ({:.2f} / {:.2f} GiB used):\n",
                      gib(p.total_vram_used_bytes), gib(p.usable_vram_budget));
-  out += std::format("   - {} KV Cache (ctx={}) : {:6.1f} MiB  [Saved {:.2f} GiB vs naive {:.2f} GiB FP16 KV!]\n",
-                     p.opts.kv_fp8_or_q8 ? "INT8" : "FP16", p.opts.max_context, mib(p.kv_cache_vram_bytes),
-                     gib(p.naive_kv_cache_bytes > p.kv_cache_vram_bytes ? p.naive_kv_cache_bytes - p.kv_cache_vram_bytes : 0),
-                     gib(p.naive_kv_cache_bytes));
+  const char* kv_lbl = p.opts.kv_fp4 ? "FP4" : (p.opts.kv_fp8_or_q8 ? "INT8" : "FP16");
+  const int disp_slots = std::clamp(p.opts.max_slots, 1, 32);
+  if (p.paged_kv_global_blocks > 0) {
+    out += std::format("   - {} Paged KV ({}x, pool={} tok) : {:6.1f} MiB  [Saved {:.2f} GiB vs naive {:.2f} GiB FP16 KV!]\n",
+                       kv_lbl, disp_slots, p.paged_kv_global_blocks * 16, mib(p.kv_cache_vram_bytes),
+                       gib(p.naive_kv_cache_bytes > p.kv_cache_vram_bytes ? p.naive_kv_cache_bytes - p.kv_cache_vram_bytes : 0),
+                       gib(p.naive_kv_cache_bytes));
+  } else if (disp_slots > 1) {
+    out += std::format("   - {} KV Cache ({}x ctx={}) : {:6.1f} MiB  [Saved {:.2f} GiB vs naive {:.2f} GiB FP16 KV!]\n",
+                       kv_lbl, disp_slots, p.opts.max_context, mib(p.kv_cache_vram_bytes),
+                       gib(p.naive_kv_cache_bytes > p.kv_cache_vram_bytes ? p.naive_kv_cache_bytes - p.kv_cache_vram_bytes : 0),
+                       gib(p.naive_kv_cache_bytes));
+  } else {
+    out += std::format("   - {} KV Cache (ctx={}) : {:6.1f} MiB  [Saved {:.2f} GiB vs naive {:.2f} GiB FP16 KV!]\n",
+                       kv_lbl, p.opts.max_context, mib(p.kv_cache_vram_bytes),
+                       gib(p.naive_kv_cache_bytes > p.kv_cache_vram_bytes ? p.naive_kv_cache_bytes - p.kv_cache_vram_bytes : 0),
+                       gib(p.naive_kv_cache_bytes));
+  }
   out += std::format("   - Workspace + PingPong   : {:6.1f} MiB  (Exact 2-layer DMA ring: {:.1f} MiB)\n",
                      mib(p.workspace_vram_bytes), mib(p.dma_pingpong_vram_bytes));
   out += std::format("   - VRAM Drafter (M={:2d})    : {:6.1f} MiB\n",

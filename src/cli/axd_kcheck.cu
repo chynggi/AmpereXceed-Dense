@@ -27,6 +27,7 @@
 #include "quant/vtq.h"
 #include "quant/vtq_encoder_sm70.h"
 #include "ref/dense_ref.h"
+#include "spec/batch_scheduler.h"
 #include "spec/speculative.h"
 
 namespace axd::cli {
@@ -1730,6 +1731,440 @@ int run_gpu_kcheck(int device) {
       std::printf(" [%s] GPU SpecInfer Exact Softmax & Residual Sampler (M=%d, V=%d, T=0.7/softcap/min_p/grammar): max_p_err=%.2e, copy_err=%.2e, sample=%d/%d\n",
                   ok_sp ? "PASS" : "FAIL", M_sp, V_sp, worst_prob_err, worst_copy_err,
                   sample_total - sample_mismatches, sample_total);
+    }
+  }
+
+  // ---- Suite 8: v0.7.0 Commercial Engine (Batched/Paged FlashAttn, FP4-KV+FWHT32, GPU LoRA, Gemma4 PLE, Multi-GPU Pipeline, ContinuousBatchScheduler + Logprobs + Embeddings) ----
+  {
+    // 8a) Batched FlashAttention (`k_flash_batch_m16n8k16_d128_sm86`) — Contiguous vs Paged KV (`block_tables`) bit-exact & FP32 CPU parity
+    {
+      constexpr int C_b = 4;
+      constexpr int n_head = 4;
+      constexpr int n_kv = 2;
+      constexpr int D = 128;
+      constexpr int kv_dim = n_kv * D;
+      constexpr int q_dim = n_head * D;
+      constexpr int max_ctx = 128;
+      constexpr int n_blocks = 32;  // 32 * 16 = 512 rows in paged pool
+      constexpr int bt_stride = 8;  // 128 / 16 = 8 blocks/slot
+      const int prefix_lens[C_b] = {20, 37, 15, 48};
+      const int m_lens[C_b] = {1, 4, 2, 3};
+      int total_m = 0;
+      for (int c = 0; c < C_b; ++c) total_m += m_lens[c];
+
+      std::mt19937 brng(20260801);
+      std::normal_distribution<float> bnd(0.0f, 0.35f);
+
+      std::vector<float> h_q(static_cast<size_t>(total_m) * q_dim);
+      for (float& v : h_q) v = bnd(brng);
+
+      // Contiguous KV layout: [C_b * max_ctx, kv_dim] FP16
+      std::vector<__half> h_kc(static_cast<size_t>(C_b) * max_ctx * kv_dim, __float2half(0.0f));
+      std::vector<__half> h_vc(static_cast<size_t>(C_b) * max_ctx * kv_dim, __float2half(0.0f));
+      // Paged KV layout: [n_blocks * 16, kv_dim] FP16 with scrambled non-contiguous block permutation!
+      std::vector<__half> h_kp(static_cast<size_t>(n_blocks) * 16 * kv_dim, __float2half(0.0f));
+      std::vector<__half> h_vp(static_cast<size_t>(n_blocks) * 16 * kv_dim, __float2half(0.0f));
+      std::vector<int32_t> h_bt(static_cast<size_t>(C_b) * bt_stride, -1);
+
+      int perm[n_blocks];
+      for (int b = 0; b < n_blocks; ++b) perm[b] = (b * 11 + 5) % n_blocks;
+      int next_pblk = 0;
+
+      std::vector<kern::gpu::BatchSeqDesc> descs_c(C_b), descs_p(C_b);
+      std::vector<int32_t> h_tok_seq(static_cast<size_t>(total_m));
+      std::vector<int32_t> h_pos(static_cast<size_t>(total_m));
+      std::vector<int32_t> h_slots_c(static_cast<size_t>(total_m));
+      std::vector<int32_t> h_slots_p(static_cast<size_t>(total_m));
+      std::vector<uint32_t> h_mask(static_cast<size_t>(total_m));
+
+      int rcur = 0;
+      int max_seq_toks = 0;
+      int max_pref = 0;
+      for (int c = 0; c < C_b; ++c) {
+        max_seq_toks = std::max(max_seq_toks, m_lens[c]);
+        max_pref = std::max(max_pref, prefix_lens[c]);
+        const int tot_len = prefix_lens[c] + m_lens[c];
+        const int need_b = (tot_len + 15) / 16;
+        for (int b = 0; b < need_b; ++b) h_bt[static_cast<size_t>(c) * bt_stride + b] = perm[next_pblk++];
+        for (int t = 0; t < tot_len; ++t) {
+          const int crow = c * max_ctx + t;
+          const int pblk = h_bt[static_cast<size_t>(c) * bt_stride + (t / 16)];
+          const int prow = pblk * 16 + (t & 15);
+          for (int d = 0; d < kv_dim; ++d) {
+            const __half kh = __float2half(bnd(brng));
+            const __half vh = __float2half(bnd(brng));
+            h_kc[static_cast<size_t>(crow) * kv_dim + d] = kh;
+            h_vc[static_cast<size_t>(crow) * kv_dim + d] = vh;
+            h_kp[static_cast<size_t>(prow) * kv_dim + d] = kh;
+            h_vp[static_cast<size_t>(prow) * kv_dim + d] = vh;
+          }
+        }
+        descs_c[static_cast<size_t>(c)] = kern::gpu::BatchSeqDesc{rcur, m_lens[c], c * max_ctx, prefix_lens[c]};
+        descs_p[static_cast<size_t>(c)] = kern::gpu::BatchSeqDesc{rcur, m_lens[c], c, prefix_lens[c]};
+        for (int j = 0; j < m_lens[c]; ++j) {
+          h_tok_seq[static_cast<size_t>(rcur + j)] = c;
+          h_pos[static_cast<size_t>(rcur + j)] = prefix_lens[c] + j;
+          h_slots_c[static_cast<size_t>(rcur + j)] = c * max_ctx + prefix_lens[c] + j;
+          const int pblk = h_bt[static_cast<size_t>(c) * bt_stride + ((prefix_lens[c] + j) / 16)];
+          h_slots_p[static_cast<size_t>(rcur + j)] = pblk * 16 + ((prefix_lens[c] + j) & 15);
+          h_mask[static_cast<size_t>(rcur + j)] = (1u << (j + 1)) - 1u;
+        }
+        rcur += m_lens[c];
+      }
+
+      float *dq = nullptr, *do_c = nullptr, *do_p = nullptr;
+      __half *dkc = nullptr, *dvc = nullptr, *dkp = nullptr, *dvp = nullptr;
+      kern::gpu::BatchSeqDesc *ddesc_c = nullptr, *ddesc_p = nullptr;
+      int32_t *dtseq = nullptr, *dpos = nullptr, *dsc = nullptr, *dsp = nullptr, *dbt = nullptr;
+      uint32_t* dmask = nullptr;
+      (void)cudaMalloc(&dq, h_q.size() * sizeof(float));
+      (void)cudaMalloc(&do_c, h_q.size() * sizeof(float));
+      (void)cudaMalloc(&do_p, h_q.size() * sizeof(float));
+      (void)cudaMalloc(&dkc, h_kc.size() * sizeof(__half));
+      (void)cudaMalloc(&dvc, h_vc.size() * sizeof(__half));
+      (void)cudaMalloc(&dkp, h_kp.size() * sizeof(__half));
+      (void)cudaMalloc(&dvp, h_vp.size() * sizeof(__half));
+      (void)cudaMalloc(&ddesc_c, descs_c.size() * sizeof(kern::gpu::BatchSeqDesc));
+      (void)cudaMalloc(&ddesc_p, descs_p.size() * sizeof(kern::gpu::BatchSeqDesc));
+      (void)cudaMalloc(&dtseq, h_tok_seq.size() * sizeof(int32_t));
+      (void)cudaMalloc(&dpos, h_pos.size() * sizeof(int32_t));
+      (void)cudaMalloc(&dsc, h_slots_c.size() * sizeof(int32_t));
+      (void)cudaMalloc(&dsp, h_slots_p.size() * sizeof(int32_t));
+      (void)cudaMalloc(&dbt, h_bt.size() * sizeof(int32_t));
+      (void)cudaMalloc(&dmask, h_mask.size() * sizeof(uint32_t));
+      (void)cudaMemcpy(dq, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(dkc, h_kc.data(), h_kc.size() * sizeof(__half), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(dvc, h_vc.data(), h_vc.size() * sizeof(__half), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(dkp, h_kp.data(), h_kp.size() * sizeof(__half), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(dvp, h_vp.data(), h_vp.size() * sizeof(__half), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(ddesc_c, descs_c.data(), descs_c.size() * sizeof(kern::gpu::BatchSeqDesc), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(ddesc_p, descs_p.data(), descs_p.size() * sizeof(kern::gpu::BatchSeqDesc), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(dtseq, h_tok_seq.data(), h_tok_seq.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(dpos, h_pos.data(), h_pos.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(dsc, h_slots_c.data(), h_slots_c.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(dsp, h_slots_p.data(), h_slots_p.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(dbt, h_bt.data(), h_bt.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(dmask, h_mask.data(), h_mask.size() * sizeof(uint32_t), cudaMemcpyHostToDevice);
+
+      const float inv_s = 1.0f / std::sqrt(static_cast<float>(D));
+      kern::gpu::launch_flash_attention_batch<false>(
+          nullptr, dq, dkc, dvc, total_m, ddesc_c, dtseq, C_b, max_seq_toks, max_pref,
+          n_head, n_kv, D, inv_s, 0.0f, false, max_ctx, max_ctx,
+          dpos, dsc, dmask, do_c, nullptr, nullptr, nullptr, nullptr, 0);
+      kern::gpu::launch_flash_attention_batch<false>(
+          nullptr, dq, dkp, dvp, total_m, ddesc_p, dtseq, C_b, max_seq_toks, max_pref,
+          n_head, n_kv, D, inv_s, 0.0f, false, max_ctx, max_ctx,
+          dpos, dsp, dmask, do_p, nullptr, nullptr, nullptr, dbt, bt_stride);
+      (void)cudaDeviceSynchronize();
+
+      std::vector<float> hoc(h_q.size()), hop(h_q.size());
+      (void)cudaMemcpy(hoc.data(), do_c, hoc.size() * sizeof(float), cudaMemcpyDeviceToHost);
+      (void)cudaMemcpy(hop.data(), do_p, hop.size() * sizeof(float), cudaMemcpyDeviceToHost);
+
+      float max_cp = 0.0f;
+      for (size_t i = 0; i < hoc.size(); ++i) max_cp = std::max(max_cp, std::fabs(hoc[i] - hop[i]));
+
+      // Verify against exact FP32 CPU attention reference
+      float max_ref = 0.0f;
+      for (int c = 0; c < C_b; ++c) {
+        const auto& sd = descs_c[static_cast<size_t>(c)];
+        for (int j = 0; j < sd.tok_count; ++j) {
+          const int row = sd.tok_offset + j;
+          const int kv_len = sd.prefix_len + j + 1;
+          for (int h = 0; h < n_head; ++h) {
+            const int kv_h = h / (n_head / n_kv);
+            const float* qv = h_q.data() + static_cast<size_t>(row) * q_dim + h * D;
+            std::vector<double> sc(static_cast<size_t>(kv_len));
+            double mx = -1e30;
+            for (int t = 0; t < kv_len; ++t) {
+              const __half* kv = h_kc.data() + static_cast<size_t>(c * max_ctx + t) * kv_dim + kv_h * D;
+              double dot = 0.0;
+              for (int d = 0; d < D; ++d) dot += static_cast<double>(qv[d]) * __half2float(kv[d]);
+              sc[static_cast<size_t>(t)] = dot * inv_s;
+              mx = std::max(mx, sc[static_cast<size_t>(t)]);
+            }
+            double sum = 0.0;
+            for (double& s : sc) { s = std::exp(s - mx); sum += s; }
+            for (int d = 0; d < D; ++d) {
+              double acc = 0.0;
+              for (int t = 0; t < kv_len; ++t) {
+                const __half* vv = h_vc.data() + static_cast<size_t>(c * max_ctx + t) * kv_dim + kv_h * D;
+                acc += (sc[static_cast<size_t>(t)] / sum) * __half2float(vv[d]);
+              }
+              max_ref = std::max(max_ref, std::fabs(static_cast<float>(acc) - hoc[static_cast<size_t>(row) * q_dim + h * D + d]));
+            }
+          }
+        }
+      }
+      const bool ok_battn = (max_cp == 0.0f) && (max_ref < 5e-3f);
+      if (!ok_battn) ++failures;
+      std::printf(" [%s] Batched FlashAttention (C=%d, M=%d, D=128): Contig-vs-Paged diff=%.1e, vs-CPU=%.2e\n",
+                  ok_battn ? "PASS" : "FAIL", C_b, total_m, max_cp, max_ref);
+
+      (void)cudaFree(dq); (void)cudaFree(do_c); (void)cudaFree(do_p);
+      (void)cudaFree(dkc); (void)cudaFree(dvc); (void)cudaFree(dkp); (void)cudaFree(dvp);
+      (void)cudaFree(ddesc_c); (void)cudaFree(ddesc_p); (void)cudaFree(dtseq);
+      (void)cudaFree(dpos); (void)cudaFree(dsc); (void)cudaFree(dsp);
+      (void)cudaFree(dbt); (void)cudaFree(dmask);
+    }
+
+    // 8b) 4-bit NVFP4-E2M1 + FWHT-32 KV Cache Attention vs FP16 Reference
+    {
+      constexpr int S_f4 = 64;
+      constexpr int n_h = 4, n_kv = 2, D = 128;
+      constexpr int q_d = n_h * D, kv_d = n_kv * D;
+      constexpr int n_grp = kv_d / 32;
+      std::mt19937 f4rng(20260802);
+      std::normal_distribution<float> f4nd(0.0f, 0.5f);
+
+      std::vector<float> hq(q_d), hk(static_cast<size_t>(S_f4) * kv_d), hv(static_cast<size_t>(S_f4) * kv_d);
+      std::vector<__half> hk16(hk.size()), hv16(hv.size());
+      for (float& v : hq) v = f4nd(f4rng);
+      for (size_t i = 0; i < hk.size(); ++i) { hk[i] = f4nd(f4rng); hk16[i] = __float2half(hk[i]); }
+      for (size_t i = 0; i < hv.size(); ++i) { hv[i] = f4nd(f4rng); hv16[i] = __float2half(hv[i]); }
+
+      float *dq = nullptr, *do_f4 = nullptr;
+      __half *dk16 = nullptr, *dv16 = nullptr, *dks = nullptr, *dvs = nullptr;
+      uint8_t *dk4 = nullptr, *dv4 = nullptr;
+      int32_t *dslots = nullptr, *dpos_all = nullptr;
+      (void)cudaMalloc(&dq, q_d * sizeof(float));
+      (void)cudaMalloc(&do_f4, q_d * sizeof(float));
+      (void)cudaMalloc(&dk16, hk16.size() * sizeof(__half));
+      (void)cudaMalloc(&dv16, hv16.size() * sizeof(__half));
+      (void)cudaMalloc(&dk4, static_cast<size_t>(S_f4) * (kv_d / 2));
+      (void)cudaMalloc(&dv4, static_cast<size_t>(S_f4) * (kv_d / 2));
+      (void)cudaMalloc(&dks, static_cast<size_t>(S_f4) * n_grp * sizeof(__half));
+      (void)cudaMalloc(&dvs, static_cast<size_t>(S_f4) * n_grp * sizeof(__half));
+      (void)cudaMalloc(&dslots, S_f4 * sizeof(int32_t));
+      (void)cudaMalloc(&dpos_all, S_f4 * sizeof(int32_t));
+      std::vector<int32_t> hsl(S_f4);
+      for (int i = 0; i < S_f4; ++i) hsl[static_cast<size_t>(i)] = i;
+      (void)cudaMemcpy(dq, hq.data(), q_d * sizeof(float), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(dk16, hk16.data(), hk16.size() * sizeof(__half), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(dv16, hv16.data(), hv16.size() * sizeof(__half), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(dslots, hsl.data(), S_f4 * sizeof(int32_t), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(dpos_all, hsl.data(), S_f4 * sizeof(int32_t), cudaMemcpyHostToDevice);
+
+      // Quantize all S_f4 KV rows to NVFP4-E2M1 + FWHT-32 (0 Q heads in this call), then rotate single Q row in-place!
+      kern::gpu::k_quantize_kv_fp4_fwht32_and_rot_q<<<(S_f4 * n_kv + 7) / 8, 256>>>(
+          nullptr, dk16, dv16, S_f4, 0, n_kv, D, false, S_f4, dpos_all, dslots, dk4, dv4, dks, dvs);
+      kern::gpu::k_quantize_kv_fp4_fwht32_and_rot_q<<<1, 256>>>(
+          dq, nullptr, nullptr, 1, n_h, 0, D, false, S_f4, dpos_all + (S_f4 - 1), dslots + (S_f4 - 1),
+          dk4, dv4, dks, dvs);
+      const float inv_s = 1.0f / std::sqrt(static_cast<float>(D));
+      kern::gpu::k_flash_attention_fp4<<<dim3(n_h, 1), 256>>>(
+          dq, dk4, dv4, dks, dvs, nullptr, nullptr, 1, S_f4 - 1,
+          n_h, n_kv, D, inv_s, 0.0f, false, S_f4, S_f4,
+          dpos_all + (S_f4 - 1), dslots + (S_f4 - 1), nullptr, do_f4, nullptr, 0, nullptr);
+      (void)cudaDeviceSynchronize();
+
+      std::vector<float> ho_f4(q_d), ho_ref(q_d, 0.0f);
+      (void)cudaMemcpy(ho_f4.data(), do_f4, q_d * sizeof(float), cudaMemcpyDeviceToHost);
+      for (int h = 0; h < n_h; ++h) {
+        const int kv_h = h / (n_h / n_kv);
+        std::vector<double> sc(S_f4);
+        double mx = -1e30;
+        for (int t = 0; t < S_f4; ++t) {
+          double dot = 0.0;
+          for (int d = 0; d < D; ++d) dot += static_cast<double>(hq[h * D + d]) * hk[static_cast<size_t>(t) * kv_d + kv_h * D + d];
+          sc[static_cast<size_t>(t)] = dot * inv_s;
+          mx = std::max(mx, sc[static_cast<size_t>(t)]);
+        }
+        double sum = 0.0;
+        for (double& s : sc) { s = std::exp(s - mx); sum += s; }
+        for (int d = 0; d < D; ++d) {
+          double acc = 0.0;
+          for (int t = 0; t < S_f4; ++t) acc += (sc[static_cast<size_t>(t)] / sum) * hv[static_cast<size_t>(t) * kv_d + kv_h * D + d];
+          ho_ref[static_cast<size_t>(h * D + d)] = static_cast<float>(acc);
+        }
+      }
+      const double cos_f4 = cosine_similarity(ho_f4, ho_ref);
+      const bool ok_f4 = (cos_f4 > 0.985);
+      if (!ok_f4) ++failures;
+      std::printf(" [%s] NVFP4-E2M1 + FWHT-32 4-bit KV Attention (S=%d, D=128): cos=%.6f vs FP32\n",
+                  ok_f4 ? "PASS" : "FAIL", S_f4, cos_f4);
+
+      (void)cudaFree(dq); (void)cudaFree(do_f4);
+      (void)cudaFree(dk16); (void)cudaFree(dv16); (void)cudaFree(dk4); (void)cudaFree(dv4);
+      (void)cudaFree(dks); (void)cudaFree(dvs); (void)cudaFree(dslots); (void)cudaFree(dpos_all);
+    }
+
+    // 8c) GPU Runtime LoRA (`launch_lora_add`) parity vs CPU reference
+    {
+      constexpr int M_l = 4, K_l = 128, N_l = 256, R_l = 8;
+      std::mt19937 lrng(20260803);
+      std::normal_distribution<float> lnd(0.0f, 0.5f);
+      std::vector<float> hx(M_l * K_l), hA(R_l * K_l), hB(N_l * R_l), hY0(M_l * N_l);
+      for (float& v : hx) v = lnd(lrng);
+      for (float& v : hA) v = lnd(lrng);
+      for (float& v : hB) v = lnd(lrng);
+      for (float& v : hY0) v = lnd(lrng);
+      const float lscale = 0.75f;
+
+      std::vector<float> href = hY0;
+      for (int m = 0; m < M_l; ++m) {
+        float tmp[R_l] = {};
+        for (int r = 0; r < R_l; ++r) {
+          double acc = 0.0;
+          for (int k = 0; k < K_l; ++k) acc += static_cast<double>(hx[m * K_l + k]) * hA[r * K_l + k];
+          tmp[r] = static_cast<float>(acc);
+        }
+        for (int n = 0; n < N_l; ++n) {
+          double acc = 0.0;
+          for (int r = 0; r < R_l; ++r) acc += static_cast<double>(tmp[r]) * hB[n * R_l + r];
+          href[m * N_l + n] += lscale * static_cast<float>(acc);
+        }
+      }
+
+      float *dx = nullptr, *dA = nullptr, *dB = nullptr, *dtmp = nullptr, *dY = nullptr;
+      (void)cudaMalloc(&dx, hx.size() * sizeof(float));
+      (void)cudaMalloc(&dA, hA.size() * sizeof(float));
+      (void)cudaMalloc(&dB, hB.size() * sizeof(float));
+      (void)cudaMalloc(&dtmp, M_l * R_l * sizeof(float));
+      (void)cudaMalloc(&dY, hY0.size() * sizeof(float));
+      (void)cudaMemcpy(dx, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(dA, hA.data(), hA.size() * sizeof(float), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(dB, hB.data(), hB.size() * sizeof(float), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(dY, hY0.data(), hY0.size() * sizeof(float), cudaMemcpyHostToDevice);
+      kern::gpu::launch_lora_add(nullptr, dx, K_l, dA, dB, dtmp, M_l, R_l, K_l, N_l, lscale, dY, N_l, K_l);
+      (void)cudaDeviceSynchronize();
+      std::vector<float> hgot(hY0.size());
+      (void)cudaMemcpy(hgot.data(), dY, hgot.size() * sizeof(float), cudaMemcpyDeviceToHost);
+      float max_lerr = 0.0f;
+      for (size_t i = 0; i < href.size(); ++i) max_lerr = std::max(max_lerr, std::fabs(href[i] - hgot[i]));
+      const bool ok_lora = (max_lerr < 1e-4f);
+      if (!ok_lora) ++failures;
+      std::printf(" [%s] GPU Runtime LoRA (M=%d, K=%d, N=%d, r=%d): max_err=%.2e\n",
+                  ok_lora ? "PASS" : "FAIL", M_l, K_l, N_l, R_l, max_lerr);
+      (void)cudaFree(dx); (void)cudaFree(dA); (void)cudaFree(dB); (void)cudaFree(dtmp); (void)cudaFree(dY);
+    }
+
+    // 8d) End-to-End Gemma 4 PLE (`ple_dim=32`) + Multi-GPU Pipeline (`devices={0,0}`) + ContinuousBatchScheduler (Paged Radix KV + Logprobs + Embeddings)
+    {
+      auto syn = ref::make_synthetic_gemma4_fitq(
+          4, 128, 256, 64, static_cast<uint32_t>(vx::GgmlType::FITQ_T4), 64, /*use_gpu_encoder=*/false);
+      // Enable Gemma 4 Per-Layer Embeddings (PLE) on all 4 layers
+      syn.spec.ple_dim = 32;
+      const int P = syn.spec.ple_dim;
+      const int H = syn.spec.n_embd;
+      const int V = syn.spec.n_vocab;
+      const int L = syn.spec.n_layer;
+      std::mt19937 erng(20260804);
+      std::normal_distribution<float> end(0.0f, 0.15f);
+      auto fill_rt = [&](ref::RawTensor& rt, int rows, int cols) {
+        rt.type = static_cast<uint32_t>(vx::GgmlType::F32);
+        rt.nrows = rows;
+        rt.ncols = cols;
+        rt.owned.resize(static_cast<size_t>(rows) * cols * sizeof(float));
+        float* p = reinterpret_cast<float*>(rt.owned.data());
+        for (size_t i = 0; i < static_cast<size_t>(rows) * cols; ++i) p[i] = end(erng);
+      };
+      fill_rt(syn.ple_table, V, L * P);
+      fill_rt(syn.ple_model_proj, L * P, H);
+      syn.ple_proj_norm.assign(static_cast<size_t>(P), 1.0f);
+      for (int l = 0; l < L; ++l) {
+        fill_rt(syn.layers[static_cast<size_t>(l)].ple_gate, P, H);
+        fill_rt(syn.layers[static_cast<size_t>(l)].ple_proj, H, P);
+        syn.layers[static_cast<size_t>(l)].ple_post_norm.assign(static_cast<size_t>(H), 1.0f);
+      }
+
+      plan::SplitPlan p1{};
+      p1.opts.max_context = 128;
+      p1.opts.kv_fp8_or_q8 = false;
+      p1.attn_layers_in_vram = L;
+      p1.pinned_head_vram_bytes = syn.spec.bytes_head + syn.spec.bytes_norms;
+      p1.layers.resize(static_cast<size_t>(L));
+      for (int l = 0; l < L; ++l) {
+        p1.layers[static_cast<size_t>(l)].layer_idx = l;
+        p1.layers[static_cast<size_t>(l)].attn_in_vram = true;
+        p1.layers[static_cast<size_t>(l)].total_ffn_blocks128 = 2;
+        p1.layers[static_cast<size_t>(l)].vram_ffn_blocks128 = 2;
+      }
+
+      // 1) Gemma 4 PLE GPU vs Golden CPU parity
+      ref::GoldenCpuReference gold(syn, 128, /*kv_int8=*/false);
+      engine::EngineConfig cfg1;
+      cfg1.device = device;
+      cfg1.max_context = 128;
+      cfg1.kv_int8_override = 0;
+      cfg1.exact_fp32_fitq = true;
+      engine::HybridDenseEngine eng1(syn, p1, cfg1);
+
+      const std::vector<int32_t> ptoks = {2, 5, 9, 14, 21, 3, 17, 29};
+      std::vector<float> r_lg(V), g_lg(V);
+      for (int32_t t : ptoks) gold.forward_token(t, r_lg.data());
+      const int32_t g_top = eng1.prefill(ptoks, g_lg.data());
+      const int32_t r_top = static_cast<int32_t>(std::max_element(r_lg.begin(), r_lg.end()) - r_lg.begin());
+      const double ple_kl = kl_divergence_logits(r_lg.data(), g_lg.data(), V);
+      const bool ok_ple = (ple_kl < 1e-4) && (g_top == r_top);
+      if (!ok_ple) ++failures;
+      std::printf(" [%s] Gemma 4 PLE (ple_dim=%d, %dL) GPU vs Golden CPU: KL=%.2e, greedy=%s\n",
+                  ok_ple ? "PASS" : "FAIL", P, L, ple_kl, (g_top == r_top) ? "EXACT" : "DIFF");
+
+      // 2) Virtual 2-Stage Multi-GPU Pipeline (`devices={device, device}`) vs Single-Stage parity
+      plan::SplitPlan p2 = p1;
+      p2.opts.devices = {device, device};
+      p2.layer_device = {device, device, device, device};  // split 0..1 on stage 0, 2..3 on stage 1
+      engine::EngineConfig cfg2 = cfg1;
+      cfg2.devices = {device, device};
+      engine::HybridDenseEngine eng2(syn, p2, cfg2);
+      std::vector<float> pipe_lg(V);
+      const int32_t pipe_top = eng2.prefill(ptoks, pipe_lg.data());
+      float max_pipe_diff = 0.0f;
+      for (int i = 0; i < V; ++i) max_pipe_diff = std::max(max_pipe_diff, std::fabs(g_lg[static_cast<size_t>(i)] - pipe_lg[static_cast<size_t>(i)]));
+      std::vector<float> emb1(H), emb2(H);
+      eng1.extract_embedding(ptoks, emb1.data(), true, true);
+      eng2.extract_embedding(ptoks, emb2.data(), true, true);
+      const double cos_emb = cosine_similarity(emb1, emb2);
+      const bool ok_pipe = (max_pipe_diff < 1e-4f) && (pipe_top == g_top) && (cos_emb > 0.999999);
+      if (!ok_pipe) ++failures;
+      std::printf(" [%s] Multi-GPU PipelineEngineBackend (2-stage virtual) vs 1-Stage: max_logit_diff=%.2e, emb_cos=%.7f\n",
+                  ok_pipe ? "PASS" : "FAIL", max_pipe_diff, cos_emb);
+
+      // 3) ContinuousBatchScheduler (C=4, Paged KV + Radix Prefix Sharing + Logprobs) vs C=1 exact parity
+      plan::SplitPlan pbatch = p1;
+      pbatch.opts.max_slots = 4;
+      pbatch.opts.paged_kv_pool_tokens = 256;
+      engine::EngineConfig cfgb = cfg1;
+      cfgb.max_slots = 4;
+      cfgb.paged_kv_pool_tokens = 256;
+      engine::HybridDenseEngine engb(syn, pbatch, cfgb);
+      spec::ContinuousBatchScheduler sched(engb, nullptr, nullptr, /*prefill_chunk=*/32);
+
+      // Build 2 prompts sharing a 24-token prefix (triggers >= 16-token zero-copy Radix Prefix hit!)
+      std::vector<int32_t> sp_a(28), sp_b(28);
+      for (int i = 0; i < 24; ++i) { sp_a[static_cast<size_t>(i)] = 1 + (i % 50); sp_b[static_cast<size_t>(i)] = sp_a[static_cast<size_t>(i)]; }
+      for (int i = 24; i < 28; ++i) { sp_a[static_cast<size_t>(i)] = 5 + i; sp_b[static_cast<size_t>(i)] = 20 + i; }
+
+      spec::BatchRequest r_ref_a{}, r_ref_b{};
+      r_ref_a.prompt_tokens = sp_a; r_ref_a.max_new_tokens = 8; r_ref_a.cfg.temperature = 0.0f; r_ref_a.want_logprobs = true; r_ref_a.top_logprobs = 5;
+      r_ref_b.prompt_tokens = sp_b; r_ref_b.max_new_tokens = 8; r_ref_b.cfg.temperature = 0.0f; r_ref_b.want_logprobs = true; r_ref_b.top_logprobs = 5;
+      const auto res_ref_a = sched.run(r_ref_a);
+      const auto res_ref_b = sched.run(r_ref_b);
+
+      // Now run 4 concurrent requests simultaneously (2x sp_a + 2x sp_b)!
+      auto h0 = sched.submit(r_ref_a);
+      auto h1 = sched.submit(r_ref_b);
+      auto h2 = sched.submit(r_ref_a);
+      auto h3 = sched.submit(r_ref_b);
+      const auto c0 = h0->wait();
+      const auto c1 = h1->wait();
+      const auto c2 = h2->wait();
+      const auto c3 = h3->wait();
+
+      const bool par_ok = (c0.spec.tokens == res_ref_a.spec.tokens) &&
+                          (c1.spec.tokens == res_ref_b.spec.tokens) &&
+                          (c2.spec.tokens == res_ref_a.spec.tokens) &&
+                          (c3.spec.tokens == res_ref_b.spec.tokens) &&
+                          (c0.logprobs.size() == c0.spec.tokens.size()) &&
+                          (!c0.logprobs.empty() && c0.logprobs[0].top_logprobs.size() == 5 && std::isfinite(c0.logprobs[0].logprob)) &&
+                          (c0.spec.reused_prefix_tokens >= 16 && c1.spec.reused_prefix_tokens >= 16);
+      if (!par_ok) ++failures;
+      std::printf(" [%s] ContinuousBatchScheduler (C=4 Paged+Radix KV + Logprobs): C=1-vs-C=4=%s, reused=%d/%d tok, top_lp=%zu\n",
+                  par_ok ? "PASS" : "FAIL",
+                  (c0.spec.tokens == res_ref_a.spec.tokens && c1.spec.tokens == res_ref_b.spec.tokens) ? "EXACT" : "DIFF",
+                  c0.spec.reused_prefix_tokens, c1.spec.reused_prefix_tokens,
+                  c0.logprobs.empty() ? 0 : c0.logprobs[0].top_logprobs.size());
     }
   }
 

@@ -5,16 +5,18 @@
 </p>
 
 <p align="center">
-  <a href="#quick-start"><img src="https://img.shields.io/badge/version-v0.6.0-2563EB.svg" alt="Version v0.6.0" /></a>
+  <a href="#quick-start"><img src="https://img.shields.io/badge/version-v0.7.0-2563EB.svg" alt="Version v0.7.0" /></a>
   <a href="#quick-start"><img src="https://img.shields.io/badge/CUDA-Ampere%20sm__86%20%7C%20sm__80-76B900.svg" alt="CUDA Ampere sm_86 | sm_80" /></a>
-  <a href="#rtx-3090-24gb-sm_86-full-vram-standard-benchmarks"><img src="https://img.shields.io/badge/RTX%203090%2024GB-527.6%20tok%2Fs%20Lossless-059669.svg" alt="RTX 3090 24GB 527.6 tok/s" /></a>
+  <a href="#rtx-3090-24gb-sm_86-full-vram-standard-benchmarks"><img src="https://img.shields.io/badge/RTX%203090%2024GB-743.4%20tok%2Fs%20C%3D16%20%7C%20527.6%20C%3D1-059669.svg" alt="RTX 3090 24GB 743.4 tok/s C=16" /></a>
   <a href="#rtx-3060-12gb-sm_86-standard-benchmarks"><img src="https://img.shields.io/badge/RTX%203060%2012GB-80.7%20tok%2Fs%20Lossless-0284C7.svg" alt="RTX 3060 12GB 80.7 tok/s" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT" /></a>
 </p>
 
-**AmpereXceed-Dense (`axd`)** is a native C++20/CUDA inference engine for **NVIDIA Ampere (`sm_86` RTX 30-Series / A4000–A6000 & `sm_80` A100 / CMP 170HX)**, built for **Full-VRAM Peak Roofline Serving** and **Extreme 3-Way Hybrid Offloading** (`Static VRAM || Async PCIe H2D DMA || Multi-NUMA AVX2 CPU`) of **Muse-Glimmer-1.5-30B** and dense LLMs/VLMs in **Official `FITQ 1.0` (`.fitq`)**, **`FITQ-128` / `VTQ-128` (`.gguf`)**, and standard GGML K-quant formats.
+**AmpereXceed-Dense (`axd`)** is a native C++20/CUDA inference engine for **NVIDIA Ampere (`sm_86` RTX 30-Series / A4000–A6000 & `sm_80` A100 / CMP 170HX)**, built for **Full-VRAM Peak Roofline Serving**, **Continuous Batching (`C=1..32`) with Zero-Copy Paged Radix KV & 4-Bit FP4-KV**, and **Extreme 3-Way Hybrid Offloading** (`Static VRAM || Async PCIe H2D DMA || Multi-NUMA AVX2 CPU`) of **Muse-Glimmer-1.5-30B** and dense LLMs/VLMs in **Official `FITQ 1.0` (`.fitq`)**, **`FITQ-128` / `VTQ-128` (`.gguf`)**, and standard GGML K-quant formats.
 
-- On a **24 GB GeForce RTX 3090 (`sm_86`, Full-VRAM)** running **NVFP4-class+ [`Muse-Glimmer-1.5-30B-FITQ-4.5bpw`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-FITQ-4.5bpw)** (`15.70 GiB` VRAM, `Eff=4.84 bpw`), `axd` delivers up to **`527.56 tok/s` (EN)** / **`525.42 tok/s` (KO)** with **100% lossless (`--no-relax`) `DFlash-2`**, **`45.54–45.62 tok/s` Pure AR (`85.9%` DRAM roofline)**, and **`2,527.2 / 2,375.8 / 2,223.2 tok/s`** Pure Prefill at **`4K / 16K / 32K`** (`284.5 TOP/s` FFN IMMA).
+- On a **24 GB GeForce RTX 3090 (`sm_86`, Full-VRAM)** running **NVFP4-class+ [`Muse-Glimmer-1.5-30B-FITQ-4.5bpw`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-FITQ-4.5bpw)** (`15.70 GiB` VRAM, `Eff=4.84 bpw`):
+  - **Multi-Request Continuous Batching (`v0.7.0`, `C=1..16`, `350W` stock TDP)**: up to **`743.40 tok/s`** (`structured_c16`, `46.46 tok/s/user`, `parity=16/16`) & **`488.96 tok/s`** (`code_c16`) with **100% lossless Batched `DFlash-2`**, **`448.53 tok/s`** (`10.9×` vs `C=1`, `parity=16/16`) Pure AR, and **`243.1 MiB`** 16K-token **4-bit `NVFP4+FWHT-32` Paged KV** (`-45.5%` vs INT8) with **`6.7×` faster TTFT (`184 → 27.2 ms`)** via Zero-Copy Radix Prefix Sharing.
+  - **Single-Stream Peak (`C=1`)**: up to **`527.56 tok/s` (EN)** / **`525.42 tok/s` (KO)** with **100% lossless (`--no-relax`) `DFlash-2`**, **`45.54–45.62 tok/s` Pure AR (`85.9%` DRAM roofline)**, and **`2,527.2 / 2,375.8 / 2,223.2 tok/s`** Pure Prefill at **`4K / 16K / 32K`** (`284.5 TOP/s` FFN IMMA).
 - On a consumer **12 GB GeForce RTX 3060 (`sm_86`, PCIe 3.0 x16, Windows WDDM)**, `axd` runs the **27.85B dense model** with **100% lossless (`--no-relax`) `DFlash-2`** at up to **`80.68 tok/s` (EN)** / **`78.76 tok/s` (KO)**, **`11.39–12.72 tok/s` Pure AR**, and **`534.6–598.8 tok/s` 4K–32K Pure Prefill**.
 
 **Jump to:** [Pre-Quantized FITQ Models](#pre-quantized-fitq-multi-model-hub-original--uncensored) · [Quick Start](#quick-start) · [RTX 3090 24GB Benchmarks](#rtx-3090-24gb-sm_86-full-vram-standard-benchmarks) · [RTX 3060 12GB Benchmarks](#rtx-3060-12gb-sm_86-standard-benchmarks) · [Core Architecture](#core-architecture--ampere-optimizations) · [Probe & Offload Planner](#hardware-probe--offload-planner) · [License](#license)
@@ -111,11 +113,27 @@ python3 tools/fitq128/convert_hf_dflash_fitq.py \
   --prefill-only 4096 --prefill-only 16384 --prefill-only 32768 \
   --reps 3 --device 0
 
-# 4. OpenAI-compatible HTTP/SSE server (/v1/chat/completions + Web UI)
+# 4. Production OpenAI HTTP/1.1 Keep-Alive + SSE Server (Continuous Batching, Paged Radix KV, FP4-KV, LoRA, Multi-GPU)
 ./build-cuda/axd serve \
   --model ./models/muse_glimmer_fitq/model.fitq \
-  --drafter ./models/muse_glimmer_1_5_30b_dflash2_fitq_t3p5.gguf \
-  --host 127.0.0.1 --port 8080 --ctx 8192 --device 0
+  --drafter ./models/muse_glimmer_1_5_30b_dflash2_vtq_t4.gguf \
+  --max-slots 16 --paged-kv-tokens 16384 --kv-mode int8 \
+  --host 127.0.0.1 --port 8080 --ctx 8192 --no-relax --device 0
+  # Optional: --kv-mode fp4 | --devices 0,1 | --lora adapter.gguf:0.8 | --allow-remote-images
+
+# 5. Multi-Request Continuous Batching Benchmark (sparkDash C=1..16, Best-of-3, Bit-Exact Parity)
+./build-cuda/axd bench-serve \
+  --model ./models/muse_glimmer_fitq/model.fitq \
+  --drafter ./models/muse_glimmer_1_5_30b_dflash2_vtq_t4.gguf \
+  --prompt-file /path/to/sparkdash/structured_c16.json \
+  --concurrency 1,4,8,16 --max-slots 16 --paged-kv-tokens 16384 \
+  --ctx 4096 --max-tokens 256 --temp 0.0 --no-relax --reps 3 --verify-parity --device 0
+
+# 6. Interactive Terminal REPL (`axd chat`, with /reset, /clear, /stats, /temp, /sys)
+./build-cuda/axd chat \
+  --model ./models/muse_glimmer_fitq/model.fitq \
+  --drafter ./models/muse_glimmer_1_5_30b_dflash2_vtq_t4.gguf \
+  --ctx 8192 --device 0
 ```
 
 > Pass `--model ./models/muse_glimmer_1_5_30b_fitq_t3p5_t4.gguf` to run the `FITQ-128` `.gguf` backend with the same flags. Standard `sparkDash` EN / KO JSON prompts are available in [`AmpereXceed`](https://github.com/wjsghk7664/AmpereXceed/tree/main/benchmarks/prompts/qwen4_35b).
@@ -167,23 +185,59 @@ Reaches **`85.9%` end-to-end effective DRAM roofline utilization** (`21.92 ms/to
 | `sparkDash-KO` — `json_c1` | Free JSON (KO) | **`238.43 tok/s`** | `7.97` | **`333.98 tok/s`** | `10.20` | 100% |
 | `sparkDash-KO` — `json_guided_c1` | JSON Schema (KO) | **`233.95 tok/s`** | `8.23` | **`326.76 tok/s`** | `10.20` | 100% |
 
-### 4. 24 GB Full-VRAM Layout & Maximum KV Cache Capacity (`Muse-Glimmer 30B 4.5bpw`)
+### 4. Multi-Request Continuous Batching (`v0.7.0`, `C=1..16`, Paged Radix KV & 4-Bit FP4-KV)
 
-With **39/52 Sliding-Window Attention (`W=2048`) ring buffers** (`~52 MiB` fixed) and **13 Global layers in INT8 KV (`6.60 KiB/tok`)**, KV memory is reduced by up to **7.7×** vs naive FP16 (`52.00 GiB → 6.75 GiB` at 1M). Because all 5 layers of the `DFlash-2` drafter are also SWA (`W=2048`), `DFlash-2` occupies a **constant `1.57 GiB` (`1,605.7 MiB`)** regardless of context length.
+<p align="center">
+  <img src="docs/bench_sm86_rtx3090_batch.png" alt="AmpereXceed-Dense v0.7.0 RTX 3090 Continuous Batching & FP4-KV Benchmark" width="760" />
+</p>
+
+Measured on a stock **`350 W` RTX 3090 24GB** (`sm_86`, Linux TCC, `GDDR 837.5 GB/s`, `15.37–17.77 GiB` 100% Full-VRAM) with `axd bench-serve --max-slots 16 --paged-kv-tokens 16384 --ctx 4096 --max-tokens 256 --no-relax --reps 3` on official **`sparkDash` `structured_c16.json` & `code_c16.json`**.
+
+#### 4a. `sparkDash` `structured_c16` & `code_c16` — Pure AR vs 100% Lossless Batched `DFlash-2` (`INT8 Paged+Radix KV`, `445.8 MiB`)
+
+| Workload (`sparkDash`) | Concurrency | Pure AR (`T=0.0`) | Batched `DFlash-2` (`T=0.0`) | `E[τ]` (`T=0.0`) | Batched `DFlash-2` (`T=0.7`) | `E[τ]` (`T=0.7`) | Lossless / Parity |
+| :--- | :---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| **`structured_c16`** | **`C=1`** | `41.02 tok/s` (`41.0/u`) | **`400.23 tok/s`** (`400.2/u`) | `15.94` | **`402.83 tok/s`** (`402.8/u`) | `15.94` | 100% (`1/1`) |
+| **`structured_c16`** | **`C=4`** | `143.22 tok/s` (`35.8/u`) | **`577.03 tok/s`** (`144.3/u`) | `15.94` | **`572.22 tok/s`** (`143.1/u`) | `15.94` | 100% (`4/4`) |
+| **`structured_c16`** | **`C=8`** | `263.77 tok/s` (`33.0/u`) | **`684.43 tok/s`** (`85.6/u`) | `15.94` | **`678.19 tok/s`** (`84.8/u`) | `15.94` | 100% (`8/8`) |
+| **`structured_c16`** | **`C=16`** | **`448.53 tok/s`** (`28.0/u`, `10.9×`) | **`743.40 tok/s`** (`46.5/u`) | `15.94` | **`734.57 tok/s`** (`45.9/u`) | `15.94` | 100% (`16/16`) |
+| **`code_c16`** | **`C=1`** | `41.11 tok/s` (`41.1/u`) | **`320.19 tok/s`** (`320.2/u`) | `12.75` | **`263.30 tok/s`** (`263.3/u`) | `14.50` | 100% |
+| **`code_c16`** | **`C=4`** | `141.84 tok/s` (`35.5/u`) | **`408.52 tok/s`** (`102.1/u`) | `10.62` | **`341.22 tok/s`** (`85.3/u`) | `10.65` | 100% |
+| **`code_c16`** | **`C=8`** | `257.74 tok/s` (`32.2/u`) | **`454.68 tok/s`** (`56.8/u`) | `9.81` | **`433.99 tok/s`** (`54.3/u`) | `9.90` | 100% |
+| **`code_c16`** | **`C=16`** | **`392.92 tok/s`** (`24.6/u`) | **`488.96 tok/s`** (`30.6/u`) | `9.63` | **`478.92 tok/s`** (`29.9/u`) | `9.63` | 100% |
+
+> **Ampere `R >= 2` IMMA Optimization (`v0.7.0`)**: Lowering `FITQ 1.0` IMMA Tensor Core dispatch from `R >= 8` to `R >= 2` eliminated the `R=2..7` 2-pass scalar `dp4a` cliff, boosting `C=4` Pure AR by **`+56.2%`** (`91.71 → 143.22 tok/s`) and `C=8`/`C=16` by **`+11.6%` / `+9.8%`**.
+
+#### 4b. 4-Bit `NVFP4-E2M1 + FWHT-32` KV Cache (`--kv-mode fp4`) + Zero-Copy Radix Prefix Sharing
+
+With `--kv-mode fp4 --paged-kv-tokens 16384 --shared-prefix-repeats 4` on `code_c16.json`, total 16-slot KV VRAM drops to **`243.1 MiB`** (**`-45.5%`** vs INT8 `445.8 MiB`, **`-92.7%`** vs naive FP16 `3.25 GiB`), while Zero-Copy Radix Prefix Sharing cuts mean TTFT by **`6.7×`** (**`184 ms → 27.2–28.5 ms`**) with **`4,352`** zero-copy reused prefix tokens at `C=16`:
+
+| Concurrency | `FP4-KV` Pure AR (`T=0.0`) | `FP4-KV` Batched `DFlash-2` (`T=0.0`) | `E[τ]` (`DFlash-2`) | Mean TTFT (Radix Hit) | Reused Prefix Tokens | Paged Radix Hit Rate |
+| :---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`C=1`** | `39.16 tok/s` | **`296.86 tok/s`** (`296.9/u`) | `12.14` | **`27.2 ms`** | `272 tok` | `42.1–58.0%` |
+| **`C=4`** | `115.24 tok/s` | **`395.37 tok/s`** (`98.8/u`) | `10.80` | **`28.0 ms`** | `1,088 tok` | `46.2–52.8%` |
+| **`C=8`** | `205.90 tok/s` | **`461.82 tok/s`** (`57.7/u`) | `10.96` | **`27.9 ms`** | `2,176 tok` | `49.3–53.4%` |
+| **`C=16`** | `342.31 tok/s` | **`458.63 tok/s`** (`28.7/u`) | `10.14` | **`28.3 ms`** | **`4,352 tok`** | `51.5–53.7%` |
+
+> **Live `axd serve` v0.7.0 Commercial E2E Verification (`10/10 PASS` on RTX 3090 24GB)**: Verified over persistent **HTTP/1.1 Keep-Alive** sockets — `/health`, `/v1/models`, `/tokenize` & `/detokenize` roundtrip, `/v1/embeddings` (`batch=2`, `dim=6656`, L2 norm `1.00000`), `/v1/chat/completions` (`n=2`, `logprobs=true`, `top_logprobs=5`), `/v1/completions` (multi-prompt array + token-ID array), forced grammar-constrained tool calling + `response_format` coexistence (`{"city":"Seoul","unit":"celsius"}`), `/slots` (`16` slots), `/metrics` (Prometheus), **16-client concurrent Keep-Alive SSE (`279.86 tok/s` end-to-end HTTP SSE)**, and **immediate client disconnect cancellation** (`axd_requests_cancelled_total=1`, `active_slots=0`).
+
+### 5. 24 GB Full-VRAM Layout & Maximum KV Cache Capacity (`Muse-Glimmer 30B 4.5bpw`)
+
+With **39/52 Sliding-Window Attention (`W=2048`) ring buffers** (`~52 MiB` INT8 / `~29 MiB` FP4 fixed) and **13 Global layers in INT8 (`6.60 KiB/tok`) or 4-bit `NVFP4+FWHT-32` (`3.66 KiB/tok`)**, KV memory is reduced by up to **7.7× (INT8)** or **13.9× (FP4)** vs naive FP16 (`52.00 GiB → 6.75 GiB` INT8 / **`3.74 GiB` FP4** at `1M`). Because all 5 layers of `DFlash-2` are also SWA (`W=2048`), `DFlash-2` occupies a **constant `1.57 GiB` (`1,605.7 MiB`)** regardless of context length.
 
 - **Fixed VRAM Base**: **`14.81 GiB`** Pure AR (Weights `14.45 GiB` + Workspace `0.36 GiB`) / **`16.38 GiB`** with `DFlash-2` ON
 - **Available KV Headroom**: **`8.24 GiB`** (Pure AR) / **`6.67 GiB`** (`DFlash-2` ON) on Linux (`23.05 GiB` usable) · **`7.29 GiB` / `5.72 GiB`** on Windows WDDM (`~22.1 GiB` usable)
 
-| Context (`ctx`) | INT8 KV (`axd` default) | FP16 SWA KV | Naive FP16 KV | Total VRAM (`DFlash-2` ON) | 24 GB Full-VRAM Fit |
-| :--- | ---: | ---: | ---: | ---: | :---: |
-| **`8K`** (`8,192`) | **`0.10 GiB`** | `0.20 GiB` | `0.41 GiB` | `16.48 GiB` | `+6.6 GiB` free |
-| **`32K`** (`32,768`) | **`0.26 GiB`** | `0.50 GiB` | `1.62 GiB` | `16.64 GiB` | `+6.4 GiB` free |
-| **`128K`** (`131,072`) | **`0.89 GiB`** | `1.72 GiB` | `6.50 GiB` | `17.27 GiB` | `+5.8 GiB` free |
-| **`256K`** (`262,144`) | **`1.73 GiB`** | `3.35 GiB` | `13.00 GiB` | `18.10 GiB` | `+5.0 GiB` free |
-| **`512K`** (`524,288`) | **`3.40 GiB`** | `6.60 GiB` | ~~`26.00 GiB`~~ | **`19.78 GiB`** | **Win & Linux OK** |
-| **`1M`** (`1,048,576`) | **`6.75 GiB`** | `13.10 GiB` | ~~`52.00 GiB`~~ | **AR `21.56 GiB`** | **AR 1M · DFlash-2 `~1,012K` (Lin) / `~867K` (Win)** |
+| Context (`ctx`) | **FP4 KV (`--kv-mode fp4`)** | INT8 KV (`axd` default) | FP16 SWA KV | Naive FP16 KV | Total VRAM (`DFlash-2` + INT8 / FP4) | 24 GB Full-VRAM Fit |
+| :--- | ---: | ---: | ---: | ---: | ---: | :---: |
+| **`8K`** (`8,192`) | **`0.06 GiB`** | `0.10 GiB` | `0.20 GiB` | `0.41 GiB` | `16.48 / 16.44 GiB` | `+6.6 GiB` free |
+| **`32K`** (`32,768`) | **`0.14 GiB`** | `0.26 GiB` | `0.50 GiB` | `1.62 GiB` | `16.64 / 16.52 GiB` | `+6.5 GiB` free |
+| **`128K`** (`131,072`) | **`0.49 GiB`** | `0.89 GiB` | `1.72 GiB` | `6.50 GiB` | `17.27 / 16.87 GiB` | `+6.2 GiB` free |
+| **`256K`** (`262,144`) | **`0.96 GiB`** | `1.73 GiB` | `3.35 GiB` | `13.00 GiB` | `18.10 / 17.34 GiB` | `+5.7 GiB` free |
+| **`512K`** (`524,288`) | **`1.89 GiB`** | `3.40 GiB` | `6.60 GiB` | ~~`26.00 GiB`~~ | `19.78 / 18.27 GiB` | **Win & Linux OK** |
+| **`1M`** (`1,048,576`) | **`3.74 GiB`** | `6.75 GiB` | `13.10 GiB` | ~~`52.00 GiB`~~ | **`20.12 GiB` (FP4 + DFlash-2!)** | **1M DFlash-2 OK on Win & Lin (FP4) · AR 1M (INT8)** |
 
-> Even with **FP16 KV (`--kv-f16`)**, 24 GB fits up to **`518K` (`DFlash-2` ON)** / **`641K` (Pure AR)** on Linux (`443K` / `567K` on Windows).
+> Even with **FP16 KV (`--kv-f16`)**, 24 GB fits up to **`518K` (`DFlash-2` ON)** / **`641K` (Pure AR)** on Linux (`443K` / `567K` on Windows). With **4-bit `FP4 KV`**, 24 GB comfortably fits **`1M+` context (`~1.8M` Linux / `~1.5M` Windows)** with `DFlash-2` enabled.
 
 ---
 
@@ -267,16 +321,19 @@ Pure prefill separated from TTFT (`--prefill-only`, `sc_cap=4096, micro=256`, Be
 - **Pre-Unpacked Zero-Decode `u8` AVX2 Pools**: 22P convoy-free work-stealing pool (`1.0×` weight reads) for `.fitq`, and static 24P NUMA-striped pool for `.gguf`.
 - **Physical NVML WDDM Guard & Super-Chunk Prefill**: Reads true physical `nvml_free` (`320 MiB` margin) to prevent WDDM paging, and amortizes PCIe H2D transfers across `4,096`-token super-chunks (`micro=256`).
 
-### 3. Universal Dense Support, Speculative Decoding, OpenAI Server & `v0.6.0` Hardening
-- **Universal Dense Architecture & Quantization Support (`v0.6.0`)**:
-  - Broad support for standard dense LLMs via GGML K-quant & legacy quant formats (`14` native formats incl. `Q2_K..Q6_K`, `Q4_1..Q5_1`, `IQ4_NL/XS`), LayerNorm + non-gated GELU + projection biases + flexible `head_dim` + YaRN RoPE, alongside native `FITQ 1.0` (`.fitq`) and `FITQ-128` / `VTQ-128` (`.gguf`).
-- **SpecDecode & Vision**: VRAM-resident `DFlash-2` (`B=16`), Wide SpecTree (`M=32`), unbiased `T>0` SpecInfer, Auto Domain Router (`to=user`/`to=self`), Byte-Trie JSON Schema Grammar (`$ref`/`$defs`/`enum`/`const`/`anyOf`/`oneOf`, 128B/UTF-8 keys), and 50L Auto-Tier Vision.
-- **OpenAI HTTP/SSE Server (`axd serve`)**:
-  - Muse-Glimmer 1.5 `<atem:function_calls>` Tool Calling (`tools`, `tool_choice`, `parallel_tool_calls`, `role: "tool"`, SSE) and `0%`-leak multi-segment reasoning separation (`reasoning_content`).
-  - Full OpenAI samplers, built-in Web UI, prefix KV cache, and hardened auth/socket/local-image security (`--allow-local-images` opt-in).
+### 3. `v0.7.0` Commercial Serving Engine, Multi-GPU, LoRA, PLE & Hardening
+- **Continuous Batching & Dynamic Paged Radix KV (`v0.7.0`)**:
+  - `ContinuousBatchScheduler` supporting `C=1..32` Pure AR & `C=1..16` **100% Lossless Batched `DFlash-2`** (greedy + GPU SpecInfer Theorem 3.1 `T>0`), **Chunked Prefill Interleaving** (`--prefill-chunk`), and **Immediate Client Disconnect Cancellation** (queued & active slots).
+  - **Dynamic Paged KV (`kKvBlockSize=16`) + Zero-Copy Radix Prefix Sharing** (`--paged-kv-tokens`) with automatic LRU eviction and SWA block trimming, plus **4-bit `NVFP4-E2M1 + FWHT-32` KV Cache (`--kv-mode fp4`)** (`-45.5%` VRAM vs INT8, register-pinned `head_dim=128` kernel).
+- **Multi-GPU, LoRA, Gemma 4 Small PLE & Universal Dense Models**:
+  - **Multi-GPU Pipeline Parallelism (`--devices 0,1,...`)**: proportional VRAM layer sharding with bit-exact inter-stage activation streaming (verified `max_logit_diff=0.00e+00`, `emb_cos=1.0000000`).
+  - **Runtime LoRA Adapters (`--lora <adapter.gguf>[:scale]`)**: GPU `launch_lora_add` on Attention (`Q/K/V/O`) and FFN (`Gate/Up/Down`) with Windows drive-letter-safe CLI parsing and multi-shard split GGUF support.
+  - **Gemma 4 `E2B`/`E4B` Per-Layer Embeddings (`ple_dim`)** + SWA vision prefill mask fix, plus 14 standard GGML K-quant / legacy quant formats (`Q2_K..Q6_K`, `Q4_1..Q5_1`, `IQ4_NL/XS`), LayerNorm + GELU + biases + YaRN/LongRoPE.
+- **Commercial OpenAI HTTP/1.1 Server (`axd serve`) & Terminal REPL (`axd chat`)**:
+  - Persistent **HTTP/1.1 Keep-Alive** (including chunked Keep-Alive SSE), parallel `n > 1` choices, GPU `logprobs`/`top_logprobs` (`0..20`), `/v1/completions` multi-prompt & token-ID arrays, `POST /tokenize`, `POST /detokenize`, `GET /slots`, `GET /metrics` (Prometheus), and `POST /v1/embeddings` (single/batch, L2-norm, float/base64).
+  - **Constrained Tool Arguments** (JSON Schema grammar on forced tool calls), `tools` + `response_format` coexistence, Muse-Glimmer 1.5 `<atem:function_calls>` & `0%`-leak `reasoning_content` separation, remote Vision HTTP/HTTPS URLs (`--allow-remote-images`, WinHTTP / shell-free `execvp("curl")`), built-in Web UI, and interactive `axd chat` REPL.
 - **Platform Compatibility & Hardening**:
-  - CUDA 12.x/13.x (`cublasLt`/`cublas`, `cudaMemAdvise` v2 ABI), Windows UTF-8 CLI (`utf8.manifest` + `CommandLineToArgvW`), and WDDM single-deduction planner (`--vram-margin-mb`).
-  - `AXD_MAX_BATCH` cap, `FITQ_T2/T3` AVX2 overflow guard, `O(N log N)` BPE + RFC 3629 `StreamDecoder`, and strict lossless default (`--relax 0.0`).
+  - CUDA 12.x/13.x (`cublasLt`/`cublas`, `cudaMemAdvise` v2 ABI), Windows UTF-8 CLI (`utf8.manifest` + `CommandLineToArgvW`), WDDM single-deduction planner (`--vram-margin-mb`), `DFlash-2` selector `__syncthreads()` race fix, `O(N log N)` BPE + RFC 3629 `StreamDecoder`, and strict lossless default (`--relax 0.0`).
 
 ---
 

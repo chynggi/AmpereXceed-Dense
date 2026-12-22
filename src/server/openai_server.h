@@ -35,6 +35,7 @@
 
 #if defined(AXD_HAVE_CUDA)
 #include "engine/hybrid_engine.h"
+#include "spec/batch_scheduler.h"
 #include "spec/dflash_drafter.h"
 #include "spec/speculative.h"
 #include "vision/vision_encoder.h"
@@ -153,6 +154,21 @@ std::string format_chat_messages(model::Family family,
 std::vector<ToolCall> parse_atem_function_calls(std::string_view text,
                                                 const std::vector<ToolDef>& tools = {},
                                                 std::string_view fallback_tool_name = "");
+
+// Builds a JSON Schema string constraining forced tool arguments:
+//   - `ToolChoiceMode::Named`: returns the forced tool's parameter JSON Schema object.
+//   - `ToolChoiceMode::Required`: returns a `oneOf` JSON Schema over all declared `{name, arguments}` tool objects.
+// Returns empty string when unconstrained (`Auto`/`None` or empty `tools`).
+std::string build_constrained_tool_schema(const std::vector<ToolDef>& tools,
+                                          ToolChoiceMode choice,
+                                          std::string_view forced_tool_name = "");
+
+// Parses generic/non-Muse tool calls (`<tool_call>{...}</tool_call>`, forced `Named` raw JSON arguments,
+// or forced `Required` `{"name": "...", "arguments": {...}}` objects).
+std::vector<ToolCall> parse_generic_tool_calls(std::string_view text,
+                                               const std::vector<ToolDef>& tools,
+                                               ToolChoiceMode choice,
+                                               std::string_view forced_tool_name = "");
 
 // Multi-segment streaming parser for Muse-Glimmer 1.5 (`<|start|>`, `<|eom|>`, `<|message|>`).
 // Re-arms cleanly on EVERY `<|eom|>` / `<|start|>` segment boundary so multiple `to=self` reasoning blocks
@@ -303,10 +319,12 @@ struct ServerConfig {
   std::string model_id = "amperexceed-dense";
   int default_spec_window = 16;
   int max_context = 4096;
+  int prefill_chunk_size = engine::kPrefillChunkSize;
   float default_relax_r = 0.0f;        // Default 100% strict lossless serving
   float default_relax_r_prose = 0.0f;  // Default 100% strict lossless serving
   std::string api_key;
   bool allow_local_images = false;     // Security default: disable server-side local file reads unless opted in
+  bool allow_remote_images = false;    // Security default: disable remote HTTP(S) image fetching unless opted in
 };
 
 class OpenAIServer {
@@ -322,14 +340,19 @@ class OpenAIServer {
   OpenAIServer(const OpenAIServer&) = delete;
   OpenAIServer& operator=(const OpenAIServer&) = delete;
 
-  // Binds listening TCP socket and serves HTTP/1.1 + SSE requests until `request_stop()` or process termination.
+  // Binds listening TCP socket and serves HTTP/1.1 Keep-Alive + SSE requests until `request_stop()` or process termination.
   void serve_forever();
   void request_stop();
 
  private:
   void handle_client(uintptr_t sock_handle);
-  void handle_chat_completions(uintptr_t sock_handle, const std::string& body_str);
-  void handle_text_completions(uintptr_t sock_handle, const std::string& body_str);
+  bool handle_chat_completions(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
+  bool handle_text_completions(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
+  bool handle_tokenize(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
+  bool handle_detokenize(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
+  bool handle_slots(uintptr_t sock_handle, bool head_only, bool keep_alive);
+  bool handle_metrics(uintptr_t sock_handle, bool head_only, bool keep_alive);
+  bool handle_embeddings(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
 
   engine::HybridDenseEngine& target_;
   engine::HybridDenseEngine* companion_drafter_ = nullptr;
@@ -344,13 +367,14 @@ class OpenAIServer {
   int32_t thought_end_tok_id_ = -1;    // `<channel|>` (Gemma 4) or `<|eom|>` (Muse Glimmer)
   int32_t content_start_tok_id_ = -1;  // `<|message|>` on Muse Glimmer
   ThinkSpecialIds think_ids_;          // Special `<think>`/`</think>`/`<thought>`/`</thought>` IDs (Qwen3/DeepSeek/EXAONE)
+  std::mutex trie_mu_;
   std::shared_ptr<const spec::VocabByteTrie> vocab_trie_;
 
-  std::mutex engine_mu_;
-  std::vector<int32_t> cached_kv_tokens_;
+  std::unique_ptr<spec::ContinuousBatchScheduler> scheduler_;
+  std::mutex vision_mu_;
   std::vector<uint64_t> cached_img_hashes_;
   std::vector<std::shared_ptr<const vision::VisionEncodeResult>> cached_img_results_;
-  uint64_t req_seq_ = 0;
+  std::atomic<uint64_t> req_seq_{0};
 
   std::atomic<bool> stop_requested_{false};
   std::atomic<uintptr_t> listen_sock_{~static_cast<uintptr_t>(0)};

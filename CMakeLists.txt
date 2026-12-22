@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(AmpereXceedDense VERSION 0.6.0 LANGUAGES CXX)
+project(AmpereXceedDense VERSION 0.7.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -31,7 +31,7 @@ else()
   endif()
 endif()
 
-set(_AXD_BUILD_ID "0.6.0-sm86")
+set(_AXD_BUILD_ID "0.7.0-sm86")
 set_source_files_properties(
   src/platform/platform_common.cpp
   PROPERTIES COMPILE_DEFINITIONS "VX_BUILD_ID=\"${_AXD_BUILD_ID}\""
@@ -84,6 +84,7 @@ add_library(axdhost STATIC
   src/quant/dequant.cpp
   src/tokenizer/tokenizer.cpp
   src/model/dense_model.cpp
+  src/model/lora.cpp
   src/plan/dense_planner.cpp
   src/kern/cpu_fitq_avx2.cpp
   src/kern/cpu_fitq1_avx2.cpp
@@ -95,7 +96,7 @@ add_library(axdhost STATIC
 )
 target_include_directories(axdhost PUBLIC src third_party)
 if(WIN32)
-  target_link_libraries(axdhost PUBLIC synchronization ws2_32 shell32)
+  target_link_libraries(axdhost PUBLIC synchronization ws2_32 shell32 winhttp)
 else()
   find_package(Threads REQUIRED)
   target_link_libraries(axdhost PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
@@ -113,6 +114,7 @@ if(AXD_CUDA)
     src/vision/vision_encoder.cu
     src/spec/dflash_drafter.cu
     src/spec/speculative.cpp
+    src/spec/batch_scheduler.cpp
     src/cli/axd_kcheck.cu
   )
   target_compile_definitions(axdcuda PUBLIC AXD_HAVE_CUDA=1 VX_HAVE_CUDA=1)

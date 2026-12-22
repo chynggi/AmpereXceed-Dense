@@ -13,7 +13,8 @@ enum class KvMode : uint8_t {
   F16 = 0,     // K fp16 (2 B) + V fp16 (2 B): 26,112 B/tok (default)
   K32V16 = 1,  // K fp32 (4 B) + V fp16 (2 B): 38,400 B/tok (opt-in kv_k32)
   F32 = 2,     // K fp32 (4 B) + V fp32 (4 B): 50,688 B/tok (Exact mode)
-  Int8 = 3,    // K int8 (1 B) + V int8 (1 B) + fp16 scales per 64: opt-in kv_int8
+  Int8 = 3,    // K int8 (1 B) + V int8 (1 B) + fp16 scales per head: default compressed KV
+  Fp4 = 4,     // K nvfp4 (0.5 B) + V nvfp4 (0.5 B) + FWHT-32 + fp16 scale per 32 dims (-44.6% VRAM vs INT8!)
 };
 
 inline constexpr KvMode kDefaultKvMode =
@@ -62,6 +63,7 @@ inline constexpr const char* kv_mode_name(KvMode m) {
     case KvMode::K32V16: return "k32";
     case KvMode::F32: return "f32";
     case KvMode::Int8: return "i8";
+    case KvMode::Fp4: return "fp4";
   }
   return "f16";
 }
@@ -72,6 +74,7 @@ inline std::optional<KvMode> parse_kv_mode(std::string_view s) {
   if (s == "k32" || s == "k32v16" || s == "kv_k32" || s == "kv-k32") return KvMode::K32V16;
   if (s == "f32" || s == "fp32" || s == "exact") return KvMode::F32;
   if (s == "i8" || s == "int8" || s == "q8" || s == "kv_int8" || s == "kv-int8") return KvMode::Int8;
+  if (s == "fp4" || s == "nvfp4" || s == "q4" || s == "int4" || s == "kv_fp4" || s == "kv-fp4") return KvMode::Fp4;
   return std::nullopt;
 }
 

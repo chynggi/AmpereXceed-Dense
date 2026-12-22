@@ -163,6 +163,9 @@ RawDenseWeights load_raw_weights_from_gguf(const vx::gguf::ModelFiles& mf, const
   rw.output_norm = read_norm_fp32(mf, bm.output_norm);
   rw.output_norm_bias = read_norm_fp32(mf, bm.output_norm_bias);
   rw.output_head = bind_raw_tensor(mf, bm.output_head);
+  if (bm.ple_table) rw.ple_table = bind_raw_tensor(mf, bm.ple_table);
+  if (bm.ple_model_proj) rw.ple_model_proj = bind_raw_tensor(mf, bm.ple_model_proj);
+  if (bm.ple_proj_norm) rw.ple_proj_norm = read_norm_fp32(mf, bm.ple_proj_norm);
 
   rw.layers.resize(bm.spec.n_layer);
   for (int l = 0; l < bm.spec.n_layer; ++l) {
@@ -233,6 +236,9 @@ RawDenseWeights load_raw_weights_from_gguf(const vx::gguf::ModelFiles& mf, const
         dst.has_layer_scalar = true;
       }
     }
+    if (lt.ple_gate) dst.ple_gate = bind_raw_tensor(mf, lt.ple_gate);
+    if (lt.ple_proj) dst.ple_proj = bind_raw_tensor(mf, lt.ple_proj);
+    if (lt.ple_post_norm) dst.ple_post_norm = read_norm_fp32(mf, lt.ple_post_norm);
   }
   return rw;
 }
@@ -510,6 +516,37 @@ void GoldenCpuReference::forward_token(int32_t token_id, float* logits_out) {
   }
   for (float& v : x) v *= s.embd_scale;
 
+  // Gemma 4 E2B / E4B Per-Layer Embeddings (PLE): compute `ple_in[l][0..ple_dim-1]` once from token + initial embed!
+  const bool has_ple = (s.ple_dim > 0 && w_.ple_table.ptr() != nullptr && w_.ple_model_proj.ptr() != nullptr);
+  std::vector<float> ple_all;
+  if (has_ple) {
+    const int tot_ple = s.n_layer * s.ple_dim;
+    ple_all.assign(static_cast<size_t>(tot_ple), 0.0f);
+    std::vector<float> ple_tok(static_cast<size_t>(tot_ple), 0.0f);
+    vx::quant::dequant_row(w_.ple_table.type,
+                           w_.ple_table.ptr() + static_cast<size_t>(token_id) * w_.ple_table.row_bytes(),
+                           tot_ple, ple_tok.data());
+    const float tok_sc = std::sqrt(static_cast<float>(s.ple_dim));
+    for (float& v : ple_tok) v *= tok_sc;
+
+    std::vector<float> ple_proj(static_cast<size_t>(tot_ple), 0.0f);
+    ref_matvec(w_.ple_model_proj, x.data(), ple_proj.data());
+    const float proj_sc = 1.0f / std::sqrt(static_cast<float>(s.n_embd));
+    const float inv_sqrt2 = 0.7071067811865475f;
+    for (int l = 0; l < s.n_layer; ++l) {
+      float* p_l = ple_proj.data() + static_cast<size_t>(l) * s.ple_dim;
+      for (int d = 0; d < s.ple_dim; ++d) p_l[d] *= proj_sc;
+      if (!w_.ple_proj_norm.empty()) {
+        ref_rmsnorm(p_l, w_.ple_proj_norm, s.ple_dim, s.rms_eps, s.norm_add_unit_offset, p_l);
+      }
+      const float* t_l = ple_tok.data() + static_cast<size_t>(l) * s.ple_dim;
+      float* o_l = ple_all.data() + static_cast<size_t>(l) * s.ple_dim;
+      for (int d = 0; d < s.ple_dim; ++d) {
+        o_l[d] = (p_l[d] + t_l[d]) * inv_sqrt2;
+      }
+    }
+  }
+
   std::vector<float> x_norm(static_cast<size_t>(s.n_embd));
   for (int l = 0; l < s.n_layer; ++l) {
     const auto& ls = s.layers[l];
@@ -655,8 +692,27 @@ void GoldenCpuReference::forward_token(int32_t token_id, float* logits_out) {
     if (ls.has_post_ffn_norm && !lw.post_ffn_norm.empty()) {
       ref_rmsnorm(ffn_out.data(), lw.post_ffn_norm, s.n_embd, post_eps, s.norm_add_unit_offset, ffn_out.data());
     }
-    const float l_sc = lw.has_layer_scalar ? lw.layer_scalar : 1.0f;
-    for (int i = 0; i < s.n_embd; ++i) x[i] = (x[i] + ffn_out[i]) * l_sc;
+    for (int i = 0; i < s.n_embd; ++i) x[i] += ffn_out[i];
+
+    // Gemma 4 E2B / E4B Per-Layer Embedding residual injection (`x += post_norm(proj(gelu(inp_gate(x)) * ple_l))`)
+    if (has_ple && lw.ple_gate.ptr() != nullptr && lw.ple_proj.ptr() != nullptr) {
+      std::vector<float> pg(static_cast<size_t>(s.ple_dim), 0.0f);
+      ref_matvec(lw.ple_gate, x.data(), pg.data());
+      const float* pl = ple_all.data() + static_cast<size_t>(l) * s.ple_dim;
+      for (int d = 0; d < s.ple_dim; ++d) {
+        pg[static_cast<size_t>(d)] = kern::cpu::apply_act(model::ActKind::GeGLU, pg[static_cast<size_t>(d)]) * pl[d];
+      }
+      std::vector<float> pdelta(static_cast<size_t>(s.n_embd), 0.0f);
+      ref_matvec(lw.ple_proj, pg.data(), pdelta.data());
+      if (!lw.ple_post_norm.empty()) {
+        ref_rmsnorm(pdelta.data(), lw.ple_post_norm, s.n_embd, post_eps, s.norm_add_unit_offset, pdelta.data());
+      }
+      for (int i = 0; i < s.n_embd; ++i) x[i] += pdelta[i];
+    }
+
+    if (lw.has_layer_scalar) {
+      for (int i = 0; i < s.n_embd; ++i) x[i] *= lw.layer_scalar;
+    }
   }
 
   ref_norm(s.norm_kind, x.data(), w_.output_norm, w_.output_norm_bias, s.n_embd, s.rms_eps, s.norm_add_unit_offset, x_norm.data());

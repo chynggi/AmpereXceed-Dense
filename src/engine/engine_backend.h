@@ -10,6 +10,13 @@
 
 namespace axd::engine {
 
+struct StageSlice {
+  int l_begin = 0;
+  int l_end = -1;       // <0 means `spec.n_layer`
+  bool is_first = true; // Owns token embeddings
+  bool is_last = true;  // Owns output_norm + LM head + GPU sampler
+};
+
 class EngineBackend {
  public:
   virtual ~EngineBackend() = default;
@@ -18,8 +25,24 @@ class EngineBackend {
   virtual void truncate_kv(int new_seq_len) = 0;
   virtual bool can_reuse_kv_prefix(int prefix_len) const = 0;
   virtual int seq_len() const = 0;
+  virtual int max_slots() const = 0;
+  virtual void reset_slot_kv(int slot_id) = 0;
+  virtual void truncate_slot_kv(int slot_id, int new_seq_len) = 0;
+  virtual bool can_reuse_slot_kv_prefix(int slot_id, int prefix_len) const = 0;
+  virtual int slot_seq_len(int slot_id) const = 0;
+  virtual int max_logit_rows() const = 0;
   virtual int device() const = 0;
   virtual bool uses_int8_kv() const = 0;
+  virtual bool uses_fp4_kv() const { return false; }
+  virtual bool uses_paged_kv() const { return false; }
+  virtual PagedKvStats paged_kv_stats() const { return {}; }
+  virtual int prepare_slot_prefix(int /*slot_id*/, std::span<const int32_t> /*prompt_tokens*/, bool /*allow_prefix_share*/) { return 0; }
+  virtual void commit_slot_prefix_tokens(int /*slot_id*/, std::span<const int32_t> /*tokens*/, bool /*cacheable*/) {}
+  virtual void release_slot_kv(int slot_id) { reset_slot_kv(slot_id); }
+  virtual void extract_embedding(std::span<const int32_t> tokens,
+                                 float* out_embd,
+                                 bool mean_pool,
+                                 bool l2_normalize) = 0;
   virtual const model::DenseModelSpec& spec() const = 0;
   virtual const plan::SplitPlan& split_plan() const = 0;
   virtual const EngineStats& stats() const = 0;
@@ -29,6 +52,12 @@ class EngineBackend {
                           std::span<const MultimodalEmbedSpan> mm_spans,
                           bool keep_device_logits) = 0;
 
+  virtual int32_t prefill_slot(int slot_id,
+                               std::span<const int32_t> prompt_tokens,
+                               float* last_logits_out,
+                               std::span<const MultimodalEmbedSpan> mm_spans,
+                               bool keep_device_logits) = 0;
+
   virtual int32_t decode_one(int32_t token_id, float* logits_out, bool keep_device_logits) = 0;
 
   virtual void evaluate_tree(const TreeWindow& tree,
@@ -37,11 +66,44 @@ class EngineBackend {
                              Top20Row* top20_out,
                              bool keep_device_logits) = 0;
 
+  virtual void evaluate_batch(std::span<const BatchSeqWindow> windows,
+                              int32_t* argmax_out,
+                              bool keep_device_logits) = 0;
+
+  virtual void commit_batch_paths(std::span<const BatchSlotCommit> commits) = 0;
+
   virtual void copy_logit_row(int row, float* dst_host) = 0;
+
+  virtual RowLogprobsResult query_gpu_row_top_logprobs(int row, int32_t chosen_tok, int top_k) = 0;
+
+  // Multi-GPU Pipeline Parallelism stage hooks (only invoked by `PipelineEngineBackend`):
+  virtual void pipeline_prefill_chunk(int /*slot_id*/,
+                                      std::span<const int32_t> /*tokens*/,
+                                      std::span<const MultimodalEmbedSpan> /*mm_spans*/,
+                                      const float* /*h_in_hidden*/,
+                                      float* /*h_out_hidden*/,
+                                      bool /*is_last_chunk*/,
+                                      bool /*need_logits*/,
+                                      float* /*last_logits_out*/,
+                                      bool /*keep_device_logits*/,
+                                      int32_t* /*out_next_tok*/) {}
+  virtual void pipeline_eval_batch(std::span<const BatchSeqWindow> /*windows*/,
+                                   const float* /*h_in_hidden*/,
+                                   float* /*h_out_hidden*/,
+                                   int32_t* /*argmax_out*/,
+                                   bool /*keep_device_logits*/) {}
+  virtual void pipeline_extract_hidden(std::span<const int32_t> /*tokens*/,
+                                       const float* /*h_in_hidden*/,
+                                       float* /*h_out_hidden*/,
+                                       bool /*apply_final_norm*/) {}
 
   virtual void query_gpu_tree_probs(int M, float temperature, float min_p,
                                     const GpuLogitQuery& q, GpuRowProbStats& out,
                                     const uint64_t* const* row_masks, int mask_words) = 0;
+
+  virtual void query_gpu_tree_probs_offset(int row_offset, int M, float temperature, float min_p,
+                                           const GpuLogitQuery& q, GpuRowProbStats& out,
+                                           const uint64_t* const* row_masks, int mask_words) = 0;
 
   virtual void query_gpu_row_tok_probs(int row, float temperature, float min_p,
                                        float row_max, double row_Z,
@@ -68,6 +130,7 @@ class EngineBackend {
 
 std::unique_ptr<EngineBackend> make_fitq1_engine_backend(const fitq::Fitq1DenseWeights& weights,
                                                          const plan::SplitPlan& split_plan,
-                                                         const EngineConfig& cfg);
+                                                         const EngineConfig& cfg,
+                                                         StageSlice stage = {});
 
 }  // namespace axd::engine

@@ -11,6 +11,15 @@
 #include "core/error.h"
 #include "platform/platform.h"
 
+#if defined(_WIN32)
+#include <windows.h>
+#include <winhttp.h>
+#else
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_NO_HDR
 #define STBI_NO_LINEAR
@@ -149,7 +158,168 @@ RgbImage decode_image_bytes(std::span<const uint8_t> bytes) {
   return img;
 }
 
-RgbImage load_image_from_source(std::string_view src, bool allow_local_files) {
+std::vector<uint8_t> fetch_remote_image_bytes(std::string_view url, size_t max_bytes) {
+  if (!url.starts_with("http://") && !url.starts_with("https://")) {
+    vx::fail("vision: remote image URL must begin with http:// or https://");
+  }
+  if (url.size() > 8192) {
+    vx::fail("vision: remote image URL exceeds 8192 byte limit");
+  }
+  for (unsigned char c : url) {
+    if (c <= 0x20u || c == 0x7Fu) {
+      vx::fail("vision: remote image URL contains invalid control/whitespace character");
+    }
+  }
+
+#if defined(_WIN32)
+  const int wlen = ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                                         url.data(), static_cast<int>(url.size()), nullptr, 0);
+  if (wlen <= 0) vx::fail("vision: remote URL is not valid UTF-8");
+  std::wstring wurl(static_cast<size_t>(wlen), L'\0');
+  ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                        url.data(), static_cast<int>(url.size()), wurl.data(), wlen);
+
+  URL_COMPONENTSW comps{};
+  comps.dwStructSize = sizeof(comps);
+  comps.dwSchemeLength = static_cast<DWORD>(-1);
+  comps.dwHostNameLength = static_cast<DWORD>(-1);
+  comps.dwUrlPathLength = static_cast<DWORD>(-1);
+  comps.dwExtraInfoLength = static_cast<DWORD>(-1);
+  if (!::WinHttpCrackUrl(wurl.c_str(), static_cast<DWORD>(wurl.size()), 0, &comps)) {
+    vx::fail("vision: malformed remote image URL '{}'", url);
+  }
+  if (comps.nScheme != INTERNET_SCHEME_HTTP && comps.nScheme != INTERNET_SCHEME_HTTPS) {
+    vx::fail("vision: unsupported URL scheme in '{}'", url);
+  }
+  const std::wstring whost(comps.lpszHostName, comps.dwHostNameLength);
+  std::wstring wpath;
+  if (comps.dwUrlPathLength > 0) wpath.assign(comps.lpszUrlPath, comps.dwUrlPathLength);
+  else wpath = L"/";
+  if (comps.dwExtraInfoLength > 0) wpath.append(comps.lpszExtraInfo, comps.dwExtraInfoLength);
+
+  struct WinHttpHandle {
+    HINTERNET h = nullptr;
+    ~WinHttpHandle() { if (h) ::WinHttpCloseHandle(h); }
+  };
+
+  WinHttpHandle sess{::WinHttpOpen(L"AmpereXceed-Dense/0.7",
+                                   WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                   WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0)};
+  if (!sess.h) vx::fail("vision: WinHttpOpen failed (err={})", static_cast<unsigned long>(::GetLastError()));
+  ::WinHttpSetTimeouts(sess.h, 10000, 10000, 15000, 15000);
+
+  WinHttpHandle conn{::WinHttpConnect(sess.h, whost.c_str(), comps.nPort, 0)};
+  if (!conn.h) vx::fail("vision: WinHttpConnect failed for '{}' (err={})", url, static_cast<unsigned long>(::GetLastError()));
+
+  const DWORD req_flags = (comps.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0u;
+  WinHttpHandle req{::WinHttpOpenRequest(conn.h, L"GET", wpath.c_str(), nullptr,
+                                         WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, req_flags)};
+  if (!req.h) vx::fail("vision: WinHttpOpenRequest failed (err={})", static_cast<unsigned long>(::GetLastError()));
+
+  if (!::WinHttpSendRequest(req.h, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                            WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+      !::WinHttpReceiveResponse(req.h, nullptr)) {
+    vx::fail("vision: failed to fetch remote image '{}' (err={})", url, static_cast<unsigned long>(::GetLastError()));
+  }
+
+  DWORD status_code = 0;
+  DWORD status_sz = sizeof(status_code);
+  if (!::WinHttpQueryHeaders(req.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                             WINHTTP_HEADER_NAME_BY_INDEX, &status_code, &status_sz, WINHTTP_NO_HEADER_INDEX) ||
+      status_code < 200 || status_code >= 300) {
+    vx::fail("vision: remote image '{}' returned HTTP status {}", url, static_cast<unsigned long>(status_code));
+  }
+
+  std::vector<uint8_t> out;
+  std::array<uint8_t, 32768> buf{};
+  while (true) {
+    DWORD avail = 0;
+    if (!::WinHttpQueryDataAvailable(req.h, &avail)) {
+      vx::fail("vision: WinHttpQueryDataAvailable failed for '{}'", url);
+    }
+    if (avail == 0) break;
+    DWORD to_read = static_cast<DWORD>(std::min<size_t>(avail, buf.size()));
+    DWORD got = 0;
+    if (!::WinHttpReadData(req.h, buf.data(), to_read, &got)) {
+      vx::fail("vision: WinHttpReadData failed for '{}'", url);
+    }
+    if (got == 0) break;
+    if (out.size() + static_cast<size_t>(got) > max_bytes) {
+      vx::fail("vision: remote image '{}' exceeds {} MiB limit", url, max_bytes / (1024 * 1024));
+    }
+    out.insert(out.end(), buf.data(), buf.data() + got);
+  }
+  if (out.empty()) vx::fail("vision: remote image '{}' returned empty response", url);
+  return out;
+#else
+  int pipefd[2] = {-1, -1};
+  if (::pipe(pipefd) != 0) {
+    vx::fail("vision: pipe() failed for remote image fetch");
+  }
+  const std::string url_str(url);
+  const std::string max_sz_str = std::to_string(max_bytes);
+  const pid_t pid = ::fork();
+  if (pid < 0) {
+    ::close(pipefd[0]);
+    ::close(pipefd[1]);
+    vx::fail("vision: fork() failed for remote image fetch");
+  }
+  if (pid == 0) {
+    ::close(pipefd[0]);
+    (void)::dup2(pipefd[1], STDOUT_FILENO);
+    ::close(pipefd[1]);
+    // Invoke curl directly via execvp (zero shell interpretation, strict http/https protocol whitelist).
+    char* const argv[] = {
+        const_cast<char*>("curl"),
+        const_cast<char*>("-fsSL"),
+        const_cast<char*>("--proto"),
+        const_cast<char*>("=http,https"),
+        const_cast<char*>("--max-filesize"),
+        const_cast<char*>(max_sz_str.c_str()),
+        const_cast<char*>("--connect-timeout"),
+        const_cast<char*>("10"),
+        const_cast<char*>("--max-time"),
+        const_cast<char*>("15"),
+        const_cast<char*>("--"),
+        const_cast<char*>(url_str.c_str()),
+        nullptr,
+    };
+    ::execvp("curl", argv);
+    ::_exit(127);
+  }
+  ::close(pipefd[1]);
+
+  std::vector<uint8_t> out;
+  std::array<uint8_t, 32768> buf{};
+  bool too_large = false;
+  while (true) {
+    const ssize_t n = ::read(pipefd[0], buf.data(), buf.size());
+    if (n <= 0) break;
+    if (out.size() + static_cast<size_t>(n) > max_bytes) {
+      too_large = true;
+      break;
+    }
+    out.insert(out.end(), buf.data(), buf.data() + n);
+  }
+  ::close(pipefd[0]);
+
+  int wstatus = 0;
+  (void)::waitpid(pid, &wstatus, 0);
+  if (too_large) {
+    vx::fail("vision: remote image '{}' exceeds {} MiB limit", url, max_bytes / (1024 * 1024));
+  }
+  if (!WIFEXITED(wstatus) || WEXITSTATUS(wstatus) != 0) {
+    vx::fail("vision: failed to fetch remote image '{}' (curl exit={})",
+             url, WIFEXITED(wstatus) ? WEXITSTATUS(wstatus) : -1);
+  }
+  if (out.empty()) vx::fail("vision: remote image '{}' returned empty response", url);
+  return out;
+#endif
+}
+
+RgbImage load_image_from_source(std::string_view src,
+                                bool allow_local_files,
+                                bool allow_remote_urls) {
   while (!src.empty() && (src.front() == ' ' || src.front() == '\t' || src.front() == '\r' || src.front() == '\n')) {
     src.remove_prefix(1);
   }
@@ -174,7 +344,11 @@ RgbImage load_image_from_source(std::string_view src, bool allow_local_files) {
     return decode_image_bytes(raw);
   }
   if (src.starts_with("http://") || src.starts_with("https://")) {
-    vx::fail("vision: remote HTTP(S) image URLs are not fetched directly; pass a data:image/...;base64 URI");
+    if (!allow_remote_urls) {
+      vx::fail("vision: remote HTTP(S) image URLs are disabled by server policy; pass a data:image/...;base64 URI (or start server with --allow-remote-images)");
+    }
+    const auto raw = fetch_remote_image_bytes(src, kMaxImageFileBytes);
+    return decode_image_bytes(raw);
   }
   if (!allow_local_files) {
     vx::fail("vision: local filesystem image paths are disabled by server policy; pass a data:image/...;base64 URI (or start server with --allow-local-images)");

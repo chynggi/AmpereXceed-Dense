@@ -6205,7 +6205,7 @@ void launch_m5_fitq1_packed_linear_segs(uint8_t code, const uint32_t* streams, c
                                         bool add_to_y, bool exact_mode, bool det_mode, cudaStream_t s) {
   if (R <= 0 || M <= 0 || K <= 0 || segs.nseg <= 0) return;
   const int sms = fitq1_device_sm_count();
-  const bool use_imma = !exact_mode && !det_mode && (R >= 8) && ((K & 31) == 0);
+  const bool use_imma = !exact_mode && !det_mode && (R >= 2) && ((K & 31) == 0);
   const bool align16_x = (reinterpret_cast<uintptr_t>(x_i8) & 15u) == 0u;
   const bool align16_w = (reinterpret_cast<uintptr_t>(streams) & 15u) == 0u;
   bool all_128 = ((M & 127) == 0);
@@ -6415,7 +6415,7 @@ void launch_m5_fitq1_packed_linear(uint8_t code, const uint32_t* streams, const 
   if (R <= 0 || M <= 0 || K <= 0) return;
   const bool need_rot_out = (rot_out > 1);
   const int sms = fitq1_device_sm_count();
-  const bool use_imma = !exact_mode && !det_mode && (R >= 8) && ((K & 31) == 0);
+  const bool use_imma = !exact_mode && !det_mode && (R >= 2) && ((K & 31) == 0);
   const bool align16_x = (reinterpret_cast<uintptr_t>(x_i8) & 15u) == 0u;
   const bool align16_w = (reinterpret_cast<uintptr_t>(streams) & 15u) == 0u;
   const bool align16_y = (reinterpret_cast<uintptr_t>(y_out) & 15u) == 0u && ((ld_y & 3) == 0);
@@ -6462,7 +6462,7 @@ void launch_m5_fitq1_plain8_linear(const uint8_t* u8_w, const uint16_t* s_row,
   const int raw_ld = (need_rot_out && add_to_y) ? M : ld_y;
   const bool raw_add = (!need_rot_out) && add_to_y;
 
-  const bool use_imma = !exact_mode && !det_mode && (R >= 8) && ((K & 31) == 0) && ((M & 15) == 0);
+  const bool use_imma = !exact_mode && !det_mode && (R >= 2) && ((K & 31) == 0) && ((M & 15) == 0);
   if (exact_mode) {
     const int gx = (M + 3) >> 2;
     m5_fitq1_plain8_exact_kernel<<<static_cast<unsigned>(gx), 128, 0, s>>>(
@@ -6519,7 +6519,7 @@ void launch_m5_fitq1_plain8_linear_split2(const uint8_t* u8_w, const uint16_t* s
                                           float* y1, int ld_y1, float* y2, int ld_y2,
                                           bool exact_mode, bool det_mode, cudaStream_t s) {
   if (R <= 0 || M <= 0 || K <= 0) return;
-  const bool use_imma = !exact_mode && !det_mode && (R >= 8) && ((K & 31) == 0) && ((M & 15) == 0);
+  const bool use_imma = !exact_mode && !det_mode && (R >= 2) && ((K & 31) == 0) && ((M & 15) == 0);
   if (exact_mode) {
     const int gx = (M + 3) >> 2;
     m5_fitq1_plain8_exact_kernel<<<static_cast<unsigned>(gx), 128, 0, s>>>(

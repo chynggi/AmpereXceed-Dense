@@ -37,9 +37,14 @@ struct HardwareEnvelope {
 
 struct PlanOptions {
   int max_context = 8192;
+  int max_slots = 1;                     // Number of concurrent KV cache slots (1..32; >1 enables Continuous Batching)
+  int paged_kv_pool_tokens = 0;          // 0 = auto dynamic paged KV pool when max_slots > 1; >0 = explicit total pool tokens
   int spec_window_m = 16;
   bool kv_fp8_or_q8 = true;              // v0.2 default ON: INT8 KV (+fp16 head scale) rescues ~650+ MiB VRAM!
+  bool kv_fp4 = false;                   // NVFP4-E2M1 + FWHT-32 4-bit KV cache (-44.6% VRAM vs INT8, -72% vs FP16!)
   bool unified_global_kv = true;
+  std::vector<int> devices;              // Pipeline-parallel GPU ordinals (empty/1 = single GPU, >=2 = Multi-GPU PP!)
+  std::vector<uint64_t> device_vram_free_bytes; // Optional per-device usable VRAM for multi-GPU layer sharding
   uint64_t drafter_vram_bytes = 160ull * 1024 * 1024;  // Compact 1-2L DFlash2/MTP head or 0 for Suffix/Self-Spec
   uint64_t vision_vram_bytes = 0;                      // Optional VRAM reserve for VisionEncoder (--mmproj)
   uint64_t wddm_margin_bytes = 640ull * 1024 * 1024;   // Single physical GDDR6 guard above NVML free VRAM (no double-count!)
@@ -107,6 +112,9 @@ struct SplitPlan {
   double est_prefill_tok_s = 0.0;
 
   std::vector<LayerSlicePlan> layers;
+  std::vector<int> layer_device;         // Pipeline-parallel CUDA device ordinal per layer (size == n_layer)
+  int paged_kv_global_blocks = 0;        // Dynamic paged block pool count for global layers (16 tok/block)
+  int paged_kv_swa_blocks = 0;           // Dynamic paged block pool count for SWA layers (16 tok/block)
 };
 
 HardwareEnvelope envelope_from_probe(const vx::probe::Result& pr, int gpu_idx = 0);

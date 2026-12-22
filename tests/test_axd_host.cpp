@@ -8,8 +8,12 @@
 #include <vector>
 
 #include "core/ggml_types.h"
+#include "core/kv_mode.h"
+#include "engine/paged_kv.h"
+#include "gguf/gguf.h"
 #include "kern/cpu_fitq_avx2.h"
 #include "model/dense_model.h"
+#include "model/lora.h"
 #include "plan/dense_planner.h"
 #include "platform/platform.h"
 #include "quant/dequant.h"
@@ -1873,6 +1877,285 @@ void test_universal_rope_templates_and_think_parser() {
   std::printf(" [PASS] Universal RoPE (Linear/YaRN/LongRoPE), Multi-Family Templates, ThinkTagStreamParser, LayerNorm & Planner\n");
 }
 
+void write_minimal_gguf(const std::filesystem::path& path,
+                        const std::vector<std::pair<std::string, float>>& f32_kvs,
+                        const std::vector<std::tuple<std::string, std::vector<uint64_t>, std::vector<float>>>& tensors) {
+  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  AXD_EXPECT(static_cast<bool>(out), "write_minimal_gguf opens temp file");
+  auto w32 = [&](uint32_t v) { out.write(reinterpret_cast<const char*>(&v), 4); };
+  auto w64 = [&](uint64_t v) { out.write(reinterpret_cast<const char*>(&v), 8); };
+  auto wf32 = [&](float v) { out.write(reinterpret_cast<const char*>(&v), 4); };
+  auto wstr = [&](std::string_view s) {
+    w64(static_cast<uint64_t>(s.size()));
+    out.write(s.data(), static_cast<std::streamsize>(s.size()));
+  };
+  out.write("GGUF", 4);
+  w32(3u);  // GGUF v3
+  w64(static_cast<uint64_t>(tensors.size()));
+  w64(static_cast<uint64_t>(f32_kvs.size()));
+  for (const auto& [k, v] : f32_kvs) {
+    wstr(k);
+    w32(static_cast<uint32_t>(vx::gguf::ValueType::F32));
+    wf32(v);
+  }
+  uint64_t cur_off = 0;
+  for (const auto& [name, shape, data] : tensors) {
+    wstr(name);
+    w32(static_cast<uint32_t>(shape.size()));
+    for (uint64_t d : shape) w64(d);
+    w32(static_cast<uint32_t>(vx::GgmlType::F32));
+    w64(cur_off);
+    const uint64_t nbytes = static_cast<uint64_t>(data.size()) * sizeof(float);
+    cur_off = (cur_off + nbytes + 31ull) & ~31ull;
+  }
+  const uint64_t pos = static_cast<uint64_t>(out.tellp());
+  const uint64_t pad = ((pos + 31ull) & ~31ull) - pos;
+  for (uint64_t i = 0; i < pad; ++i) out.put('\0');
+  for (const auto& [name, shape, data] : tensors) {
+    (void)name;
+    (void)shape;
+    const uint64_t nbytes = static_cast<uint64_t>(data.size()) * sizeof(float);
+    out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(nbytes));
+    const uint64_t tpad = ((nbytes + 31ull) & ~31ull) - nbytes;
+    for (uint64_t i = 0; i < tpad; ++i) out.put('\0');
+  }
+}
+
+void test_v070_commercial_features() {
+  // 1) Dynamic Paged KV + Zero-Copy Radix Prefix Sharing + LRU Eviction + SWA trim
+  {
+    axd::engine::PagedKvManager pm;
+    pm.init(/*num_blocks=*/8, /*max_slots=*/4);
+    std::vector<int32_t> p1(40);
+    for (int i = 0; i < 40; ++i) p1[static_cast<size_t>(i)] = 100 + i;
+
+    int shared0 = -1;
+    AXD_EXPECT(pm.prepare_slot_for_prompt(0, p1, shared0, true) && shared0 == 0,
+               "PagedKvManager first slot starts at 0 shared tokens");
+    AXD_EXPECT(pm.ensure_capacity(0, 40), "PagedKvManager allocates 3 blocks for 40 tokens");
+    pm.commit_tokens(0, p1, true);
+    const int32_t blk0 = pm.slot_block_table(0)[0];
+    const int32_t blk1 = pm.slot_block_table(0)[1];
+    AXD_EXPECT(blk0 >= 0 && blk1 >= 0 && blk0 != blk1, "PagedKvManager assigns distinct physical blocks");
+
+    // Slot 1 shares the exact first 32 tokens (2 full 16-token blocks) ZERO-COPY!
+    std::vector<int32_t> p2 = p1;
+    p2[35] = 9999;
+    int shared1 = -1;
+    AXD_EXPECT(pm.prepare_slot_for_prompt(1, p2, shared1, true) && shared1 == 32,
+               "PagedKvManager shares 32 prefix tokens (2 blocks) zero-copy");
+    AXD_EXPECT(pm.slot_block_table(1)[0] == blk0 && pm.slot_block_table(1)[1] == blk1,
+               "PagedKvManager slot 1 maps identical physical blocks for shared prefix");
+    const auto st1 = pm.stats();
+    AXD_EXPECT(st1.prefix_hit_blocks == 2 && st1.blocks_active == 4,
+               "PagedKvManager records prefix_hit_blocks=2 and shares 2 blocks across slots (4 active vs 6 unshared)");
+
+    // Release slots -> blocks remain cached, then allocate on slot 2 with different tokens to trigger LRU eviction
+    pm.release_slot(0);
+    pm.release_slot(1);
+    const auto st_idle = pm.stats();
+    AXD_EXPECT(st_idle.blocks_active == 0 && st_idle.blocks_cached == 2,
+               "Released sealed blocks stay in LRU Radix cache");
+
+    std::vector<int32_t> p3(128, 777);  // needs 8 blocks -> forces evicting the 2 cached blocks!
+    int shared2 = -1;
+    AXD_EXPECT(pm.prepare_slot_for_prompt(2, p3, shared2, true) && shared2 == 0,
+               "Different prompt misses Radix cache cleanly");
+    AXD_EXPECT(pm.ensure_capacity(2, 128), "LRU eviction frees all 8 blocks for new 128-token sequence");
+    pm.trim_swa_prefix(2, 48);
+    AXD_EXPECT(pm.stats().blocks_active == 5, "trim_swa_prefix frees first 3 SWA blocks (48 tokens)");
+    pm.release_slot(2);
+  }
+
+  // 2) Runtime LoRA CLI arg parser (Windows drive letter safe!) + GGUF LoRA loader
+  {
+    const auto a1 = axd::model::parse_lora_cli_arg("C:\\models\\adapter.gguf:0.75");
+    AXD_EXPECT(a1.path == "C:\\models\\adapter.gguf" && std::fabs(a1.scale - 0.75f) < 1e-6f,
+               "parse_lora_cli_arg parses Windows path with :scale");
+    const auto a2 = axd::model::parse_lora_cli_arg("C:\\models\\adapter.gguf");
+    AXD_EXPECT(a2.path == "C:\\models\\adapter.gguf" && std::fabs(a2.scale - 1.0f) < 1e-6f,
+               "parse_lora_cli_arg preserves Windows drive colon without scale");
+
+    const auto syn = axd::ref::make_synthetic_gemma4_fitq(
+        2, 128, 256, 64, static_cast<uint32_t>(vx::GgmlType::FITQ_T4), 4, false);
+    const int H = syn.spec.n_embd;
+    const int Q = syn.spec.layers[0].q_dim();
+    const int R = 4;
+    std::vector<float> la(static_cast<size_t>(R) * H, 0.25f);
+    std::vector<float> lb(static_cast<size_t>(Q) * R, 0.5f);
+    const auto tmp_lora = std::filesystem::temp_directory_path() /
+                          ("axd_test_lora_" + std::to_string(vx::platform::now_ns()) + ".gguf");
+    write_minimal_gguf(tmp_lora, {{"adapter.lora.alpha", 8.0f}},
+                       {{"blk.0.attn_q.weight.lora_a", {static_cast<uint64_t>(H), static_cast<uint64_t>(R)}, la},
+                        {"blk.0.attn_q.weight.lora_b", {static_cast<uint64_t>(R), static_cast<uint64_t>(Q)}, lb}});
+    const auto loaded = axd::model::load_lora_gguf(tmp_lora, syn.spec, 0.5f);
+    std::error_code ec;
+    std::filesystem::remove(tmp_lora, ec);
+    AXD_EXPECT(loaded.pairs.size() == 1 && loaded.pairs[0].layer == 0 &&
+                   loaded.pairs[0].target == axd::model::LoraTarget::AttnQ &&
+                   loaded.pairs[0].rank == R && loaded.pairs[0].in_dim == H && loaded.pairs[0].out_dim == Q &&
+                   std::fabs(loaded.pairs[0].scale - 1.0f) < 1e-5f,  // (alpha=8 / R=4) * user_scale=0.5 == 1.0
+               "load_lora_gguf parses alpha, dims, and effective scale cleanly");
+  }
+
+  // 3) Split GGUF multi-shard loader (`-00001-of-00002.gguf` + `-00002-of-00002.gguf`)
+  {
+    const auto stamp = std::to_string(vx::platform::now_ns());
+    const auto s1 = std::filesystem::temp_directory_path() / ("axd_split_" + stamp + "-00001-of-00002.gguf");
+    const auto s2 = std::filesystem::temp_directory_path() / ("axd_split_" + stamp + "-00002-of-00002.gguf");
+    write_minimal_gguf(s1, {{"general.test_val", 1.5f}}, {{"tensor_a", {8}, {1, 2, 3, 4, 5, 6, 7, 8}}});
+    write_minimal_gguf(s2, {}, {{"tensor_b", {4}, {9, 10, 11, 12}}});
+    {
+      auto mf = vx::gguf::ModelFiles::open(s1);
+      AXD_EXPECT(mf.shards().size() == 2, "Split GGUF automatically discovers and opens all shards");
+      const auto* ta = mf.tensor("tensor_a");
+      const auto* tb = mf.tensor("tensor_b");
+      AXD_EXPECT(ta != nullptr && tb != nullptr && ta->shard == 0 && tb->shard == 1,
+                 "Split GGUF resolves tensors across shard 0 and shard 1");
+      if (tb) {
+        const float* fb = reinterpret_cast<const float*>(mf.tensor_data(*tb));
+        AXD_EXPECT(std::fabs(fb[0] - 9.0f) < 1e-6f && std::fabs(fb[3] - 12.0f) < 1e-6f,
+                   "Split GGUF tensor_data reads shard 1 payload accurately");
+      }
+    }
+    std::error_code ec;
+    std::filesystem::remove(s1, ec);
+    std::filesystem::remove(s2, ec);
+  }
+
+  // 4) Gemma 4 SWA Vision Bidirectional Mask & PLE (`ple_dim`) Golden CPU Reference
+  {
+    // signature: (t, pq, mp, cta_t_end, vb, tb, is_sliding, sliding_window)
+    AXD_EXPECT(axd::model::gemma4_flash_prefill_mask_allows(/*t=*/3, /*pq=*/1, /*mp=*/0, /*cta_t_end=*/6, /*vb=*/1, /*tb=*/1, true, 4),
+               "Gemma 4 SWA mask allows bidirectional attention within same image");
+    AXD_EXPECT(!axd::model::gemma4_flash_prefill_mask_allows(/*t=*/4, /*pq=*/1, /*mp=*/0, /*cta_t_end=*/6, /*vb=*/1, /*tb=*/2, true, 4),
+               "Gemma 4 SWA mask blocks attention to future distinct image");
+    AXD_EXPECT(!axd::model::gemma4_flash_prefill_mask_allows(/*t=*/1, /*pq=*/0, /*mp=*/0, /*cta_t_end=*/6, /*vb=*/-1, /*tb=*/1, true, 4),
+               "Gemma 4 SWA mask keeps causal masking for text tokens");
+    AXD_EXPECT(!axd::model::gemma4_flash_prefill_mask_allows(/*t=*/0, /*pq=*/5, /*mp=*/2, /*cta_t_end=*/6, /*vb=*/-1, /*tb=*/-1, true, 4),
+               "Gemma 4 SWA mask enforces sliding window lower bound mp");
+
+    auto syn_base = axd::ref::make_synthetic_gemma4_fitq(
+        2, 128, 256, 64, static_cast<uint32_t>(vx::GgmlType::FITQ_T4), 4, false);
+    auto syn_ple = syn_base;
+    syn_ple.spec.ple_dim = 32;
+    const int P = syn_ple.spec.ple_dim;
+    const int H = syn_ple.spec.n_embd;
+    const int V = syn_ple.spec.n_vocab;
+    const int L = syn_ple.spec.n_layer;
+    std::mt19937 prng(20260707);
+    std::normal_distribution<float> pnd(0.0f, 0.2f);
+    auto fill_f32_rt = [&](axd::ref::RawTensor& rt, int rows, int cols) {
+      rt.type = static_cast<uint32_t>(vx::GgmlType::F32);
+      rt.nrows = rows;
+      rt.ncols = cols;
+      rt.owned.resize(static_cast<size_t>(rows) * cols * sizeof(float));
+      float* p = reinterpret_cast<float*>(rt.owned.data());
+      for (size_t i = 0; i < static_cast<size_t>(rows) * cols; ++i) p[i] = pnd(prng);
+    };
+    fill_f32_rt(syn_ple.ple_table, V, L * P);
+    fill_f32_rt(syn_ple.ple_model_proj, L * P, H);
+    syn_ple.ple_proj_norm.assign(static_cast<size_t>(P), 1.0f);
+    for (int l = 0; l < L; ++l) {
+      fill_f32_rt(syn_ple.layers[static_cast<size_t>(l)].ple_gate, P, H);
+      fill_f32_rt(syn_ple.layers[static_cast<size_t>(l)].ple_proj, H, P);
+      syn_ple.layers[static_cast<size_t>(l)].ple_post_norm.assign(static_cast<size_t>(H), 1.0f);
+    }
+    axd::ref::GoldenCpuReference ref_base(syn_base, 32, false);
+    axd::ref::GoldenCpuReference ref_ple(syn_ple, 32, false);
+    std::vector<float> lb(64, 0.0f), lp(64, 0.0f);
+    ref_base.forward_token(5, lb.data());
+    ref_ple.forward_token(5, lp.data());
+    float max_d = 0.0f;
+    bool all_fin = true;
+    for (int i = 0; i < 64; ++i) {
+      if (!std::isfinite(lp[static_cast<size_t>(i)])) all_fin = false;
+      max_d = std::max(max_d, std::fabs(lb[static_cast<size_t>(i)] - lp[static_cast<size_t>(i)]));
+    }
+    AXD_EXPECT(all_fin && max_d > 1e-3f, "Gemma 4 PLE GoldenCpuReference produces finite distinct logits");
+  }
+
+  // 5) Multi-GPU Pipeline Plan & FP4 KV VRAM savings
+  {
+    const auto spec30 = axd::model::make_preset_spec("muse-glimmer-30b");
+    auto hw = axd::plan::make_preset_card("rtx3090-24g");
+    axd::plan::PlanOptions po_i8;
+    po_i8.max_context = 16384;
+    po_i8.kv_fp8_or_q8 = true;
+    po_i8.kv_fp4 = false;
+    const auto pl_i8 = axd::plan::build_split_plan(spec30, hw, po_i8);
+
+    axd::plan::PlanOptions po_f4 = po_i8;
+    po_f4.kv_fp4 = true;
+    const auto pl_f4 = axd::plan::build_split_plan(spec30, hw, po_f4);
+    AXD_EXPECT(pl_f4.kv_cache_vram_bytes < pl_i8.kv_cache_vram_bytes * 65 / 100,
+               "FP4 KV reduces KV cache VRAM by >35% vs INT8 KV");
+    AXD_EXPECT(vx::parse_kv_mode("fp4") == vx::KvMode::Fp4 && vx::parse_kv_mode("nvfp4") == vx::KvMode::Fp4,
+               "parse_kv_mode recognizes fp4/nvfp4");
+
+    axd::plan::PlanOptions po_mg;
+    po_mg.max_context = 4096;
+    po_mg.devices = {0, 1};
+    po_mg.device_vram_free_bytes = {12ull << 30, 24ull << 30};
+    const auto pl_mg = axd::plan::build_split_plan(spec30, hw, po_mg);
+    int d0_cnt = 0, d1_cnt = 0;
+    for (int d : pl_mg.layer_device) {
+      if (d == 0) ++d0_cnt;
+      else if (d == 1) ++d1_cnt;
+    }
+    AXD_EXPECT(static_cast<int>(pl_mg.layer_device.size()) == spec30.n_layer &&
+                   d0_cnt > 0 && d1_cnt > d0_cnt && (d0_cnt + d1_cnt == spec30.n_layer),
+               "Multi-GPU planner shards layers proportionally across GPUs (12G vs 24G)");
+  }
+
+  // 6) Constrained Tool Arguments Schema + Generic Tool Call Parser
+  {
+    axd::server::ToolDef t1;
+    t1.name = "get_weather";
+    t1.parameters = axd::server::JsonValue::parse(
+        R"({"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"}},"required":["city"],"additionalProperties":false})");
+    axd::server::ToolDef t2;
+    t2.name = "calc";
+    t2.parameters = axd::server::JsonValue::parse(
+        R"({"type":"object","properties":{"expr":{"type":"string"}},"required":["expr"],"additionalProperties":false})");
+
+    const std::string s_named = axd::server::build_constrained_tool_schema({t1, t2}, axd::server::ToolChoiceMode::Named, "get_weather");
+    const std::string s_req1 = axd::server::build_constrained_tool_schema({t1}, axd::server::ToolChoiceMode::Required);
+    AXD_EXPECT(!s_named.empty() && !s_req1.empty(), "build_constrained_tool_schema produces valid schemas");
+
+    axd::tok::VocabConfig tv;
+    tv.model = "llama";
+    tv.tokens = {"<eos>", "{", "}", "\"", ":", ",", "city", "Seoul", "days", "3", "name", "get_weather", "arguments"};
+    tv.scores.assign(tv.tokens.size(), -1.0f);
+    tv.types.assign(tv.tokens.size(), 1);
+    tv.types[0] = 3;
+    tv.bos_id = -1; tv.eos_id = 0; tv.add_bos = false;
+    axd::tok::Tokenizer ttok(tv);
+    auto ttrie = axd::spec::VocabByteTrie::build(ttok);
+
+    axd::spec::JsonSchemaGrammar g_named(s_named, ttrie, {0});
+    AXD_EXPECT(g_named.validate_complete_json(R"({"city":"Seoul","days":3})"), "Constrained Named tool schema accepts valid args");
+    AXD_EXPECT(!g_named.validate_complete_json(R"({"city":"Seoul","days":"bad"})"), "Constrained Named tool schema rejects invalid arg type");
+
+    axd::spec::JsonSchemaGrammar g_req(s_req1, ttrie, {0});
+    AXD_EXPECT(g_req.validate_complete_json(R"({"name":"get_weather","arguments":{"city":"Seoul"}})"),
+               "Constrained Required tool schema accepts valid {name, arguments}");
+
+    const auto p_tag = axd::server::parse_generic_tool_calls(
+        "Sure! <tool_call>{\"name\":\"calc\",\"arguments\":{\"expr\":\"2+2\"}}</tool_call>",
+        {t1, t2}, axd::server::ToolChoiceMode::Auto);
+    AXD_EXPECT(p_tag.size() == 1 && p_tag[0].name == "calc" && p_tag[0].arguments == R"({"expr":"2+2"})",
+               "parse_generic_tool_calls parses <tool_call> JSON block");
+
+    const auto p_raw = axd::server::parse_generic_tool_calls(
+        R"({"city":"Busan","days":2})", {t1, t2}, axd::server::ToolChoiceMode::Named, "get_weather");
+    AXD_EXPECT(p_raw.size() == 1 && p_raw[0].name == "get_weather" && p_raw[0].arguments == R"({"city":"Busan","days":2})",
+               "parse_generic_tool_calls wraps forced Named raw JSON arguments");
+  }
+
+  std::printf(" [PASS] v0.7.0 Paged+Radix KV, LoRA GGUF, Split GGUF Shards, Gemma 4 PLE/Mask, Multi-GPU Plan, FP4-KV & Constrained Tools\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1895,6 +2178,7 @@ int main() {
     test_dense_multimodel_rope_and_presets();
     test_universal_ggml_kquant_dequant();
     test_universal_rope_templates_and_think_parser();
+    test_v070_commercial_features();
 #if defined(AXD_HAVE_CUDA)
     test_specinfer_multibranch_unbiasedness();
     test_adaptive_relax_recycling_and_grammar_jump();

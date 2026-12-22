@@ -181,7 +181,9 @@ struct LayerTensors {
   const vx::gguf::TensorInfo* b_ffn_down = nullptr;
   const vx::gguf::TensorInfo* post_ffn_norm = nullptr;
   const vx::gguf::TensorInfo* layer_scalar = nullptr;
-  const vx::gguf::TensorInfo* ple_proj = nullptr;
+  const vx::gguf::TensorInfo* ple_gate = nullptr;       // Gemma 4 E2B/E4B `inp_gate.weight` [ple_dim, n_embd]
+  const vx::gguf::TensorInfo* ple_proj = nullptr;       // Gemma 4 E2B/E4B `proj.weight` [n_embd, ple_dim]
+  const vx::gguf::TensorInfo* ple_post_norm = nullptr;  // Gemma 4 E2B/E4B `post_norm.weight` [n_embd]
 };
 
 struct DenseModelSpec {
@@ -242,6 +244,18 @@ struct DenseModelSpec {
   int count_k_eq_v_layers() const;
 };
 
+// Exact Gemma 4 Local-SWA / Vision Blockwise Attention Mask (`AND(sliding_window, OR(causal, blockwise))`,
+// matching Google DeepMind `gemma4/_modules.py:_create_sliding_mask` & HF `modeling_gemma4.py`):
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+inline constexpr bool gemma4_flash_prefill_mask_allows(
+    int t, int pq, int mp, int cta_t_end,
+    int vb, int tb, bool is_sliding, int sliding_window) noexcept {
+  return (t >= mp) && (t < cta_t_end) &&
+         ((t <= pq) || (vb >= 0 && tb == vb && (!is_sliding || (t - pq < sliding_window))));
+}
+
 struct BoundDenseModel {
   DenseModelSpec spec;
   const vx::gguf::TensorInfo* token_embd = nullptr;
@@ -249,6 +263,8 @@ struct BoundDenseModel {
   const vx::gguf::TensorInfo* output_norm_bias = nullptr;
   const vx::gguf::TensorInfo* output_head = nullptr;
   const vx::gguf::TensorInfo* ple_table = nullptr;
+  const vx::gguf::TensorInfo* ple_model_proj = nullptr;
+  const vx::gguf::TensorInfo* ple_proj_norm = nullptr;
   std::vector<LayerTensors> layers;
   std::vector<std::string> notes;
 };

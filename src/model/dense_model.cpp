@@ -401,6 +401,8 @@ BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf) {
   bm.output_norm_bias = mf.tensor("output_norm.bias");
   bm.output_head = mf.tensor("output.weight");
   bm.ple_table = mf.tensor("per_layer_token_embd.weight");
+  bm.ple_model_proj = mf.tensor("per_layer_model_proj.weight");
+  bm.ple_proj_norm = mf.tensor("per_layer_proj_norm.weight");
   if (bm.output_norm_bias != nullptr) {
     s.norm_kind = NormKind::LayerNorm;
   }
@@ -514,7 +516,9 @@ BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf) {
     lt.b_ffn_down = find_layer_tensor(mf, l, {"ffn_down.bias"});
     lt.post_ffn_norm = find_layer_tensor(mf, l, {"post_ffw_norm.weight", "ffn_post_norm.weight"});
     lt.layer_scalar = find_layer_tensor(mf, l, {"layer_output_scale.weight", "layer_scalar.weight", "layer_scalar"});
-    lt.ple_proj = find_layer_tensor(mf, l, {"ple_proj.weight", "per_layer_proj.weight"});
+    lt.ple_gate = find_layer_tensor(mf, l, {"inp_gate.weight", "ple_gate.weight", "per_layer_input_gate.weight"});
+    lt.ple_proj = find_layer_tensor(mf, l, {"proj.weight", "ple_proj.weight", "per_layer_proj.weight"});
+    lt.ple_post_norm = find_layer_tensor(mf, l, {"post_norm.weight", "ple_post_norm.weight", "per_layer_post_norm.weight"});
 
     if (lt.attn_norm_bias || lt.ffn_norm_bias) {
       s.norm_kind = NormKind::LayerNorm;

@@ -52,10 +52,16 @@ std::vector<uint8_t> base64_decode(std::string_view b64);
 // Decode PNG / JPEG / BMP / GIF / TGA / PNM bytes into packed RGB uint8.
 RgbImage decode_image_bytes(std::span<const uint8_t> bytes);
 
+// Fetch raw image bytes over HTTP/HTTPS (WinHTTP on Windows, `execvp("curl", ...)` without shell on Linux).
+std::vector<uint8_t> fetch_remote_image_bytes(std::string_view url, size_t max_bytes = 64ull * 1024 * 1024);
+
 // Load an image from:
 //   - "data:image/...;base64,<payload>" data URI
+//   - "http://..." or "https://..." remote URL (only when `allow_remote_urls == true`)
 //   - "file:///path/to/img.png" or local filesystem path (only when `allow_local_files == true`)
-RgbImage load_image_from_source(std::string_view src, bool allow_local_files = true);
+RgbImage load_image_from_source(std::string_view src,
+                                bool allow_local_files = true,
+                                bool allow_remote_urls = false);
 
 // Exact port of `MuseGlimmerImageProcessor.smart_resize`.
 // Returns (resized_height, resized_width) divisible by `factor = patch_size * merge_size`.

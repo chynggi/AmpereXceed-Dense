@@ -444,7 +444,7 @@ Non-P2P `2× RTX 3090`에서 **`TP=2 Host-DMA (replicated+AG1)`는 모든 `M=1` 
 
 ### 3. 다중 요청 연속 배칭 (`TP=2` vs `PP=2` 순수 AR `C=1..32` & `DP=2 DFlash-2` `C=1..16`)
 
-검증된 `350 W` `2× RTX 3090`에서 `axd bench-serve --devices 0,1 --ctx 4096 --reps 3 --verify-parity` 실측(순수 AR: `--max-slots 32 --max-tokens 128`; `DP=2 DFlash-2`: `--max-slots 16 --max-tokens 256`, GPU당 여유 `13.3–13.6 GiB`):
+검증된 `350 W` `2× RTX 3090`에서 `axd bench-serve --devices 0,1 --ctx 4096 --reps 3 --verify-parity` 실측(순수 AR: `--max-slots 32 --concurrency 1,4,8,16,32 --max-tokens 128`; `DP=2 DFlash-2`: `--max-slots 16 --concurrency 1,4,8,16 --max-tokens 256`, GPU당 여유 `13.3–13.6 GiB`):
 
 | 워크로드 (`sparkDash`) | 동시성 | 동일 머신 **`PP=2`** AR (`T=0.0`, E2E / Dec) | **`2× 3090` `TP=2` 순수 AR (`T=0.0`, E2E / Dec)** | `TP` vs `PP` AR | **`2× 3090` `DP=2 DFlash-2` (`T=0.0`, E2E / Dec)** | `E[τ]` (`T=0.0`) | **`2× 3090` `DP=2 DFlash-2` (`T=0.7`, E2E / Dec)** | 무손실 / 패리티 |
 | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |

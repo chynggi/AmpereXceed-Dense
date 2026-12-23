@@ -3763,8 +3763,8 @@ int run_gpu_kcheck(int device) {
         std::normal_distribution<float> tnd(0.0f, 1.0f);
         std::vector<float> h_a(kN), h_b(kN);
         for (int i = 0; i < kN; ++i) {
-          // Exercise wide dynamic range across 512-elem blocks (1e-3 .. 1e3) to stress dynamic block scaling!
-          const float blk_mul = ((i / 512) % 3 == 0) ? 1000.0f : (((i / 512) % 3 == 1) ? 0.005f : 1.0f);
+          // Exercise extreme dynamic range (>16384 AND <1e-2) across 512-elem blocks to force dynamic block scaling!
+          const float blk_mul = ((i / 512) % 3 == 0) ? 20000.0f : (((i / 512) % 3 == 1) ? 0.0005f : 1.0f);
           h_a[static_cast<size_t>(i)] = tnd(trng) * blk_mul;
           h_b[static_cast<size_t>(i)] = tnd(trng) * blk_mul;
         }
@@ -3942,7 +3942,7 @@ int run_gpu_kcheck(int device) {
             const double c_odd = cosine_similarity(ho0_odd, ref_odd);
             if ((ho0_odd != ho1_odd) || to0 != 0u || to1 != 0u || c_odd < (exact_f32 ? 0.9999999 : 0.99999)) tp2_ok = false;
 
-            // Tier 3 P2P DMA 1-thread VRAM flag handshake
+            // Tier 3 P2P DMA 1-thread VRAM flag handshake + timeout fault-latch stale-RX blocking regression!
             kern::tp2::Ll128Flag *df0 = nullptr, *df1 = nullptr;
             (void)cudaMalloc(&df0, sizeof(kern::tp2::Ll128Flag));
             (void)cudaMalloc(&df1, sizeof(kern::tp2::Ll128Flag));
@@ -3955,6 +3955,31 @@ int run_gpu_kcheck(int device) {
             (void)cudaMemcpy(&to0, dto0, sizeof(uint32_t), cudaMemcpyDeviceToHost);
             (void)cudaMemcpy(&to1, dto1, sizeof(uint32_t), cudaMemcpyDeviceToHost);
             if (to0 != 0u || to1 != 0u) tp2_ok = false;
+
+            // Timeout fault-latch: peer never signals (sid=10, 1ms watchdog) -> consumer MUST NOT read stale RX (`13.0f`)!
+            if (!exact_f32) {
+              constexpr int kToN = 256;
+              std::vector<float> h_src_t(kToN, 2.0f), h_rx_stale(kToN, 13.0f), h_dst_init(kToN, 777.0f), h_dst_after(kToN, 0.0f);
+              float *dt_src = nullptr, *dt_rx = nullptr, *dt_dst = nullptr;
+              (void)cudaMalloc(&dt_src, kToN * sizeof(float));
+              (void)cudaMalloc(&dt_rx, kToN * sizeof(float));
+              (void)cudaMalloc(&dt_dst, kToN * sizeof(float));
+              (void)cudaMemcpy(dt_src, h_src_t.data(), kToN * sizeof(float), cudaMemcpyHostToDevice);
+              (void)cudaMemcpy(dt_rx, h_rx_stale.data(), kToN * sizeof(float), cudaMemcpyHostToDevice);
+              (void)cudaMemcpy(dt_dst, h_dst_init.data(), kToN * sizeof(float), cudaMemcpyHostToDevice);
+              kern::tp2::k_tp2_p2p_dma_sig_wait<<<1, 1, 0, s0>>>(df1, df0, dep0, 10, dto0, 1000ULL * 1000ULL);
+              // Subsequent sticky wait with 15s timeout MUST return immediately without stalling,
+              // and consumer kernels MUST skip stale RX data!
+              kern::tp2::k_tp2_p2p_dma_sig_wait<<<1, 1, 0, s0>>>(df1, df0, dep0, 11, dto0, 15ULL * 1000ULL * 1000ULL * 1000ULL);
+              kern::tp2::k_tp2_add_f32<<<1, 256, 0, s0>>>(dt_src, dt_rx, kToN, dt_dst, dto0);
+              kern::tp2::k_tp2_unpack_allgather_f32<<<1, 256, 0, s0>>>(dt_src, dt_rx, 1, kToN / 2, dt_dst, dto0);
+              (void)cudaStreamSynchronize(s0);
+              (void)cudaMemcpy(&to0, dto0, sizeof(uint32_t), cudaMemcpyDeviceToHost);
+              (void)cudaMemcpy(h_dst_after.data(), dt_dst, kToN * sizeof(float), cudaMemcpyDeviceToHost);
+              if (to0 == 0u || h_dst_after != h_dst_init) tp2_ok = false;
+              (void)cudaMemset(dto0, 0, sizeof(uint32_t));
+              (void)cudaFree(dt_src); (void)cudaFree(dt_rx); (void)cudaFree(dt_dst);
+            }
             (void)cudaFree(df0);
             (void)cudaFree(df1);
             (void)cudaFree(d_inb0);
@@ -4000,18 +4025,34 @@ int run_gpu_kcheck(int device) {
           kern::tp2::k_tp2_pack_row_scaled_f16_vec<<<bR, 256>>>(dbb, bR, bD, dh1, dsc1);
           kern::tp2::k_tp2_add_row_scaled_f16_vec<false><<<((bN >> 3) + 255) / 256, 256>>>(dh0, dsc0, dh1, dsc1, bR, bD, dbout);
           (void)cudaDeviceSynchronize();
-          std::vector<float> bgot(bN);
+          std::vector<float> bgot(bN), bgot_swap(bN);
           (void)cudaMemcpy(bgot.data(), dbout, bN * sizeof(float), cudaMemcpyDeviceToHost);
           min_cos_bulk = cosine_similarity(bgot, bref);
-          if (min_cos_bulk < 0.99999) tp2_ok = false;
+          kern::tp2::k_tp2_add_row_scaled_f16_vec<false><<<((bN >> 3) + 255) / 256, 256>>>(dh1, dsc1, dh0, dsc0, bR, bD, dbout);
+          (void)cudaDeviceSynchronize();
+          (void)cudaMemcpy(bgot_swap.data(), dbout, bN * sizeof(float), cudaMemcpyDeviceToHost);
+          if (min_cos_bulk < 0.99999 || std::memcmp(bgot.data(), bgot_swap.data(), bN * sizeof(float)) != 0) tp2_ok = false;
 
+          // Also verify scalar row-scaled F16 swapped-operand bit equality
+          kern::tp2::k_tp2_add_row_scaled_f16_sym<<<(bN + 255) / 256, 256>>>(dh0, dsc0, dh1, dsc1, bR, bD, dbout);
+          (void)cudaDeviceSynchronize();
+          (void)cudaMemcpy(bgot.data(), dbout, bN * sizeof(float), cudaMemcpyDeviceToHost);
+          kern::tp2::k_tp2_add_row_scaled_f16_sym<<<(bN + 255) / 256, 256>>>(dh1, dsc1, dh0, dsc0, bR, bD, dbout);
+          (void)cudaDeviceSynchronize();
+          (void)cudaMemcpy(bgot_swap.data(), dbout, bN * sizeof(float), cudaMemcpyDeviceToHost);
+          if (std::memcmp(bgot.data(), bgot_swap.data(), bN * sizeof(float)) != 0) tp2_ok = false;
+
+          // Block-128 INT8 swapped-operand bit equality (0 mismatches across Rank 0 vs Rank 1!)
           kern::tp2::k_tp2_pack_blk128_i8<<<(bBlks + 7) / 8, 256>>>(dba, bN, di0, dis0);
           kern::tp2::k_tp2_pack_blk128_i8<<<(bBlks + 7) / 8, 256>>>(dbb, bN, di1, dis1);
           kern::tp2::k_tp2_add_blk128_i8_sym<false><<<((bN >> 2) + 255) / 256, 256>>>(di0, dis0, di1, dis1, bN, dbout);
           (void)cudaDeviceSynchronize();
           (void)cudaMemcpy(bgot.data(), dbout, bN * sizeof(float), cudaMemcpyDeviceToHost);
           min_cos_i8 = cosine_similarity(bgot, bref);
-          if (min_cos_i8 < 0.9995) tp2_ok = false;
+          kern::tp2::k_tp2_add_blk128_i8_sym<false><<<((bN >> 2) + 255) / 256, 256>>>(di1, dis1, di0, dis0, bN, dbout);
+          (void)cudaDeviceSynchronize();
+          (void)cudaMemcpy(bgot_swap.data(), dbout, bN * sizeof(float), cudaMemcpyDeviceToHost);
+          if (min_cos_i8 < 0.9995 || std::memcmp(bgot.data(), bgot_swap.data(), bN * sizeof(float)) != 0) tp2_ok = false;
 
           (void)cudaFree(dba); (void)cudaFree(dbb); (void)cudaFree(dbout);
           (void)cudaFree(dsc0); (void)cudaFree(dsc1); (void)cudaFree(dh0); (void)cudaFree(dh1);

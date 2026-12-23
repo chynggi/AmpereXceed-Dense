@@ -3439,6 +3439,38 @@ void test_v080_tp2_topology_and_hyper_policies() {
     const auto cp_nvl_dma = plan_dense_collective(d_nvl, 128, 6656, false, false, false);
     AXD_EXPECT(cp_nvl_dma.path == CollectivePath::BulkRowScaledF16 && cp_nvl_dma.use_direct_push,
                "NVLink M=128 D=6656 (>512K elems) switches to Tier-3 NVLink Hardware DMA");
+
+    // 1b) Process-wide PeerAccessLedger ref-counting (overlapping engines A/B + external pre-enabled + rollback)
+    {
+      PeerAccessLedger ledger;
+      int enable_calls = 0, disable_calls = 0;
+      auto en_ok = [&](int, int) { ++enable_calls; return PeerEnableOutcome::EnabledNow; };
+      auto dis_fn = [&](int, int) { ++disable_calls; };
+      AXD_EXPECT(ledger.acquire(0, 1, en_ok) && enable_calls == 1 && ledger.ref_count(0, 1) == 1,
+                 "Engine A acquires (0->1) peer access once");
+      AXD_EXPECT(ledger.acquire(0, 1, en_ok) && enable_calls == 1 && ledger.ref_count(0, 1) == 2,
+                 "Engine B reuses active (0->1) peer lease without duplicate enable");
+      ledger.release(0, 1, dis_fn);
+      AXD_EXPECT(disable_calls == 0 && ledger.ref_count(0, 1) == 1,
+                 "Destroying Engine A first MUST NOT disable peer access still held by Engine B");
+      ledger.release(0, 1, dis_fn);
+      AXD_EXPECT(disable_calls == 1 && ledger.ref_count(0, 1) == 0,
+                 "Destroying last Engine B cleanly disables pool-owned peer access");
+
+      // External pre-enabled peer access must NEVER be disabled by our pool
+      auto en_already = [&](int, int) { ++enable_calls; return PeerEnableOutcome::AlreadyEnabled; };
+      AXD_EXPECT(ledger.acquire(1, 0, en_already) && ledger.acquire(1, 0, en_ok) && ledger.ref_count(1, 0) == 2,
+                 "Externally enabled peer pair is ref-counted cleanly");
+      ledger.release(1, 0, dis_fn);
+      ledger.release(1, 0, dis_fn);
+      AXD_EXPECT(disable_calls == 1 && ledger.ref_count(1, 0) == 0,
+                 "Externally enabled peer pair is never disabled on final pool release");
+
+      // Failed acquire must leave ref_count == 0
+      auto en_fail = [&](int, int) { return PeerEnableOutcome::Failed; };
+      AXD_EXPECT(!ledger.acquire(0, 2, en_fail) && ledger.ref_count(0, 2) == 0,
+                 "Failed peer acquire leaves zero ref_count");
+    }
   }
 
   // 2) select_optimal_gpu_topology & build_split_plan TP=2 for Muse-Glimmer-30B on 2x RTX 3090
@@ -3463,6 +3495,22 @@ void test_v080_tp2_topology_and_hyper_policies() {
                "2x RTX 3090 FITQ1 Muse-Glimmer 32K + DFlash auto-selects Full-VRAM TP=2");
     const std::string fmt = axd::plan::format_split_plan(mspec, sp_tp2);
     AXD_EXPECT(fmt.find("TP=2") != std::string::npos, "format_split_plan reports TP=2 mode");
+
+    // Forced --tp-link host overrides physical NVLink/P2P flags in split plan cost model
+    {
+      auto po_nvl = po;
+      po_nvl.tp_nvlink = true;
+      po_nvl.tp_p2p = true;
+      po_nvl.tp_link_mode = axd::plan::TpLinkMode::Auto;
+      const auto sp_nvl = axd::plan::build_split_plan(mspec, hw3090, po_nvl);
+      auto po_force_host = po_nvl;
+      po_force_host.tp_link_mode = axd::plan::TpLinkMode::Host;
+      const auto sp_host = axd::plan::build_split_plan(mspec, hw3090, po_force_host);
+      AXD_EXPECT(sp_nvl.tp_nvlink && sp_nvl.tp_p2p && sp_nvl.tp_link_label == "NVLink-P2P" &&
+                     !sp_host.tp_nvlink && !sp_host.tp_p2p && sp_host.tp_link_label == "PCIe-Host-DMA" &&
+                     sp_host.est_ar_tok_s < sp_nvl.est_ar_tok_s,
+                 "Forced --tp-link host clears tp_nvlink/tp_p2p and reflects Host-DMA comm cost");
+    }
 
     std::vector<axd::plan::GpuCandidate> gpus = {
         {0, "RTX 3090", 8, 6, 82, 24ull << 30, 23000ull << 20, 850.0, false},

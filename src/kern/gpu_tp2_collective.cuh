@@ -32,7 +32,7 @@ inline constexpr int kLl128RingSlots = 4;
 inline constexpr int kLl128ElemsPerCta = 512;
 inline constexpr int kP2p1CtaMaxElems = static_cast<int>(axd::multi::kP2p1CtaMaxElems);                // 16K elems (Tier-1 1-CTA P2P)
 inline constexpr int kPcieP2pBoundedMaxElems = static_cast<int>(axd::multi::kPcieP2pBoundedMaxElems);    // 128K elems (Tier-2 <=16-CTA PCIe P2P)
-inline constexpr int kNvLinkP2pBoundedMaxElems = static_cast<int>(axd::multi::kNvLinkP2pBoundedMaxElems);// 512K elems (Tier-2 <=64-CTA NVLink P2P)
+inline constexpr int kNvLinkP2pBoundedMaxElems = static_cast<int>(axd::multi::kNvLinkP2pBoundedMaxElems);// 512K elems (Tier-2 <=32-CTA NVLink P2P)
 inline constexpr int kPcieP2pBoundedF32MaxElems = static_cast<int>(axd::multi::kPcieP2pBoundedF32MaxElems);
 inline constexpr int kNvLinkP2pBoundedF32MaxElems = static_cast<int>(axd::multi::kNvLinkP2pBoundedF32MaxElems);
 inline constexpr int kPcieP2pCtaCap = axd::multi::kPcieP2pCtaCap;
@@ -130,6 +130,24 @@ __device__ __forceinline__ float tp2_ld_f32_cv(const float* p) {
   float v;
   asm volatile("ld.global.cv.f32 %0, [%1];" : "=f"(v) : "l"(p) : "memory");
   return v;
+}
+
+__device__ __forceinline__ uint32_t tp2_ld_u32_cv(const uint32_t* p) {
+  uint32_t v;
+  asm volatile("ld.global.cv.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+  return v;
+}
+
+__device__ __forceinline__ void tp2_latch_timeout(uint32_t* d_timeout_flag) {
+  if (d_timeout_flag) {
+    atomicExch(reinterpret_cast<unsigned int*>(d_timeout_flag), 1u);
+  }
+}
+
+// IEEE-754 commutative scaled sum: prevents NVCC FMA contraction so Rank 0 (`my, peer`)
+// and Rank 1 (`peer, my`) produce 100% bit-identical FP32 outputs for ALL scale values!
+__device__ __forceinline__ float tp2_sym_scaled_add(float a, float sa, float b, float sb) {
+  return __fadd_rn(__fmul_rn(a, sa), __fmul_rn(b, sb));
 }
 
 __device__ __forceinline__ void tp2_st_u32_rel_sys(uint32_t* p, uint32_t v) {
@@ -238,6 +256,10 @@ static __global__ void __launch_bounds__(64) k_tp2_ll128_allreduce_f16(
   __shared__ int sm_timed_out;
 
   const int tid = static_cast<int>(threadIdx.x);  // 0..63
+  if (tid == 0) sm_timed_out = (d_timeout_flag && tp2_ld_u32_cv(d_timeout_flag) != 0u) ? 1 : 0;
+  __syncthreads();
+  if (sm_timed_out) return;
+
   const int64_t blk = static_cast<int64_t>(blockIdx.x);
   const int64_t elem0 = (blk << 9) + (static_cast<int64_t>(tid) << 3);  // 512 elems/CTA, 8 elems/thread
   const bool full8 = (elem0 + 8 <= n);
@@ -283,10 +305,10 @@ static __global__ void __launch_bounds__(64) k_tp2_ll128_allreduce_f16(
     const float2 q1 = __half22float2(h1);
     const float2 q2 = __half22float2(h2);
     const float2 q3 = __half22float2(h3);
-    sf[0] = q0.x * my_scale; sf[1] = q0.y * my_scale;
-    sf[2] = q1.x * my_scale; sf[3] = q1.y * my_scale;
-    sf[4] = q2.x * my_scale; sf[5] = q2.y * my_scale;
-    sf[6] = q3.x * my_scale; sf[7] = q3.y * my_scale;
+    sf[0] = __fmul_rn(q0.x, my_scale); sf[1] = __fmul_rn(q0.y, my_scale);
+    sf[2] = __fmul_rn(q1.x, my_scale); sf[3] = __fmul_rn(q1.y, my_scale);
+    sf[4] = __fmul_rn(q2.x, my_scale); sf[5] = __fmul_rn(q2.y, my_scale);
+    sf[6] = __fmul_rn(q3.x, my_scale); sf[7] = __fmul_rn(q3.y, my_scale);
 
     uint4* wr_u4 = reinterpret_cast<uint4*>(wr_slice);
     tp2_st_u4_wt(wr_u4 + (elem0 >> 3),
@@ -309,7 +331,7 @@ static __global__ void __launch_bounds__(64) k_tp2_ll128_allreduce_f16(
     float ps = 1.0f;
     if (!tp2_wait_flag_sys(peer_flag, seq, IS_HOST_RING, ps, timeout_ns)) {
       sm_timed_out = 1;
-      if (d_timeout_flag) *d_timeout_flag = 1u;
+      tp2_latch_timeout(d_timeout_flag);
     }
     sm_peer_scale = ps;
   }
@@ -324,14 +346,14 @@ static __global__ void __launch_bounds__(64) k_tp2_ll128_allreduce_f16(
   const float2 p2 = __half22float2(*reinterpret_cast<const __half2*>(&raw.z));
   const float2 p3 = __half22float2(*reinterpret_cast<const __half2*>(&raw.w));
 
-  const float o0 = sf[0] + p0.x * pscale;
-  const float o1 = sf[1] + p0.y * pscale;
-  const float o2 = sf[2] + p1.x * pscale;
-  const float o3 = sf[3] + p1.y * pscale;
-  const float o4 = sf[4] + p2.x * pscale;
-  const float o5 = sf[5] + p2.y * pscale;
-  const float o6 = sf[6] + p3.x * pscale;
-  const float o7 = sf[7] + p3.y * pscale;
+  const float o0 = __fadd_rn(sf[0], __fmul_rn(p0.x, pscale));
+  const float o1 = __fadd_rn(sf[1], __fmul_rn(p0.y, pscale));
+  const float o2 = __fadd_rn(sf[2], __fmul_rn(p1.x, pscale));
+  const float o3 = __fadd_rn(sf[3], __fmul_rn(p1.y, pscale));
+  const float o4 = __fadd_rn(sf[4], __fmul_rn(p2.x, pscale));
+  const float o5 = __fadd_rn(sf[5], __fmul_rn(p2.y, pscale));
+  const float o6 = __fadd_rn(sf[6], __fmul_rn(p3.x, pscale));
+  const float o7 = __fadd_rn(sf[7], __fmul_rn(p3.y, pscale));
 
   if (full8) {
     float4* d4 = reinterpret_cast<float4*>(dst_buf + elem0);
@@ -373,6 +395,10 @@ static __global__ void __launch_bounds__(64) k_tp2_ll128_allreduce_f32(
   __shared__ int sm_timed_out;
 
   const int tid = static_cast<int>(threadIdx.x);
+  if (tid == 0) sm_timed_out = (d_timeout_flag && tp2_ld_u32_cv(d_timeout_flag) != 0u) ? 1 : 0;
+  __syncthreads();
+  if (sm_timed_out) return;
+
   const int64_t blk = static_cast<int64_t>(blockIdx.x);
   const int64_t elem0 = (blk << 9) + (static_cast<int64_t>(tid) << 3);
   const bool full8 = (elem0 + 8 <= n);
@@ -423,7 +449,7 @@ static __global__ void __launch_bounds__(64) k_tp2_ll128_allreduce_f32(
     float dummy_s = 1.0f;
     if (!tp2_wait_flag_sys(peer_flag, seq, IS_HOST_RING, dummy_s, timeout_ns)) {
       sm_timed_out = 1;
-      if (d_timeout_flag) *d_timeout_flag = 1u;
+      tp2_latch_timeout(d_timeout_flag);
     }
   }
   __syncthreads();
@@ -488,6 +514,10 @@ static __global__ void __launch_bounds__(64) k_tp2_ll128_allgather(
   __shared__ int sm_timed_out;
 
   const int tid = static_cast<int>(threadIdx.x);
+  if (tid == 0) sm_timed_out = (d_timeout_flag && tp2_ld_u32_cv(d_timeout_flag) != 0u) ? 1 : 0;
+  __syncthreads();
+  if (sm_timed_out) return;
+
   const int64_t blk = static_cast<int64_t>(blockIdx.x);
   const int64_t n_local = static_cast<int64_t>(M) * static_cast<int64_t>(d_local);
   const int64_t elem0 = (blk << 9) + (static_cast<int64_t>(tid) << 3);
@@ -531,10 +561,10 @@ static __global__ void __launch_bounds__(64) k_tp2_ll128_allgather(
       const float2 q1 = __half22float2(h1);
       const float2 q2 = __half22float2(h2);
       const float2 q3 = __half22float2(h3);
-      sf[0] = q0.x * my_scale; sf[1] = q0.y * my_scale;
-      sf[2] = q1.x * my_scale; sf[3] = q1.y * my_scale;
-      sf[4] = q2.x * my_scale; sf[5] = q2.y * my_scale;
-      sf[6] = q3.x * my_scale; sf[7] = q3.y * my_scale;
+      sf[0] = __fmul_rn(q0.x, my_scale); sf[1] = __fmul_rn(q0.y, my_scale);
+      sf[2] = __fmul_rn(q1.x, my_scale); sf[3] = __fmul_rn(q1.y, my_scale);
+      sf[4] = __fmul_rn(q2.x, my_scale); sf[5] = __fmul_rn(q2.y, my_scale);
+      sf[6] = __fmul_rn(q3.x, my_scale); sf[7] = __fmul_rn(q3.y, my_scale);
       uint4* wr_u4 = reinterpret_cast<uint4*>(wr_slice);
       tp2_st_u4_wt(wr_u4 + (elem0 >> 3),
                    make_uint4(
@@ -568,7 +598,7 @@ static __global__ void __launch_bounds__(64) k_tp2_ll128_allgather(
     float ps = 1.0f;
     if (!tp2_wait_flag_sys(peer_flag, seq, IS_HOST_RING, ps, timeout_ns)) {
       sm_timed_out = 1;
-      if (d_timeout_flag) *d_timeout_flag = 1u;
+      tp2_latch_timeout(d_timeout_flag);
     }
     sm_peer_scale = ps;
   }
@@ -596,8 +626,10 @@ static __global__ void __launch_bounds__(64) k_tp2_ll128_allgather(
     const float2 p1 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
     const float2 p2 = __half22float2(*reinterpret_cast<const __half2*>(&raw.z));
     const float2 p3 = __half22float2(*reinterpret_cast<const __half2*>(&raw.w));
-    peer_dst[0] = make_float4(p0.x * pscale, p0.y * pscale, p1.x * pscale, p1.y * pscale);
-    peer_dst[1] = make_float4(p2.x * pscale, p2.y * pscale, p3.x * pscale, p3.y * pscale);
+    peer_dst[0] = make_float4(__fmul_rn(p0.x, pscale), __fmul_rn(p0.y, pscale),
+                              __fmul_rn(p1.x, pscale), __fmul_rn(p1.y, pscale));
+    peer_dst[1] = make_float4(__fmul_rn(p2.x, pscale), __fmul_rn(p2.y, pscale),
+                              __fmul_rn(p3.x, pscale), __fmul_rn(p3.y, pscale));
   } else {
     const uint4* rd_u4 = reinterpret_cast<const uint4*>(rd_slice);
     const int64_t u4_base = elem0 >> 2;
@@ -660,13 +692,15 @@ static __global__ void __launch_bounds__(256) k_tp2_add_row_scaled_f16_sym(
     const float* __restrict__ peer_scales,
     int R,
     int D,
-    float* __restrict__ dst_f32) {
+    float* __restrict__ dst_f32,
+    const uint32_t* __restrict__ d_timeout_flag = nullptr) {
+  if (d_timeout_flag && tp2_ld_u32_cv(d_timeout_flag) != 0u) return;
   const int64_t total = static_cast<int64_t>(R) * D;
   const int64_t idx = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
   if (idx < total) {
     const int r = static_cast<int>(idx / D);
-    dst_f32[idx] = __half2float(my_f16[idx]) * my_scales[r] +
-                   __half2float(peer_f16[idx]) * peer_scales[r];
+    dst_f32[idx] = tp2_sym_scaled_add(__half2float(my_f16[idx]), my_scales[r],
+                                      __half2float(peer_f16[idx]), peer_scales[r]);
   }
 }
 
@@ -678,15 +712,17 @@ static __global__ void __launch_bounds__(256) k_tp2_unpack_allgather_row_scaled_
     const float* __restrict__ r1_scales,
     int R,
     int d_local,
-    float* __restrict__ dst_full) {
+    float* __restrict__ dst_full,
+    const uint32_t* __restrict__ d_timeout_flag = nullptr) {
+  if (d_timeout_flag && tp2_ld_u32_cv(d_timeout_flag) != 0u) return;
   const int64_t total = static_cast<int64_t>(R) * d_local;
   const int64_t idx = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
   if (idx < total) {
     const int r = static_cast<int>(idx / d_local);
     const int c = static_cast<int>(idx - static_cast<int64_t>(r) * d_local);
     const int64_t d_full = static_cast<int64_t>(d_local) * 2;
-    dst_full[static_cast<int64_t>(r) * d_full + c] = __half2float(r0_f16[idx]) * r0_scales[r];
-    dst_full[static_cast<int64_t>(r) * d_full + d_local + c] = __half2float(r1_f16[idx]) * r1_scales[r];
+    dst_full[static_cast<int64_t>(r) * d_full + c] = __fmul_rn(__half2float(r0_f16[idx]), r0_scales[r]);
+    dst_full[static_cast<int64_t>(r) * d_full + d_local + c] = __fmul_rn(__half2float(r1_f16[idx]), r1_scales[r]);
   }
 }
 
@@ -695,7 +731,9 @@ static __global__ void __launch_bounds__(256) k_tp2_add_f32(
     const float* __restrict__ a,
     const float* __restrict__ b,
     int64_t n,
-    float* __restrict__ dst) {
+    float* __restrict__ dst,
+    const uint32_t* __restrict__ d_timeout_flag = nullptr) {
+  if (d_timeout_flag && tp2_ld_u32_cv(d_timeout_flag) != 0u) return;
   const int64_t idx = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
   if (idx < n) dst[idx] = a[idx] + b[idx];
 }
@@ -705,7 +743,9 @@ static __global__ void __launch_bounds__(256) k_tp2_unpack_allgather_f32(
     const float* __restrict__ r1,
     int R,
     int d_local,
-    float* __restrict__ dst_full) {
+    float* __restrict__ dst_full,
+    const uint32_t* __restrict__ d_timeout_flag = nullptr) {
+  if (d_timeout_flag && tp2_ld_u32_cv(d_timeout_flag) != 0u) return;
   const int64_t total = static_cast<int64_t>(R) * d_local;
   const int64_t idx = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
   if (idx < total) {
@@ -899,6 +939,10 @@ static __global__ void __launch_bounds__(256) k_tp2_bounded_allreduce_f16(
   __shared__ int sm_timed_out;
 
   const int tid = static_cast<int>(threadIdx.x);
+  if (tid == 0) sm_timed_out = (d_timeout_flag && tp2_ld_u32_cv(d_timeout_flag) != 0u) ? 1 : 0;
+  __syncthreads();
+  if (sm_timed_out) return;
+
   const int b = static_cast<int>(blockIdx.x);
   const int g = static_cast<int>(gridDim.x);
   const int64_t n8 = n >> 3;
@@ -975,7 +1019,7 @@ static __global__ void __launch_bounds__(256) k_tp2_bounded_allreduce_f16(
     if (!tp2_wait_seq_fast<IS_HOST_RING>(&peer_flag->seq, seq, timeout_ns)) {
       sm_timed_out = 1;
       sm_peer_scale = 1.0f;
-      if (d_timeout_flag) *d_timeout_flag = 1u;
+      tp2_latch_timeout(d_timeout_flag);
     } else {
       sm_peer_scale = tp2_ld_f32_cv(&peer_flag->scale);
     }
@@ -1001,14 +1045,14 @@ static __global__ void __launch_bounds__(256) k_tp2_bounded_allreduce_f16(
     const float2 q2 = __half22float2(__floats2half2_rn(a1.x * inv_scale, a1.y * inv_scale));
     const float2 q3 = __half22float2(__floats2half2_rn(a1.z * inv_scale, a1.w * inv_scale));
 
-    const float o0 = q0.x * my_scale + p0.x * pscale;
-    const float o1 = q0.y * my_scale + p0.y * pscale;
-    const float o2 = q1.x * my_scale + p1.x * pscale;
-    const float o3 = q1.y * my_scale + p1.y * pscale;
-    const float o4 = q2.x * my_scale + p2.x * pscale;
-    const float o5 = q2.y * my_scale + p2.y * pscale;
-    const float o6 = q3.x * my_scale + p3.x * pscale;
-    const float o7 = q3.y * my_scale + p3.y * pscale;
+    const float o0 = tp2_sym_scaled_add(q0.x, my_scale, p0.x, pscale);
+    const float o1 = tp2_sym_scaled_add(q0.y, my_scale, p0.y, pscale);
+    const float o2 = tp2_sym_scaled_add(q1.x, my_scale, p1.x, pscale);
+    const float o3 = tp2_sym_scaled_add(q1.y, my_scale, p1.y, pscale);
+    const float o4 = tp2_sym_scaled_add(q2.x, my_scale, p2.x, pscale);
+    const float o5 = tp2_sym_scaled_add(q2.y, my_scale, p2.y, pscale);
+    const float o6 = tp2_sym_scaled_add(q3.x, my_scale, p3.x, pscale);
+    const float o7 = tp2_sym_scaled_add(q3.y, my_scale, p3.y, pscale);
 
     float4* d4 = reinterpret_cast<float4*>(dst_buf + e0);
     if constexpr (ADD_TO_DST) {
@@ -1030,8 +1074,8 @@ static __global__ void __launch_bounds__(256) k_tp2_bounded_allreduce_f16(
     const float pv[8] = {p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y};
     for (int j = 0; j < tail; ++j) {
       const int64_t idx = (n8 << 3) + j;
-      const float sv = __half2float(__float2half_rn(src_buf[idx] * inv_scale)) * my_scale;
-      const float o = sv + pv[j] * pscale;
+      const float sv = __half2float(__float2half_rn(src_buf[idx] * inv_scale));
+      const float o = tp2_sym_scaled_add(sv, my_scale, pv[j], pscale);
       if constexpr (ADD_TO_DST) dst_buf[idx] += o;
       else dst_buf[idx] = o;
     }
@@ -1055,6 +1099,10 @@ static __global__ void __launch_bounds__(256) k_tp2_bounded_allreduce_f32(
   __shared__ int sm_timed_out;
 
   const int tid = static_cast<int>(threadIdx.x);
+  if (tid == 0) sm_timed_out = (d_timeout_flag && tp2_ld_u32_cv(d_timeout_flag) != 0u) ? 1 : 0;
+  __syncthreads();
+  if (sm_timed_out) return;
+
   const int b = static_cast<int>(blockIdx.x);
   const int g = static_cast<int>(gridDim.x);
   const int64_t n8 = n >> 3;
@@ -1112,7 +1160,7 @@ static __global__ void __launch_bounds__(256) k_tp2_bounded_allreduce_f32(
     const Ll128Flag* peer_flag = reinterpret_cast<const Ll128Flag*>(rd_slice + flag_byte_off) + b;
     if (!tp2_wait_seq_fast<IS_HOST_RING>(&peer_flag->seq, seq, timeout_ns)) {
       sm_timed_out = 1;
-      if (d_timeout_flag) *d_timeout_flag = 1u;
+      tp2_latch_timeout(d_timeout_flag);
     }
   }
   __syncthreads();
@@ -1182,6 +1230,10 @@ static __global__ void __launch_bounds__(256) k_tp2_bounded_allgather(
   __shared__ int sm_timed_out;
 
   const int tid = static_cast<int>(threadIdx.x);
+  if (tid == 0) sm_timed_out = (d_timeout_flag && tp2_ld_u32_cv(d_timeout_flag) != 0u) ? 1 : 0;
+  __syncthreads();
+  if (sm_timed_out) return;
+
   const int b = static_cast<int>(blockIdx.x);
   const int g = static_cast<int>(gridDim.x);
   const int64_t n_local = static_cast<int64_t>(M) * static_cast<int64_t>(d_local);
@@ -1255,7 +1307,7 @@ static __global__ void __launch_bounds__(256) k_tp2_bounded_allgather(
     if (!tp2_wait_seq_fast<IS_HOST_RING>(&peer_flag->seq, seq, timeout_ns)) {
       sm_timed_out = 1;
       sm_peer_scale = 1.0f;
-      if (d_timeout_flag) *d_timeout_flag = 1u;
+      tp2_latch_timeout(d_timeout_flag);
     } else {
       sm_peer_scale = tp2_ld_f32_cv(&peer_flag->scale);
     }
@@ -1281,16 +1333,20 @@ static __global__ void __launch_bounds__(256) k_tp2_bounded_allgather(
       const float2 q1 = __half22float2(__floats2half2_rn(a0.z * inv_scale, a0.w * inv_scale));
       const float2 q2 = __half22float2(__floats2half2_rn(a1.x * inv_scale, a1.y * inv_scale));
       const float2 q3 = __half22float2(__floats2half2_rn(a1.z * inv_scale, a1.w * inv_scale));
-      my_dst[0] = make_float4(q0.x * my_scale, q0.y * my_scale, q1.x * my_scale, q1.y * my_scale);
-      my_dst[1] = make_float4(q2.x * my_scale, q2.y * my_scale, q3.x * my_scale, q3.y * my_scale);
+      my_dst[0] = make_float4(__fmul_rn(q0.x, my_scale), __fmul_rn(q0.y, my_scale),
+                              __fmul_rn(q1.x, my_scale), __fmul_rn(q1.y, my_scale));
+      my_dst[1] = make_float4(__fmul_rn(q2.x, my_scale), __fmul_rn(q2.y, my_scale),
+                              __fmul_rn(q3.x, my_scale), __fmul_rn(q3.y, my_scale));
 
       const uint4 raw = tp2_ld_u4_cv(rd_u4 + i);
       const float2 p0 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
       const float2 p1 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
       const float2 p2 = __half22float2(*reinterpret_cast<const __half2*>(&raw.z));
       const float2 p3 = __half22float2(*reinterpret_cast<const __half2*>(&raw.w));
-      peer_dst[0] = make_float4(p0.x * pscale, p0.y * pscale, p1.x * pscale, p1.y * pscale);
-      peer_dst[1] = make_float4(p2.x * pscale, p2.y * pscale, p3.x * pscale, p3.y * pscale);
+      peer_dst[0] = make_float4(__fmul_rn(p0.x, pscale), __fmul_rn(p0.y, pscale),
+                                __fmul_rn(p1.x, pscale), __fmul_rn(p1.y, pscale));
+      peer_dst[1] = make_float4(__fmul_rn(p2.x, pscale), __fmul_rn(p2.y, pscale),
+                                __fmul_rn(p3.x, pscale), __fmul_rn(p3.y, pscale));
     } else {
       my_dst[0] = a0;
       my_dst[1] = a1;
@@ -1433,6 +1489,10 @@ static __global__ void __launch_bounds__(256) k_tp2_ll128_1cta_allreduce_f16(
   __shared__ int sm_timed_out;
 
   const int tid = static_cast<int>(threadIdx.x);
+  if (tid == 0) sm_timed_out = (d_timeout_flag && tp2_ld_u32_cv(d_timeout_flag) != 0u) ? 1 : 0;
+  __syncthreads();
+  if (sm_timed_out) return;
+
   const int64_t n8 = n >> 3;
   const int tail = static_cast<int>(n & 7);
 
@@ -1501,7 +1561,7 @@ static __global__ void __launch_bounds__(256) k_tp2_ll128_1cta_allreduce_f16(
     if (!tp2_wait_seq_fast(&peer_flag->seq, seq, timeout_ns)) {
       sm_timed_out = 1;
       sm_peer_scale = 1.0f;
-      if (d_timeout_flag) *d_timeout_flag = 1u;
+      tp2_latch_timeout(d_timeout_flag);
     } else {
       sm_peer_scale = tp2_ld_f32_cv(&peer_flag->scale);
     }
@@ -1528,14 +1588,14 @@ static __global__ void __launch_bounds__(256) k_tp2_ll128_1cta_allreduce_f16(
     const float2 q2 = __half22float2(__floats2half2_rn(b.x * inv_scale, b.y * inv_scale));
     const float2 q3 = __half22float2(__floats2half2_rn(b.z * inv_scale, b.w * inv_scale));
 
-    const float o0 = q0.x * my_scale + p0.x * pscale;
-    const float o1 = q0.y * my_scale + p0.y * pscale;
-    const float o2 = q1.x * my_scale + p1.x * pscale;
-    const float o3 = q1.y * my_scale + p1.y * pscale;
-    const float o4 = q2.x * my_scale + p2.x * pscale;
-    const float o5 = q2.y * my_scale + p2.y * pscale;
-    const float o6 = q3.x * my_scale + p3.x * pscale;
-    const float o7 = q3.y * my_scale + p3.y * pscale;
+    const float o0 = tp2_sym_scaled_add(q0.x, my_scale, p0.x, pscale);
+    const float o1 = tp2_sym_scaled_add(q0.y, my_scale, p0.y, pscale);
+    const float o2 = tp2_sym_scaled_add(q1.x, my_scale, p1.x, pscale);
+    const float o3 = tp2_sym_scaled_add(q1.y, my_scale, p1.y, pscale);
+    const float o4 = tp2_sym_scaled_add(q2.x, my_scale, p2.x, pscale);
+    const float o5 = tp2_sym_scaled_add(q2.y, my_scale, p2.y, pscale);
+    const float o6 = tp2_sym_scaled_add(q3.x, my_scale, p3.x, pscale);
+    const float o7 = tp2_sym_scaled_add(q3.y, my_scale, p3.y, pscale);
 
     float4* d4 = reinterpret_cast<float4*>(dst_buf + e0);
     if constexpr (ADD_TO_DST) {
@@ -1557,8 +1617,8 @@ static __global__ void __launch_bounds__(256) k_tp2_ll128_1cta_allreduce_f16(
     const float pv[8] = {p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y};
     for (int j = 0; j < tail; ++j) {
       const int64_t idx = (n8 << 3) + j;
-      const float sv = __half2float(__float2half_rn(src_buf[idx] * inv_scale)) * my_scale;
-      const float o = sv + pv[j] * pscale;
+      const float sv = __half2float(__float2half_rn(src_buf[idx] * inv_scale));
+      const float o = tp2_sym_scaled_add(sv, my_scale, pv[j], pscale);
       if constexpr (ADD_TO_DST) dst_buf[idx] += o;
       else dst_buf[idx] = o;
     }
@@ -1584,6 +1644,10 @@ static __global__ void __launch_bounds__(256) k_tp2_ll128_1cta_allgather_f16(
   __shared__ int sm_timed_out;
 
   const int tid = static_cast<int>(threadIdx.x);
+  if (tid == 0) sm_timed_out = (d_timeout_flag && tp2_ld_u32_cv(d_timeout_flag) != 0u) ? 1 : 0;
+  __syncthreads();
+  if (sm_timed_out) return;
+
   const int64_t n_local = static_cast<int64_t>(M) * static_cast<int64_t>(d_local);
   const int64_t n8 = n_local >> 3;
 
@@ -1634,7 +1698,7 @@ static __global__ void __launch_bounds__(256) k_tp2_ll128_1cta_allgather_f16(
     if (!tp2_wait_seq_fast(&peer_flag->seq, seq, timeout_ns)) {
       sm_timed_out = 1;
       sm_peer_scale = 1.0f;
-      if (d_timeout_flag) *d_timeout_flag = 1u;
+      tp2_latch_timeout(d_timeout_flag);
     } else {
       sm_peer_scale = tp2_ld_f32_cv(&peer_flag->scale);
     }
@@ -1659,8 +1723,10 @@ static __global__ void __launch_bounds__(256) k_tp2_ll128_1cta_allgather_f16(
     const float2 q2 = __half22float2(__floats2half2_rn(b.x * inv_scale, b.y * inv_scale));
     const float2 q3 = __half22float2(__floats2half2_rn(b.z * inv_scale, b.w * inv_scale));
     float4* my_dst = reinterpret_cast<float4*>(dst_full + r * d_full + static_cast<int64_t>(rank) * d_local + c);
-    my_dst[0] = make_float4(q0.x * my_scale, q0.y * my_scale, q1.x * my_scale, q1.y * my_scale);
-    my_dst[1] = make_float4(q2.x * my_scale, q2.y * my_scale, q3.x * my_scale, q3.y * my_scale);
+    my_dst[0] = make_float4(__fmul_rn(q0.x, my_scale), __fmul_rn(q0.y, my_scale),
+                            __fmul_rn(q1.x, my_scale), __fmul_rn(q1.y, my_scale));
+    my_dst[1] = make_float4(__fmul_rn(q2.x, my_scale), __fmul_rn(q2.y, my_scale),
+                            __fmul_rn(q3.x, my_scale), __fmul_rn(q3.y, my_scale));
 
     const uint4 raw = tp2_ld_u4_cv(rd_u4 + i);
     const float2 p0 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
@@ -1668,8 +1734,10 @@ static __global__ void __launch_bounds__(256) k_tp2_ll128_1cta_allgather_f16(
     const float2 p2 = __half22float2(*reinterpret_cast<const __half2*>(&raw.z));
     const float2 p3 = __half22float2(*reinterpret_cast<const __half2*>(&raw.w));
     float4* peer_dst = reinterpret_cast<float4*>(dst_full + r * d_full + static_cast<int64_t>(peer) * d_local + c);
-    peer_dst[0] = make_float4(p0.x * pscale, p0.y * pscale, p1.x * pscale, p1.y * pscale);
-    peer_dst[1] = make_float4(p2.x * pscale, p2.y * pscale, p3.x * pscale, p3.y * pscale);
+    peer_dst[0] = make_float4(__fmul_rn(p0.x, pscale), __fmul_rn(p0.y, pscale),
+                              __fmul_rn(p1.x, pscale), __fmul_rn(p1.y, pscale));
+    peer_dst[1] = make_float4(__fmul_rn(p2.x, pscale), __fmul_rn(p2.y, pscale),
+                              __fmul_rn(p3.x, pscale), __fmul_rn(p3.y, pscale));
   }
 }
 
@@ -1681,11 +1749,12 @@ static __global__ void __launch_bounds__(1) k_tp2_hostdma_sig_wait(
     int sync_id,
     uint32_t* __restrict__ d_timeout_flag,
     unsigned long long timeout_ns) {
+  if (d_timeout_flag && tp2_ld_u32_cv(d_timeout_flag) != 0u) return;
   const uint32_t seq = ((*d_epoch) << 10) | static_cast<uint32_t>(sync_id & 0x3FF);
   __threadfence_system();
   tp2_st_u32_rel_sys(&my_flag->seq, seq);
   if (!tp2_wait_seq_fast<true>(&peer_flag->seq, seq, timeout_ns)) {
-    if (d_timeout_flag) *d_timeout_flag = 1u;
+    tp2_latch_timeout(d_timeout_flag);
   }
 }
 
@@ -1697,18 +1766,21 @@ static __global__ void __launch_bounds__(1) k_tp2_p2p_dma_sig_wait(
     int sync_id,
     uint32_t* __restrict__ d_timeout_flag,
     unsigned long long timeout_ns) {
+  if (d_timeout_flag && tp2_ld_u32_cv(d_timeout_flag) != 0u) return;
   const uint32_t seq = ((*d_epoch) << 10) | static_cast<uint32_t>(sync_id & 0x3FF);
   __threadfence_system();
   tp2_st_u32_rel_sys(&peer_flag_dst->seq, seq);
   if (!tp2_wait_seq_fast<false>(&my_flag_src->seq, seq, timeout_ns)) {
-    if (d_timeout_flag) *d_timeout_flag = 1u;
+    tp2_latch_timeout(d_timeout_flag);
   }
 }
 
 static __global__ void __launch_bounds__(1) k_tp2_hostdma_sig_only(
     Ll128Flag* __restrict__ my_flag,
     const uint32_t* __restrict__ d_epoch,
-    int sync_id) {
+    int sync_id,
+    const uint32_t* __restrict__ d_timeout_flag = nullptr) {
+  if (d_timeout_flag && tp2_ld_u32_cv(d_timeout_flag) != 0u) return;
   const uint32_t seq = ((*d_epoch) << 10) | static_cast<uint32_t>(sync_id & 0x3FF);
   __threadfence_system();
   tp2_st_u32_rel_sys(&my_flag->seq, seq);
@@ -1720,9 +1792,10 @@ static __global__ void __launch_bounds__(1) k_tp2_hostdma_wait_only(
     int sync_id,
     uint32_t* __restrict__ d_timeout_flag,
     unsigned long long timeout_ns) {
+  if (d_timeout_flag && tp2_ld_u32_cv(d_timeout_flag) != 0u) return;
   const uint32_t seq = ((*d_epoch) << 10) | static_cast<uint32_t>(sync_id & 0x3FF);
-  if (!tp2_wait_seq_fast(&peer_flag->seq, seq, timeout_ns)) {
-    if (d_timeout_flag) *d_timeout_flag = 1u;
+  if (!tp2_wait_seq_fast<true>(&peer_flag->seq, seq, timeout_ns)) {
+    tp2_latch_timeout(d_timeout_flag);
   }
 }
 
@@ -1776,7 +1849,9 @@ static __global__ void __launch_bounds__(256) k_tp2_add_row_scaled_f16_vec(
     const float* __restrict__ peer_scales,
     int R,
     int D,
-    float* __restrict__ dst_f32) {
+    float* __restrict__ dst_f32,
+    const uint32_t* __restrict__ d_timeout_flag = nullptr) {
+  if (d_timeout_flag && tp2_ld_u32_cv(d_timeout_flag) != 0u) return;
   const int64_t d8 = D >> 3;
   const int64_t total8 = static_cast<int64_t>(R) * d8;
   const int64_t i8 = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
@@ -1796,14 +1871,14 @@ static __global__ void __launch_bounds__(256) k_tp2_add_row_scaled_f16_vec(
   const float2 p2 = __half22float2(*reinterpret_cast<const __half2*>(&pb.z));
   const float2 p3 = __half22float2(*reinterpret_cast<const __half2*>(&pb.w));
 
-  const float o0 = m0.x * ms + p0.x * ps;
-  const float o1 = m0.y * ms + p0.y * ps;
-  const float o2 = m1.x * ms + p1.x * ps;
-  const float o3 = m1.y * ms + p1.y * ps;
-  const float o4 = m2.x * ms + p2.x * ps;
-  const float o5 = m2.y * ms + p2.y * ps;
-  const float o6 = m3.x * ms + p3.x * ps;
-  const float o7 = m3.y * ms + p3.y * ps;
+  const float o0 = tp2_sym_scaled_add(m0.x, ms, p0.x, ps);
+  const float o1 = tp2_sym_scaled_add(m0.y, ms, p0.y, ps);
+  const float o2 = tp2_sym_scaled_add(m1.x, ms, p1.x, ps);
+  const float o3 = tp2_sym_scaled_add(m1.y, ms, p1.y, ps);
+  const float o4 = tp2_sym_scaled_add(m2.x, ms, p2.x, ps);
+  const float o5 = tp2_sym_scaled_add(m2.y, ms, p2.y, ps);
+  const float o6 = tp2_sym_scaled_add(m3.x, ms, p3.x, ps);
+  const float o7 = tp2_sym_scaled_add(m3.y, ms, p3.y, ps);
 
   float4* d4 = reinterpret_cast<float4*>(dst_f32 + (i8 << 3));
   if constexpr (ADD_TO_DST) {
@@ -1824,7 +1899,9 @@ static __global__ void __launch_bounds__(256) k_tp2_unpack_allgather_row_scaled_
     const float* __restrict__ r1_scales,
     int R,
     int d_local,
-    float* __restrict__ dst_full) {
+    float* __restrict__ dst_full,
+    const uint32_t* __restrict__ d_timeout_flag = nullptr) {
+  if (d_timeout_flag && tp2_ld_u32_cv(d_timeout_flag) != 0u) return;
   const int64_t d8 = d_local >> 3;
   const int64_t total8 = static_cast<int64_t>(R) * d8;
   const int64_t i8 = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
@@ -1841,8 +1918,8 @@ static __global__ void __launch_bounds__(256) k_tp2_unpack_allgather_row_scaled_
   const float2 m2 = __half22float2(*reinterpret_cast<const __half2*>(&a0.z));
   const float2 m3 = __half22float2(*reinterpret_cast<const __half2*>(&a0.w));
   float4* d0 = reinterpret_cast<float4*>(dst_full + r * d_full + c);
-  d0[0] = make_float4(m0.x * s0, m0.y * s0, m1.x * s0, m1.y * s0);
-  d0[1] = make_float4(m2.x * s0, m2.y * s0, m3.x * s0, m3.y * s0);
+  d0[0] = make_float4(__fmul_rn(m0.x, s0), __fmul_rn(m0.y, s0), __fmul_rn(m1.x, s0), __fmul_rn(m1.y, s0));
+  d0[1] = make_float4(__fmul_rn(m2.x, s0), __fmul_rn(m2.y, s0), __fmul_rn(m3.x, s0), __fmul_rn(m3.y, s0));
 
   const uint4 a1 = reinterpret_cast<const uint4*>(r1_f16)[i8];
   const float2 p0 = __half22float2(*reinterpret_cast<const __half2*>(&a1.x));
@@ -1850,8 +1927,8 @@ static __global__ void __launch_bounds__(256) k_tp2_unpack_allgather_row_scaled_
   const float2 p2 = __half22float2(*reinterpret_cast<const __half2*>(&a1.z));
   const float2 p3 = __half22float2(*reinterpret_cast<const __half2*>(&a1.w));
   float4* d1 = reinterpret_cast<float4*>(dst_full + r * d_full + d_local + c);
-  d1[0] = make_float4(p0.x * s1, p0.y * s1, p1.x * s1, p1.y * s1);
-  d1[1] = make_float4(p2.x * s1, p2.y * s1, p3.x * s1, p3.y * s1);
+  d1[0] = make_float4(__fmul_rn(p0.x, s1), __fmul_rn(p0.y, s1), __fmul_rn(p1.x, s1), __fmul_rn(p1.y, s1));
+  d1[1] = make_float4(__fmul_rn(p2.x, s1), __fmul_rn(p2.y, s1), __fmul_rn(p3.x, s1), __fmul_rn(p3.y, s1));
 }
 
 // Optional Per-128-Elem Block-Scaled INT8 Wire Pack / Add / AllGather Unpack (`1.031 B/elem`, 1.94x less PCIe traffic!).
@@ -1894,7 +1971,9 @@ static __global__ void __launch_bounds__(256) k_tp2_add_blk128_i8_sym(
     const int8_t* __restrict__ peer_i8,
     const float* __restrict__ peer_scales,
     int64_t n,
-    float* __restrict__ dst_f32) {
+    float* __restrict__ dst_f32,
+    const uint32_t* __restrict__ d_timeout_flag = nullptr) {
+  if (d_timeout_flag && tp2_ld_u32_cv(d_timeout_flag) != 0u) return;
   const int64_t n4 = n >> 2;
   const int64_t i4 = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
   if (i4 >= n4) return;
@@ -1906,10 +1985,10 @@ static __global__ void __launch_bounds__(256) k_tp2_add_blk128_i8_sym(
   const int8_t* mq = reinterpret_cast<const int8_t*>(&mw);
   const int8_t* pq = reinterpret_cast<const int8_t*>(&pw);
 
-  const float o0 = static_cast<float>(mq[0]) * ms + static_cast<float>(pq[0]) * ps;
-  const float o1 = static_cast<float>(mq[1]) * ms + static_cast<float>(pq[1]) * ps;
-  const float o2 = static_cast<float>(mq[2]) * ms + static_cast<float>(pq[2]) * ps;
-  const float o3 = static_cast<float>(mq[3]) * ms + static_cast<float>(pq[3]) * ps;
+  const float o0 = tp2_sym_scaled_add(static_cast<float>(mq[0]), ms, static_cast<float>(pq[0]), ps);
+  const float o1 = tp2_sym_scaled_add(static_cast<float>(mq[1]), ms, static_cast<float>(pq[1]), ps);
+  const float o2 = tp2_sym_scaled_add(static_cast<float>(mq[2]), ms, static_cast<float>(pq[2]), ps);
+  const float o3 = tp2_sym_scaled_add(static_cast<float>(mq[3]), ms, static_cast<float>(pq[3]), ps);
 
   float4* d4 = reinterpret_cast<float4*>(dst_f32 + (i4 << 2));
   if constexpr (ADD_TO_DST) {
@@ -1927,7 +2006,9 @@ static __global__ void __launch_bounds__(256) k_tp2_unpack_allgather_blk128_i8(
     const float* __restrict__ r1_scales,
     int R,
     int d_local,
-    float* __restrict__ dst_full) {
+    float* __restrict__ dst_full,
+    const uint32_t* __restrict__ d_timeout_flag = nullptr) {
+  if (d_timeout_flag && tp2_ld_u32_cv(d_timeout_flag) != 0u) return;
   const int64_t d4 = d_local >> 2;
   const int64_t total4 = static_cast<int64_t>(R) * d4;
   const int64_t i4 = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
@@ -1944,11 +2025,11 @@ static __global__ void __launch_bounds__(256) k_tp2_unpack_allgather_blk128_i8(
   const int8_t* q0 = reinterpret_cast<const int8_t*>(&w0);
   const int8_t* q1 = reinterpret_cast<const int8_t*>(&w1);
   *reinterpret_cast<float4*>(dst_full + r * d_full + c) = make_float4(
-      static_cast<float>(q0[0]) * s0, static_cast<float>(q0[1]) * s0,
-      static_cast<float>(q0[2]) * s0, static_cast<float>(q0[3]) * s0);
+      __fmul_rn(static_cast<float>(q0[0]), s0), __fmul_rn(static_cast<float>(q0[1]), s0),
+      __fmul_rn(static_cast<float>(q0[2]), s0), __fmul_rn(static_cast<float>(q0[3]), s0));
   *reinterpret_cast<float4*>(dst_full + r * d_full + d_local + c) = make_float4(
-      static_cast<float>(q1[0]) * s1, static_cast<float>(q1[1]) * s1,
-      static_cast<float>(q1[2]) * s1, static_cast<float>(q1[3]) * s1);
+      __fmul_rn(static_cast<float>(q1[0]), s1), __fmul_rn(static_cast<float>(q1[1]), s1),
+      __fmul_rn(static_cast<float>(q1[2]), s1), __fmul_rn(static_cast<float>(q1[3]), s1));
 }
 
 }  // namespace axd::kern::tp2

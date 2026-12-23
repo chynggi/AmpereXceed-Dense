@@ -444,7 +444,7 @@ On Non-P2P `2× RTX 3090`, **`TP=2 Host-DMA (replicated+AG1)` beats `PP=2` by `+
 
 ### 3. Multi-Request Continuous Batching (`TP=2` vs `PP=2` Pure AR `C=1..32` & `DP=2 DFlash-2` `C=1..16`)
 
-Measured on verified `350 W` `2× RTX 3090` with `axd bench-serve --devices 0,1 --ctx 4096 --reps 3 --verify-parity` (Pure AR: `--max-slots 32 --max-tokens 128`; `DP=2 DFlash-2`: `--max-slots 16 --max-tokens 256`, `13.3–13.6 GiB/GPU` free):
+Measured on verified `350 W` `2× RTX 3090` with `axd bench-serve --devices 0,1 --ctx 4096 --reps 3 --verify-parity` (Pure AR: `--max-slots 32 --concurrency 1,4,8,16,32 --max-tokens 128`; `DP=2 DFlash-2`: `--max-slots 16 --concurrency 1,4,8,16 --max-tokens 256`, `13.3–13.6 GiB/GPU` free):
 
 | Workload (`sparkDash`) | Concurrency | Same-Machine **`PP=2`** AR (`T=0.0`, E2E / Dec) | **`2× 3090` `TP=2` Pure AR (`T=0.0`, E2E / Dec)** | `TP` vs `PP` AR | **`2× 3090` `DP=2 DFlash-2` (`T=0.0`, E2E / Dec)** | `E[τ]` (`T=0.0`) | **`2× 3090` `DP=2 DFlash-2` (`T=0.7`, E2E / Dec)** | Lossless / Parity |
 | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |

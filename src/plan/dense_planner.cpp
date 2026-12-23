@@ -362,12 +362,17 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
 
   if (use_tp2) {
     p.tp_world = 2;
-    p.tp_nvlink = opts.tp_nvlink;
-    p.tp_p2p = opts.tp_p2p || opts.tp_nvlink;
-    if (opts.tp_link_mode == TpLinkMode::Host) p.tp_link_label = "PCIe-Host-DMA";
-    else if (opts.tp_nvlink) p.tp_link_label = "NVLink-P2P";
-    else if (opts.tp_p2p || opts.tp_link_mode == TpLinkMode::P2P) p.tp_link_label = "PCIe-P2P";
-    else p.tp_link_label = "TP2-Auto";
+    if (opts.tp_link_mode == TpLinkMode::Host) {
+      p.tp_nvlink = false;
+      p.tp_p2p = false;
+      p.tp_link_label = "PCIe-Host-DMA";
+    } else {
+      p.tp_nvlink = opts.tp_nvlink;
+      p.tp_p2p = opts.tp_p2p || opts.tp_nvlink;
+      if (opts.tp_nvlink) p.tp_link_label = "NVLink-P2P";
+      else if (opts.tp_p2p || opts.tp_link_mode == TpLinkMode::P2P) p.tp_link_label = "PCIe-P2P";
+      else p.tp_link_label = "TP2-Auto";
+    }
     if (opts.device_vram_free_bytes.size() >= 2) {
       uint64_t min_avail = UINT64_MAX;
       for (size_t g = 0; g < 2; ++g) {

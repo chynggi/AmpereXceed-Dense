@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 
 #include "core/error.h"
@@ -527,6 +528,32 @@ inline int fitq1_device_max_optin_smem() {
   return v;
 }
 
+inline int fitq1_device_cc_major() {
+  static std::array<int, 16> cached{};
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return 8;
+  int v = cached[static_cast<size_t>(dev)];
+  if (v <= 0) {
+    int maj = 0;
+    if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess || maj <= 0) {
+      maj = 8;
+    }
+    v = maj;
+    cached[static_cast<size_t>(dev)] = v;
+  }
+  return v;
+}
+
+inline bool fitq1_stream_is_capturing(cudaStream_t s) {
+  cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+  const cudaError_t err = cudaStreamIsCapturing(s, &cap_st);
+  if (err != cudaSuccess) {
+    (void)cudaGetLastError();
+    return true;
+  }
+  return cap_st != cudaStreamCaptureStatusNone;
+}
+
 struct Fitq1SplitKScratch {
   static constexpr int kMaxSplits = 4;
   static constexpr int kMaxR = 32;
@@ -540,51 +567,7 @@ struct Fitq1SplitKScratch {
   size_t ws_elems = 0;
 };
 
-inline Fitq1SplitKScratch get_fitq1_splitk_scratch(cudaStream_t s = nullptr) {
-  static std::mutex mu;
-  static std::array<Fitq1SplitKScratch, 16> pool{};
-  int dev = 0;
-  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return {};
-  std::lock_guard<std::mutex> lk(mu);
-  auto& sc = pool[static_cast<size_t>(dev)];
-  if (!sc.d_ws) {
-    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-    if (s != nullptr && cudaStreamIsCapturing(s, &cap_st) == cudaSuccess &&
-        cap_st != cudaStreamCaptureStatusNone) {
-      return {};
-    }
-    const size_t cnt_b = static_cast<size_t>(Fitq1SplitKScratch::kMaxCnt) * sizeof(unsigned int);
-    size_t free_b = 0, total_b = 0;
-    const bool has_large_headroom =
-        (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) &&
-        (free_b > Fitq1SplitKScratch::kPrefillWsElems * sizeof(int32_t) + (1536ull << 20));
-    size_t want_elems = has_large_headroom ? Fitq1SplitKScratch::kPrefillWsElems : Fitq1SplitKScratch::kHighBatchWsElems;
-    if (cudaMalloc(&sc.d_ws, want_elems * sizeof(int32_t)) != cudaSuccess) {
-      (void)cudaGetLastError();
-      want_elems = Fitq1SplitKScratch::kHighBatchWsElems;
-      if (!has_large_headroom || cudaMalloc(&sc.d_ws, want_elems * sizeof(int32_t)) != cudaSuccess) {
-        (void)cudaGetLastError();
-        want_elems = Fitq1SplitKScratch::kBaseWsElems;
-        if (cudaMalloc(&sc.d_ws, want_elems * sizeof(int32_t)) != cudaSuccess) {
-          (void)cudaGetLastError();
-          sc.d_ws = nullptr;
-          return {};
-        }
-      }
-    }
-    if (cudaMalloc(&sc.d_cnt, cnt_b) != cudaSuccess) {
-      (void)cudaGetLastError();
-      (void)cudaFree(sc.d_ws);
-      sc.d_ws = nullptr;
-      return {};
-    }
-    (void)cudaMemset(sc.d_cnt, 0, cnt_b);
-    sc.ws_elems = want_elems;
-  }
-  return sc;
-}
-
-// Per-device CUDA-Graph-safe scratch for Ampere sm_80/sm_86 INT4 Tensor Core (`mma.m16n8k64.s4.s4`) prefill.
+// Per-(device, stream) CUDA-Graph-safe scratch for Ampere sm_80/sm_86 INT4 Tensor Core (`mma.m16n8k64.s4.s4`) prefill.
 // Stores per-row ACIQ-clipped packed s4 activations (`x_s4[R, K/2]`), row scales (`x_rscale[R]`), and
 // row sums (`x_rsum[R]`, used only for exact zero-bias compensation on SyAv t2/t2p5/t3).
 struct Fitq1Imma4Scratch {
@@ -595,53 +578,145 @@ struct Fitq1Imma4Scratch {
   size_t cap_rows = 0;
 };
 
-inline int fitq1_imma4_env_mode() {
-  static int cached = -1;
-  if (cached < 0) {
-    const char* env = std::getenv("AXD_IMMA4_MODE");
-    if (env && env[0] != '\0') {
-      cached = std::atoi(env);
-    } else {
-      cached = 2;  // Default FFN + Attention prefill on Ampere sm_80/sm_86!
-    }
+struct Fitq1StreamScratchKey {
+  int dev = 0;
+  uintptr_t stream = 0;
+  bool operator==(const Fitq1StreamScratchKey& o) const noexcept {
+    return dev == o.dev && stream == o.stream;
   }
+};
+
+struct Fitq1StreamScratchKeyHash {
+  size_t operator()(const Fitq1StreamScratchKey& k) const noexcept {
+    return std::hash<uintptr_t>{}(k.stream) ^ (static_cast<size_t>(k.dev) * 0x9e3779b97f4a7c15ull);
+  }
+};
+
+struct Fitq1StreamScratchEntry {
+  Fitq1SplitKScratch sk{};
+  Fitq1Imma4Scratch im4{};
+  bool pinned = false;
+  bool used_in_capture = false;
+};
+
+struct Fitq1StreamScratchRegistry {
+  std::mutex mu;
+  std::unordered_map<Fitq1StreamScratchKey, Fitq1StreamScratchEntry, Fitq1StreamScratchKeyHash> map;
+};
+
+inline Fitq1StreamScratchRegistry& fitq1_scratch_registry() {
+  static Fitq1StreamScratchRegistry reg;
+  return reg;
+}
+
+inline thread_local Fitq1DispatchDiag g_fitq1_last_dispatch{};
+
+inline int fitq1_imma4_env_mode() {
+  static const int cached = []() {
+    const char* env = std::getenv("AXD_IMMA4_MODE");
+    if (env && env[0] != '\0') return std::atoi(env);
+    return 2;  // Default FFN + Attention prefill on Ampere sm_80/sm_86!
+  }();
   return cached;
 }
 
 inline float fitq1_imma4_clip_sigma() {
-  static float cached = -1.0f;
-  if (cached < 0.0f) {
+  static const float cached = []() {
     const char* env = std::getenv("AXD_IMMA4_CLIP");
     if (env && env[0] != '\0') {
       const float v = std::strtof(env, nullptr);
-      cached = (v > 0.0f) ? v : 100.0f;
-    } else {
-      cached = 3.0f;  // ACIQ-near-optimal Gaussian 4-bit clip (~20.0 dB SQNR, zero clip on uniform!)
+      return (v > 0.0f) ? v : 100.0f;
     }
-  }
+    return 3.0f;  // ACIQ-near-optimal Gaussian 4-bit clip (~20.0 dB SQNR, zero clip on uniform!)
+  }();
   return cached;
 }
 
-inline Fitq1Imma4Scratch get_fitq1_imma4_scratch(int R, int K, cudaStream_t s = nullptr) {
-  static std::mutex mu;
-  static std::array<Fitq1Imma4Scratch, 16> pool{};
-  int dev = 0;
-  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return {};
-  const size_t need_s4 = static_cast<size_t>(R) * static_cast<size_t>(K >> 1);
-  const size_t need_rows = static_cast<size_t>(R);
-  std::lock_guard<std::mutex> lk(mu);
-  auto& sc = pool[static_cast<size_t>(dev)];
-  if (sc.d_x_s4 && sc.cap_s4_bytes >= need_s4 && sc.cap_rows >= need_rows) {
-    return sc;
-  }
-  cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-  if (s != nullptr && cudaStreamIsCapturing(s, &cap_st) == cudaSuccess &&
-      cap_st != cudaStreamCaptureStatusNone) {
+inline Fitq1SplitKScratch alloc_fitq1_splitk_for_entry(Fitq1StreamScratchEntry& e, cudaStream_t s,
+                                                       bool large_splitk) {
+  if (e.sk.d_ws && e.sk.d_cnt) return e.sk;
+  const size_t cnt_b = static_cast<size_t>(Fitq1SplitKScratch::kMaxCnt) * sizeof(unsigned int);
+  size_t free_b = 0, total_b = 0;
+  const bool mem_ok = (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess);
+  if (!mem_ok) (void)cudaGetLastError();
+  const bool has_large_headroom =
+      large_splitk && mem_ok &&
+      (free_b > Fitq1SplitKScratch::kPrefillWsElems * sizeof(int32_t) + (1536ull << 20));
+  const bool has_high_headroom =
+      mem_ok && (free_b > Fitq1SplitKScratch::kHighBatchWsElems * sizeof(int32_t) + (512ull << 20));
+  if (!large_splitk && mem_ok &&
+      free_b <= Fitq1SplitKScratch::kBaseWsElems * sizeof(int32_t) + (96ull << 20)) {
     return {};
   }
-  if (sc.d_x_s4) {
-    if (s != nullptr) (void)cudaStreamSynchronize(s);
-    else (void)cudaDeviceSynchronize();
+  size_t want_elems = has_large_headroom
+                          ? Fitq1SplitKScratch::kPrefillWsElems
+                          : ((large_splitk && has_high_headroom) ? Fitq1SplitKScratch::kHighBatchWsElems
+                                                                 : Fitq1SplitKScratch::kBaseWsElems);
+  int32_t* new_ws = nullptr;
+  if (cudaMalloc(&new_ws, want_elems * sizeof(int32_t)) != cudaSuccess) {
+    (void)cudaGetLastError();
+    if (want_elems > Fitq1SplitKScratch::kHighBatchWsElems) {
+      want_elems = Fitq1SplitKScratch::kHighBatchWsElems;
+      if (cudaMalloc(&new_ws, want_elems * sizeof(int32_t)) != cudaSuccess) {
+        (void)cudaGetLastError();
+        new_ws = nullptr;
+      }
+    }
+    if (!new_ws) {
+      want_elems = Fitq1SplitKScratch::kBaseWsElems;
+      if (cudaMalloc(&new_ws, want_elems * sizeof(int32_t)) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return {};
+      }
+    }
+  }
+  unsigned int* new_cnt = nullptr;
+  if (cudaMalloc(&new_cnt, cnt_b) != cudaSuccess) {
+    (void)cudaGetLastError();
+    (void)cudaFree(new_ws);
+    return {};
+  }
+  if (cudaMemsetAsync(new_cnt, 0, cnt_b, s) != cudaSuccess) {
+    (void)cudaGetLastError();
+    (void)cudaFree(new_ws);
+    (void)cudaFree(new_cnt);
+    return {};
+  }
+  e.sk.d_ws = new_ws;
+  e.sk.d_cnt = new_cnt;
+  e.sk.ws_elems = want_elems;
+  return e.sk;
+}
+
+inline Fitq1SplitKScratch get_fitq1_splitk_scratch(cudaStream_t s = nullptr) {
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return {};
+  const bool capturing = fitq1_stream_is_capturing(s);
+  auto& reg = fitq1_scratch_registry();
+  std::lock_guard<std::mutex> lk(reg.mu);
+  const Fitq1StreamScratchKey key{dev, reinterpret_cast<uintptr_t>(s)};
+  auto it = reg.map.find(key);
+  if (it != reg.map.end() && it->second.sk.d_ws && it->second.sk.d_cnt) {
+    if (capturing) it->second.used_in_capture = true;
+    return it->second.sk;
+  }
+  if (capturing) return {};
+  if (it != reg.map.end() && (it->second.pinned || it->second.used_in_capture)) {
+    return {};
+  }
+  auto& entry = reg.map[key];
+  return alloc_fitq1_splitk_for_entry(entry, s, /*large_splitk=*/true);
+}
+
+inline Fitq1Imma4Scratch alloc_fitq1_imma4_for_entry(Fitq1StreamScratchEntry& e, int R, int K, cudaStream_t s) {
+  const size_t need_s4 = static_cast<size_t>(R) * static_cast<size_t>(K >> 1);
+  const size_t need_rows = static_cast<size_t>(R);
+  if (need_s4 == 0u || need_rows == 0u) return {};
+  if (e.im4.d_x_s4 && e.im4.cap_s4_bytes >= need_s4 && e.im4.cap_rows >= need_rows) {
+    return e.im4;
+  }
+  if (e.im4.d_x_s4) {
+    (void)cudaStreamSynchronize(s);
   }
   const size_t want_s4 = std::max<size_t>(need_s4, 10ull << 20);  // >= 10 MiB (covers R=512, K=32768!)
   const size_t want_rows = std::max<size_t>(need_rows, 2048ull);
@@ -673,15 +748,39 @@ inline Fitq1Imma4Scratch get_fitq1_imma4_scratch(int R, int K, cudaStream_t s = 
     (void)cudaFree(new_rs);
     return {};
   }
-  if (sc.d_x_s4) (void)cudaFree(sc.d_x_s4);
-  if (sc.d_x_rscale) (void)cudaFree(sc.d_x_rscale);
-  if (sc.d_x_rsum) (void)cudaFree(sc.d_x_rsum);
-  sc.d_x_s4 = new_s4;
-  sc.d_x_rscale = new_rs;
-  sc.d_x_rsum = new_rm;
-  sc.cap_s4_bytes = alloc_s4;
-  sc.cap_rows = alloc_rows;
-  return sc;
+  if (e.im4.d_x_s4) (void)cudaFree(e.im4.d_x_s4);
+  if (e.im4.d_x_rscale) (void)cudaFree(e.im4.d_x_rscale);
+  if (e.im4.d_x_rsum) (void)cudaFree(e.im4.d_x_rsum);
+  e.im4.d_x_s4 = new_s4;
+  e.im4.d_x_rscale = new_rs;
+  e.im4.d_x_rsum = new_rm;
+  e.im4.cap_s4_bytes = alloc_s4;
+  e.im4.cap_rows = alloc_rows;
+  return e.im4;
+}
+
+inline Fitq1Imma4Scratch get_fitq1_imma4_scratch(int R, int K, cudaStream_t s = nullptr) {
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return {};
+  const size_t need_s4 = static_cast<size_t>(R) * static_cast<size_t>(K >> 1);
+  const size_t need_rows = static_cast<size_t>(R);
+  if (need_s4 == 0u || need_rows == 0u) return {};
+  const bool capturing = fitq1_stream_is_capturing(s);
+  auto& reg = fitq1_scratch_registry();
+  std::lock_guard<std::mutex> lk(reg.mu);
+  const Fitq1StreamScratchKey key{dev, reinterpret_cast<uintptr_t>(s)};
+  auto it = reg.map.find(key);
+  if (it != reg.map.end() && it->second.im4.d_x_s4 &&
+      it->second.im4.cap_s4_bytes >= need_s4 && it->second.im4.cap_rows >= need_rows) {
+    if (capturing) it->second.used_in_capture = true;
+    return it->second.im4;
+  }
+  if (capturing) return {};
+  if (it != reg.map.end() && (it->second.pinned || it->second.used_in_capture)) {
+    return {};
+  }
+  auto& entry = reg.map[key];
+  return alloc_fitq1_imma4_for_entry(entry, R, K, s);
 }
 
 template <int CODE>
@@ -8688,9 +8787,49 @@ inline void fitq1_ensure_carveout_100(KernelFn fn, std::array<uint8_t, 16>& done
 
 // ---- Host Launchers ----
 
-void prealloc_m5_fitq1_imma4_scratch(int max_R, int max_K, cudaStream_t s) {
-  if (max_R <= 0 || max_K < 128 || fitq1_imma4_env_mode() <= 0) return;
-  (void)get_fitq1_imma4_scratch(max_R, max_K, s);
+int fitq1_imma4_mode_active() {
+  return fitq1_imma4_env_mode();
+}
+
+Fitq1DispatchDiag fitq1_last_packed_dispatch() {
+  return g_fitq1_last_dispatch;
+}
+
+void prealloc_m5_fitq1_imma4_scratch(int max_R, int max_K, cudaStream_t s,
+                                     bool alloc_imma4, bool large_splitk) {
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return;
+  if (fitq1_stream_is_capturing(s)) return;
+  auto& reg = fitq1_scratch_registry();
+  std::lock_guard<std::mutex> lk(reg.mu);
+  const Fitq1StreamScratchKey key{dev, reinterpret_cast<uintptr_t>(s)};
+  auto& entry = reg.map[key];
+  (void)alloc_fitq1_splitk_for_entry(entry, s, large_splitk);
+  if (alloc_imma4 && max_R > 0 && max_K >= 128 &&
+      fitq1_imma4_env_mode() > 0 && fitq1_device_cc_major() >= 8) {
+    (void)alloc_fitq1_imma4_for_entry(entry, max_R, max_K, s);
+  }
+  entry.pinned = true;
+}
+
+void release_m5_fitq1_scratch(cudaStream_t s) {
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return;
+  auto& reg = fitq1_scratch_registry();
+  Fitq1StreamScratchEntry entry{};
+  {
+    std::lock_guard<std::mutex> lk(reg.mu);
+    const Fitq1StreamScratchKey key{dev, reinterpret_cast<uintptr_t>(s)};
+    auto it = reg.map.find(key);
+    if (it == reg.map.end()) return;
+    entry = it->second;
+    reg.map.erase(it);
+  }
+  if (entry.im4.d_x_s4) (void)cudaFree(entry.im4.d_x_s4);
+  if (entry.im4.d_x_rscale) (void)cudaFree(entry.im4.d_x_rscale);
+  if (entry.im4.d_x_rsum) (void)cudaFree(entry.im4.d_x_rsum);
+  if (entry.sk.d_ws) (void)cudaFree(entry.sk.d_ws);
+  if (entry.sk.d_cnt) (void)cudaFree(entry.sk.d_cnt);
 }
 
 void launch_m5_fitq1_rot_a8(const float* x, const uint32_t* sign_in, int R, int K, int rot_in,
@@ -9047,7 +9186,8 @@ void launch_m5_fitq1_packed_linear_segs(uint8_t code, const uint32_t* streams, c
   const int m_blks128 = M >> 7;
   const int m_blks64 = M >> 6;
   const int imma4_mode = fitq1_imma4_env_mode();
-  const bool want_imma4 = (imma4_mode >= 3) || ((imma4_mode >= 1) && allow_imma4);
+  const bool want_imma4 = (fitq1_device_cc_major() >= 8) &&
+                          ((imma4_mode >= 3) || ((imma4_mode >= 1) && allow_imma4));
   Fitq1Imma4Scratch sc4{};
   // 64x256x128 is primary prefill beast for R>=129 (2x weight reuse, 4 FITQ tiles/warp, STACK:0);
   // cannot directly fuse `rot_out > 1` with `add_to_y == true` (handled via y_tmp in packed_linear or 128x128 fallback).
@@ -9157,6 +9297,12 @@ void launch_m5_fitq1_packed_linear_segs(uint8_t code, const uint32_t* streams, c
       }
     }
   }
+
+  g_fitq1_last_dispatch = Fitq1DispatchDiag{
+      use_imma4,
+      use_imma4_64x256 ? 64 : (use_imma4_128x128 ? 128 : 0),
+      use_imma4_64x256 ? 256 : (use_imma4_128x128 ? 128 : 0),
+      gz};
 
   if (use_imma4) {
     m5_fitq1_pack_i8_to_s4_row_kernel<<<static_cast<unsigned>(R), 256, 0, s>>>(
@@ -11019,142 +11165,292 @@ int run_fitq1_synthetic_kcheck(int dev) {
     VX_CK(cudaMemcpy(dsr, hsr.data(), hsr.size() * 2, cudaMemcpyHostToDevice));
     VX_CK(cudaMemcpy(dos, hos.data(), hos.size() * 4, cudaMemcpyHostToDevice));
 
-    for (uint8_t ci : {static_cast<uint8_t>(kCodeT2), static_cast<uint8_t>(kCodeT2P5), static_cast<uint8_t>(kCodeT3),
-                       static_cast<uint8_t>(kCodeT3P5), static_cast<uint8_t>(kCodeT4), static_cast<uint8_t>(kCodeT5),
-                       static_cast<uint8_t>(kCodeT6)}) {
-      const auto* cs = vx::fitq::code_spec(static_cast<vx::fitq::CodeType>(ci));
-      std::vector<uint32_t> hst(static_cast<size_t>((M4 / 16) * (K4 / 16) * cs->W));
-      for (auto& w : hst) w = next_u32(rng);
-      uint32_t* dst = nullptr;
-      VX_CK_ALLOC(cudaMalloc(&dst, hst.size() * 4));
-      VX_CK(cudaMemcpy(dst, hst.data(), hst.size() * 4, cudaMemcpyHostToDevice));
+    const bool imma4_enabled = (fitq1_imma4_env_mode() >= 1) && (fitq1_device_cc_major() >= 8);
+    if (!imma4_enabled) {
+      std::printf("  [SKIP] fitq1 IMMA4 m16n8k64.s4 tests & microbench (AXD_IMMA4_MODE=%d, cc=%d.x)\n",
+                  fitq1_imma4_env_mode(), fitq1_device_cc_major());
+    } else {
+      for (uint8_t ci : {static_cast<uint8_t>(kCodeT2), static_cast<uint8_t>(kCodeT2P5), static_cast<uint8_t>(kCodeT3),
+                         static_cast<uint8_t>(kCodeT3P5), static_cast<uint8_t>(kCodeT4), static_cast<uint8_t>(kCodeT5),
+                         static_cast<uint8_t>(kCodeT6)}) {
+        const auto* cs = vx::fitq::code_spec(static_cast<vx::fitq::CodeType>(ci));
+        std::vector<uint32_t> hst(static_cast<size_t>((M4 / 16) * (K4 / 16) * cs->W));
+        for (auto& w : hst) w = next_u32(rng);
+        uint32_t* dst = nullptr;
+        VX_CK_ALLOC(cudaMalloc(&dst, hst.size() * 4));
+        VX_CK(cudaMemcpy(dst, hst.data(), hst.size() * 4, cudaMemcpyHostToDevice));
 
-      launch_m5_fitq1_packed_linear(ci, dst, dsr, dos, 0.02f, cs->c256, 128,
-                                    dxi, dxs, dxu, nullptr, R4, M4, K4, M4, false, false, /*det=*/true,
-                                    dy_i8, nullptr, nullptr, /*allow_imma4=*/false);
-      launch_m5_fitq1_packed_linear(ci, dst, dsr, dos, 0.02f, cs->c256, 128,
-                                    dxi, dxs, dxu, nullptr, R4, M4, K4, M4, false, false, /*det=*/false,
-                                    dy_i4, nullptr, nullptr, /*allow_imma4=*/true);
-      std::vector<float> h_init(static_cast<size_t>(R4) * M4, 0.25f);
-      VX_CK(cudaMemcpy(dy_i4_add, h_init.data(), h_init.size() * 4, cudaMemcpyHostToDevice));
-      launch_m5_fitq1_packed_linear(ci, dst, dsr, dos, 0.02f, cs->c256, 128,
-                                    dxi, dxs, dxu, nullptr, R4, M4, K4, M4, /*add=*/true, false, /*det=*/false,
-                                    dy_i4_add, nullptr, nullptr, /*allow_imma4=*/true);
-      VX_CK(cudaDeviceSynchronize());
+        launch_m5_fitq1_packed_linear(ci, dst, dsr, dos, 0.02f, cs->c256, 128,
+                                      dxi, dxs, dxu, nullptr, R4, M4, K4, M4, false, false, /*det=*/true,
+                                      dy_i8, nullptr, nullptr, /*allow_imma4=*/false);
+        launch_m5_fitq1_packed_linear(ci, dst, dsr, dos, 0.02f, cs->c256, 128,
+                                      dxi, dxs, dxu, nullptr, R4, M4, K4, M4, false, false, /*det=*/false,
+                                      dy_i4, nullptr, nullptr, /*allow_imma4=*/true);
+        const auto diag_i4 = fitq1_last_packed_dispatch();
+        std::vector<float> h_init(static_cast<size_t>(R4) * M4, 0.25f);
+        VX_CK(cudaMemcpy(dy_i4_add, h_init.data(), h_init.size() * 4, cudaMemcpyHostToDevice));
+        launch_m5_fitq1_packed_linear(ci, dst, dsr, dos, 0.02f, cs->c256, 128,
+                                      dxi, dxs, dxu, nullptr, R4, M4, K4, M4, /*add=*/true, false, /*det=*/false,
+                                      dy_i4_add, nullptr, nullptr, /*allow_imma4=*/true);
+        const auto diag_add = fitq1_last_packed_dispatch();
+        VX_CK(cudaDeviceSynchronize());
 
-      std::vector<float> h_i8(static_cast<size_t>(R4) * M4);
-      std::vector<float> h_i4(static_cast<size_t>(R4) * M4);
-      std::vector<float> h_i4a(static_cast<size_t>(R4) * M4);
-      VX_CK(cudaMemcpy(h_i8.data(), dy_i8, h_i8.size() * 4, cudaMemcpyDeviceToHost));
-      VX_CK(cudaMemcpy(h_i4.data(), dy_i4, h_i4.size() * 4, cudaMemcpyDeviceToHost));
-      VX_CK(cudaMemcpy(h_i4a.data(), dy_i4_add, h_i4a.size() * 4, cudaMemcpyDeviceToHost));
-      double dot = 0.0, n8 = 0.0, n4 = 0.0, max_add_err = 0.0;
-      for (size_t i = 0; i < h_i8.size(); ++i) {
-        dot += static_cast<double>(h_i8[i]) * static_cast<double>(h_i4[i]);
-        n8 += static_cast<double>(h_i8[i]) * static_cast<double>(h_i8[i]);
-        n4 += static_cast<double>(h_i4[i]) * static_cast<double>(h_i4[i]);
-        max_add_err = std::max(max_add_err, std::fabs(static_cast<double>(h_i4a[i]) - (static_cast<double>(h_i4[i]) + 0.25)));
-      }
-      const double cos_sim = (n8 > 0.0 && n4 > 0.0) ? (dot / std::sqrt(n8 * n4)) : 0.0;
-      const double rel_norm = (n8 > 0.0) ? std::sqrt(n4 / n8) : 0.0;
-      const bool ok4 = (cos_sim > 0.980) && (rel_norm > 0.95 && rel_norm < 1.05) && (max_add_err < 1e-4);
-      if (!ok4) ++fails;
-      std::printf("  fitq1 %-4s IMMA4 m16n8k64.s4 M=%d K=%d R=%d: cos=%.5f norm_r=%.4f add_err=%.1e [%s]\n",
-                  cs->name, M4, K4, R4, cos_sim, rel_norm, max_add_err, ok4 ? "PASS" : "FAIL");
-      cudaFree(dst);
-    }
-
-    // Real-silicon TOP/s head-to-head microbench: INT8 IMMA vs INT4 IMMA (64x256x128) on real Muse-Glimmer FFN shapes!
-    {
-      const int Kb_max = 19968, Mb_max = 19968, Rb_max = 512;
-      const auto* cs4 = vx::fitq::code_spec(vx::fitq::CodeType::T4);
-      uint32_t* d_wb = nullptr;
-      uint16_t* d_srb = nullptr;
-      uint32_t* d_osb = nullptr;
-      int8_t* d_xb = nullptr;
-      float *d_xsb = nullptr, *d_yb = nullptr;
-      int32_t* d_xub = nullptr;
-      const size_t w_bytes = static_cast<size_t>(Mb_max / 16) * (6656 / 16) * cs4->W * 4;
-      if (cudaMalloc(&d_wb, w_bytes) == cudaSuccess &&
-          cudaMalloc(&d_srb, static_cast<size_t>(Mb_max) * 2) == cudaSuccess &&
-          cudaMalloc(&d_osb, static_cast<size_t>(Mb_max / 32) * 4) == cudaSuccess &&
-          cudaMalloc(&d_xb, static_cast<size_t>(Rb_max) * Kb_max) == cudaSuccess &&
-          cudaMalloc(&d_xsb, static_cast<size_t>(Rb_max) * 4) == cudaSuccess &&
-          cudaMalloc(&d_xub, static_cast<size_t>(Rb_max) * 4) == cudaSuccess &&
-          cudaMalloc(&d_yb, static_cast<size_t>(Rb_max) * Mb_max * 4) == cudaSuccess) {
-        (void)cudaMemset(d_wb, 0x5A, w_bytes);
-        (void)cudaMemset(d_srb, 0x3C, static_cast<size_t>(Mb_max) * 2);
-        (void)cudaMemset(d_osb, 0xA5, static_cast<size_t>(Mb_max / 32) * 4);
-        (void)cudaMemset(d_xb, 0x15, static_cast<size_t>(Rb_max) * Kb_max);
-        (void)cudaMemset(d_xsb, 0x3C, static_cast<size_t>(Rb_max) * 4);
-        (void)cudaMemset(d_xub, 0, static_cast<size_t>(Rb_max) * 4);
-        cudaEvent_t ev0 = nullptr, ev1 = nullptr;
-        (void)cudaEventCreate(&ev0);
-        (void)cudaEventCreate(&ev1);
-        struct BenchCase { const char* name; uint8_t code; int M; int K; int R; int rot_out; };
-        const BenchCase cases[] = {
-            {"t4   GU  [19968x6656, R=512]", kCodeT4,   19968,  6656, 512,   1},
-            {"t4   GU  [19968x6656, R=256]", kCodeT4,   19968,  6656, 256,   1},
-            {"t3p5 GU  [19968x6656, R=512]", kCodeT3P5, 19968,  6656, 512,   1},
-            {"t4   DN  [ 6656x19968,R=512]", kCodeT4,    6656, 19968, 512, 128},
-        };
-        for (const auto& bc : cases) {
-          const auto* cs = vx::fitq::code_spec(static_cast<vx::fitq::CodeType>(bc.code));
-          const double ops = 2.0 * static_cast<double>(bc.M) * static_cast<double>(bc.K) * static_cast<double>(bc.R);
-          for (int w = 0; w < 2; ++w) {
-            launch_m5_fitq1_packed_linear(bc.code, d_wb, d_srb, d_osb, 0.02f, cs->c256, bc.rot_out,
-                                          d_xb, d_xsb, d_xub, nullptr, bc.R, bc.M, bc.K, bc.M, false, false, false,
-                                          d_yb, nullptr, nullptr, /*allow_imma4=*/false);
-          }
-          (void)cudaDeviceSynchronize();
-          (void)cudaEventRecord(ev0, nullptr);
-          constexpr int kIters = 10;
-          for (int it = 0; it < kIters; ++it) {
-            launch_m5_fitq1_packed_linear(bc.code, d_wb, d_srb, d_osb, 0.02f, cs->c256, bc.rot_out,
-                                          d_xb, d_xsb, d_xub, nullptr, bc.R, bc.M, bc.K, bc.M, false, false, false,
-                                          d_yb, nullptr, nullptr, /*allow_imma4=*/false);
-          }
-          (void)cudaEventRecord(ev1, nullptr);
-          (void)cudaEventSynchronize(ev1);
-          float ms_i8 = 0.0f;
-          (void)cudaEventElapsedTime(&ms_i8, ev0, ev1);
-          ms_i8 /= kIters;
-          for (int w = 0; w < 2; ++w) {
-            launch_m5_fitq1_packed_linear(bc.code, d_wb, d_srb, d_osb, 0.02f, cs->c256, bc.rot_out,
-                                          d_xb, d_xsb, d_xub, nullptr, bc.R, bc.M, bc.K, bc.M, false, false, false,
-                                          d_yb, nullptr, nullptr, /*allow_imma4=*/true);
-          }
-          (void)cudaDeviceSynchronize();
-          (void)cudaEventRecord(ev0, nullptr);
-          for (int it = 0; it < kIters; ++it) {
-            launch_m5_fitq1_packed_linear(bc.code, d_wb, d_srb, d_osb, 0.02f, cs->c256, bc.rot_out,
-                                          d_xb, d_xsb, d_xub, nullptr, bc.R, bc.M, bc.K, bc.M, false, false, false,
-                                          d_yb, nullptr, nullptr, /*allow_imma4=*/true);
-          }
-          (void)cudaEventRecord(ev1, nullptr);
-          (void)cudaEventSynchronize(ev1);
-          float ms_i4 = 0.0f;
-          (void)cudaEventElapsedTime(&ms_i4, ev0, ev1);
-          ms_i4 /= kIters;
-          const double tops_i8 = (ms_i8 > 0.0f) ? (ops / (ms_i8 * 1e9)) : 0.0;
-          const double tops_i4 = (ms_i4 > 0.0f) ? (ops / (ms_i4 * 1e9)) : 0.0;
-          std::printf("  fitq1 %s: INT8=%.2f ms (%.1f TOP/s) -> INT4=%.2f ms (%.1f TOP/s, %.2fx)\n",
-                      bc.name, ms_i8, tops_i8, ms_i4, tops_i4, (ms_i4 > 0.0f) ? (ms_i8 / ms_i4) : 0.0);
+        std::vector<float> h_i8(static_cast<size_t>(R4) * M4);
+        std::vector<float> h_i4(static_cast<size_t>(R4) * M4);
+        std::vector<float> h_i4a(static_cast<size_t>(R4) * M4);
+        VX_CK(cudaMemcpy(h_i8.data(), dy_i8, h_i8.size() * 4, cudaMemcpyDeviceToHost));
+        VX_CK(cudaMemcpy(h_i4.data(), dy_i4, h_i4.size() * 4, cudaMemcpyDeviceToHost));
+        VX_CK(cudaMemcpy(h_i4a.data(), dy_i4_add, h_i4a.size() * 4, cudaMemcpyDeviceToHost));
+        double dot = 0.0, n8 = 0.0, n4 = 0.0, max_add_err = 0.0;
+        for (size_t i = 0; i < h_i8.size(); ++i) {
+          dot += static_cast<double>(h_i8[i]) * static_cast<double>(h_i4[i]);
+          n8 += static_cast<double>(h_i8[i]) * static_cast<double>(h_i8[i]);
+          n4 += static_cast<double>(h_i4[i]) * static_cast<double>(h_i4[i]);
+          max_add_err = std::max(max_add_err, std::fabs(static_cast<double>(h_i4a[i]) - (static_cast<double>(h_i4[i]) + 0.25)));
         }
-        (void)cudaEventDestroy(ev0);
-        (void)cudaEventDestroy(ev1);
-      } else {
-        (void)cudaGetLastError();
+        const double cos_sim = (n8 > 0.0 && n4 > 0.0) ? (dot / std::sqrt(n8 * n4)) : 0.0;
+        const double rel_norm = (n8 > 0.0) ? std::sqrt(n4 / n8) : 0.0;
+        const bool ok4 = diag_i4.used_imma4 && diag_add.used_imma4 &&
+                         (cos_sim > 0.980) && (rel_norm > 0.95 && rel_norm < 1.05) && (max_add_err < 1e-4);
+        if (!ok4) ++fails;
+        std::printf("  fitq1 %-4s IMMA4 m16n8k64.s4 M=%d K=%d R=%d (%dx%d gz=%d): cos=%.5f norm_r=%.4f add_err=%.1e [%s]\n",
+                    cs->name, M4, K4, R4, diag_i4.tile_m, diag_i4.tile_r, diag_i4.split_z,
+                    cos_sim, rel_norm, max_add_err, ok4 ? "PASS" : "FAIL");
+        cudaFree(dst);
       }
-      if (d_wb) cudaFree(d_wb);
-      if (d_srb) cudaFree(d_srb);
-      if (d_osb) cudaFree(d_osb);
-      if (d_xb) cudaFree(d_xb);
-      if (d_xsb) cudaFree(d_xsb);
-      if (d_xub) cudaFree(d_xub);
-      if (d_yb) cudaFree(d_yb);
+
+      // Split-Z (`gz >= 2`, K=2048) + Non-Blocking Stream CUDA Graph Capture & Replay verification!
+      {
+        constexpr int Ms = 512, Ks = 2048, Rs = 135;
+        const auto* cs4 = vx::fitq::code_spec(vx::fitq::CodeType::T4);
+        std::vector<int8_t> hx_s(static_cast<size_t>(Rs) * Ks);
+        std::vector<float> hxs_s(Rs, 0.02f);
+        std::vector<int32_t> hxu_s(Rs, 0);
+        for (int r = 0; r < Rs; ++r) {
+          int32_t sm = 0;
+          for (int k = 0; k < Ks; ++k) {
+            int v = static_cast<int>(next_u32(rng) % 201u) - 100;
+            hx_s[static_cast<size_t>(r) * Ks + k] = static_cast<int8_t>(v);
+            sm += v;
+          }
+          hxu_s[r] = sm;
+        }
+        std::vector<uint16_t> hsr_s(Ms);
+        for (int m = 0; m < Ms; ++m) {
+          const float v = 0.01f + 0.03f * static_cast<float>(next_u32(rng) & 255u) / 255.0f;
+          __half hh = __float2half(v);
+          std::memcpy(&hsr_s[m], &hh, 2);
+        }
+        std::vector<uint32_t> hst_s(static_cast<size_t>((Ms / 16) * (Ks / 16) * cs4->W));
+        for (auto& w : hst_s) w = next_u32(rng);
+        int8_t* d_xis = nullptr;
+        float *d_xss = nullptr, *d_y8s = nullptr, *d_y4s = nullptr, *d_y4as = nullptr, *d_ygs = nullptr;
+        int32_t* d_xus = nullptr;
+        uint16_t* d_srs = nullptr;
+        uint32_t* d_ws = nullptr;
+        VX_CK_ALLOC(cudaMalloc(&d_xis, hx_s.size()));
+        VX_CK_ALLOC(cudaMalloc(&d_xss, hxs_s.size() * 4));
+        VX_CK_ALLOC(cudaMalloc(&d_xus, hxu_s.size() * 4));
+        VX_CK_ALLOC(cudaMalloc(&d_srs, hsr_s.size() * 2));
+        VX_CK_ALLOC(cudaMalloc(&d_ws, hst_s.size() * 4));
+        VX_CK_ALLOC(cudaMalloc(&d_y8s, static_cast<size_t>(Rs) * Ms * 4));
+        VX_CK_ALLOC(cudaMalloc(&d_y4s, static_cast<size_t>(Rs) * Ms * 4));
+        VX_CK_ALLOC(cudaMalloc(&d_y4as, static_cast<size_t>(Rs) * Ms * 4));
+        VX_CK_ALLOC(cudaMalloc(&d_ygs, static_cast<size_t>(Rs) * Ms * 4));
+        VX_CK(cudaMemcpy(d_xis, hx_s.data(), hx_s.size(), cudaMemcpyHostToDevice));
+        VX_CK(cudaMemcpy(d_xss, hxs_s.data(), hxs_s.size() * 4, cudaMemcpyHostToDevice));
+        VX_CK(cudaMemcpy(d_xus, hxu_s.data(), hxu_s.size() * 4, cudaMemcpyHostToDevice));
+        VX_CK(cudaMemcpy(d_srs, hsr_s.data(), hsr_s.size() * 2, cudaMemcpyHostToDevice));
+        VX_CK(cudaMemcpy(d_ws, hst_s.data(), hst_s.size() * 4, cudaMemcpyHostToDevice));
+
+        cudaStream_t s_nb = nullptr, s_nocap = nullptr;
+        VX_CK(cudaStreamCreateWithFlags(&s_nb, cudaStreamNonBlocking));
+        VX_CK(cudaStreamCreateWithFlags(&s_nocap, cudaStreamNonBlocking));
+        prealloc_m5_fitq1_imma4_scratch(Rs, Ks, s_nb, /*alloc_imma4=*/true, /*large_splitk=*/true);
+
+        launch_m5_fitq1_packed_linear(kCodeT4, d_ws, d_srs, nullptr, 0.02f, cs4->c256, 1,
+                                      d_xis, d_xss, d_xus, nullptr, Rs, Ms, Ks, Ms, false, false, /*det=*/true,
+                                      d_y8s, nullptr, s_nb, /*allow_imma4=*/false);
+        launch_m5_fitq1_packed_linear(kCodeT4, d_ws, d_srs, nullptr, 0.02f, cs4->c256, 1,
+                                      d_xis, d_xss, d_xus, nullptr, Rs, Ms, Ks, Ms, false, false, /*det=*/false,
+                                      d_y4s, nullptr, s_nb, /*allow_imma4=*/true);
+        const auto diag_sz = fitq1_last_packed_dispatch();
+        std::vector<float> h_init_s(static_cast<size_t>(Rs) * Ms, 0.25f);
+        VX_CK(cudaMemcpyAsync(d_y4as, h_init_s.data(), h_init_s.size() * 4, cudaMemcpyHostToDevice, s_nb));
+        launch_m5_fitq1_packed_linear(kCodeT4, d_ws, d_srs, nullptr, 0.02f, cs4->c256, 1,
+                                      d_xis, d_xss, d_xus, nullptr, Rs, Ms, Ks, Ms, /*add=*/true, false, /*det=*/false,
+                                      d_y4as, nullptr, s_nb, /*allow_imma4=*/true);
+        const auto diag_sza = fitq1_last_packed_dispatch();
+        VX_CK(cudaStreamSynchronize(s_nb));
+
+        // Direct CUDA Graph capture & double replay on preallocated non-blocking stream `s_nb`
+        cudaGraph_t gr = nullptr;
+        cudaGraphExec_t gre = nullptr;
+        bool graph_ok = (cudaStreamBeginCapture(s_nb, cudaStreamCaptureModeThreadLocal) == cudaSuccess);
+        Fitq1DispatchDiag diag_gr{};
+        if (graph_ok) {
+          launch_m5_fitq1_packed_linear(kCodeT4, d_ws, d_srs, nullptr, 0.02f, cs4->c256, 1,
+                                        d_xis, d_xss, d_xus, nullptr, Rs, Ms, Ks, Ms, false, false, /*det=*/false,
+                                        d_ygs, nullptr, s_nb, /*allow_imma4=*/true);
+          diag_gr = fitq1_last_packed_dispatch();
+          graph_ok = (cudaStreamEndCapture(s_nb, &gr) == cudaSuccess) && (gr != nullptr);
+        }
+        if (graph_ok) graph_ok = (cudaGraphInstantiate(&gre, gr, nullptr, nullptr, 0) == cudaSuccess) && (gre != nullptr);
+        if (graph_ok) {
+          VX_CK(cudaMemsetAsync(d_ygs, 0, static_cast<size_t>(Rs) * Ms * 4, s_nb));
+          graph_ok = (cudaGraphLaunch(gre, s_nb) == cudaSuccess) && (cudaGraphLaunch(gre, s_nb) == cudaSuccess) &&
+                     (cudaStreamSynchronize(s_nb) == cudaSuccess);
+        }
+        if (gre) (void)cudaGraphExecDestroy(gre);
+        if (gr) (void)cudaGraphDestroy(gr);
+
+        // Un-preallocated non-blocking stream capture MUST fall back cleanly without cudaMalloc error
+        cudaGraph_t gr_fb = nullptr;
+        bool fb_cap_ok = (cudaStreamBeginCapture(s_nocap, cudaStreamCaptureModeThreadLocal) == cudaSuccess);
+        Fitq1DispatchDiag diag_fb{};
+        if (fb_cap_ok) {
+          launch_m5_fitq1_packed_linear(kCodeT4, d_ws, d_srs, nullptr, 0.02f, cs4->c256, 1,
+                                        d_xis, d_xss, d_xus, nullptr, Rs, Ms, Ks, Ms, false, false, /*det=*/false,
+                                        d_ygs, nullptr, s_nocap, /*allow_imma4=*/true);
+          diag_fb = fitq1_last_packed_dispatch();
+          fb_cap_ok = (cudaStreamEndCapture(s_nocap, &gr_fb) == cudaSuccess) && (gr_fb != nullptr) &&
+                      !diag_fb.used_imma4 && (diag_fb.split_z == 1);
+        }
+        if (gr_fb) (void)cudaGraphDestroy(gr_fb);
+        (void)cudaGetLastError();
+
+        std::vector<float> h_y8s(static_cast<size_t>(Rs) * Ms), h_y4s(static_cast<size_t>(Rs) * Ms),
+            h_y4as(static_cast<size_t>(Rs) * Ms), h_ygs(static_cast<size_t>(Rs) * Ms);
+        VX_CK(cudaMemcpy(h_y8s.data(), d_y8s, h_y8s.size() * 4, cudaMemcpyDeviceToHost));
+        VX_CK(cudaMemcpy(h_y4s.data(), d_y4s, h_y4s.size() * 4, cudaMemcpyDeviceToHost));
+        VX_CK(cudaMemcpy(h_y4as.data(), d_y4as, h_y4as.size() * 4, cudaMemcpyDeviceToHost));
+        VX_CK(cudaMemcpy(h_ygs.data(), d_ygs, h_ygs.size() * 4, cudaMemcpyDeviceToHost));
+        double dot = 0.0, n8 = 0.0, n4 = 0.0, add_err = 0.0, gr_diff = 0.0;
+        for (size_t i = 0; i < h_y8s.size(); ++i) {
+          dot += static_cast<double>(h_y8s[i]) * static_cast<double>(h_y4s[i]);
+          n8 += static_cast<double>(h_y8s[i]) * static_cast<double>(h_y8s[i]);
+          n4 += static_cast<double>(h_y4s[i]) * static_cast<double>(h_y4s[i]);
+          add_err = std::max(add_err, std::fabs(static_cast<double>(h_y4as[i]) - (static_cast<double>(h_y4s[i]) + 0.25)));
+          gr_diff = std::max(gr_diff, std::fabs(static_cast<double>(h_ygs[i]) - static_cast<double>(h_y4s[i])));
+        }
+        const double cos_s = (n8 > 0.0 && n4 > 0.0) ? (dot / std::sqrt(n8 * n4)) : 0.0;
+        const double nr_s = (n8 > 0.0) ? std::sqrt(n4 / n8) : 0.0;
+        const bool ok_sz = diag_sz.used_imma4 && diag_sz.split_z >= 2 && diag_sza.used_imma4 &&
+                           diag_sza.split_z >= 2 && diag_gr.used_imma4 && diag_gr.split_z >= 2 &&
+                           graph_ok && fb_cap_ok && (gr_diff == 0.0) &&
+                           (cos_s > 0.980) && (nr_s > 0.95 && nr_s < 1.05) && (add_err < 1e-4);
+        if (!ok_sz) ++fails;
+        std::printf("  fitq1 t4   IMMA4 Split-Z+Graph (M=%d K=%d R=%d gz=%d): cos=%.5f add=%.1e gr_diff=%.1e fb_cap=%d [%s]\n",
+                    Ms, Ks, Rs, diag_sz.split_z, cos_s, add_err, gr_diff, fb_cap_ok ? 1 : 0, ok_sz ? "PASS" : "FAIL");
+
+        release_m5_fitq1_scratch(s_nb);
+        release_m5_fitq1_scratch(s_nocap);
+        (void)cudaStreamDestroy(s_nb);
+        (void)cudaStreamDestroy(s_nocap);
+        cudaFree(d_xis); cudaFree(d_xss); cudaFree(d_xus); cudaFree(d_srs); cudaFree(d_ws);
+        cudaFree(d_y8s); cudaFree(d_y4s); cudaFree(d_y4as); cudaFree(d_ygs);
+      }
+
+      // Real-silicon TOP/s head-to-head microbench: INT8 IMMA vs INT4 IMMA (64x256x128) on real Muse-Glimmer FFN shapes!
+      {
+        const int Kb_max = 19968, Mb_max = 19968, Rb_max = 512;
+        const auto* cs4 = vx::fitq::code_spec(vx::fitq::CodeType::T4);
+        uint32_t* d_wb = nullptr;
+        uint16_t* d_srb = nullptr;
+        uint32_t* d_osb = nullptr;
+        int8_t* d_xb = nullptr;
+        float *d_xsb = nullptr, *d_yb = nullptr;
+        int32_t* d_xub = nullptr;
+        const size_t w_bytes = static_cast<size_t>(Mb_max / 16) * (6656 / 16) * cs4->W * 4;
+        if (cudaMalloc(&d_wb, w_bytes) == cudaSuccess &&
+            cudaMalloc(&d_srb, static_cast<size_t>(Mb_max) * 2) == cudaSuccess &&
+            cudaMalloc(&d_osb, static_cast<size_t>(Mb_max / 32) * 4) == cudaSuccess &&
+            cudaMalloc(&d_xb, static_cast<size_t>(Rb_max) * Kb_max) == cudaSuccess &&
+            cudaMalloc(&d_xsb, static_cast<size_t>(Rb_max) * 4) == cudaSuccess &&
+            cudaMalloc(&d_xub, static_cast<size_t>(Rb_max) * 4) == cudaSuccess &&
+            cudaMalloc(&d_yb, static_cast<size_t>(Rb_max) * Mb_max * 4) == cudaSuccess) {
+          (void)cudaMemset(d_wb, 0x5A, w_bytes);
+          (void)cudaMemset(d_srb, 0x3C, static_cast<size_t>(Mb_max) * 2);
+          (void)cudaMemset(d_osb, 0xA5, static_cast<size_t>(Mb_max / 32) * 4);
+          (void)cudaMemset(d_xb, 0x15, static_cast<size_t>(Rb_max) * Kb_max);
+          (void)cudaMemset(d_xsb, 0x3C, static_cast<size_t>(Rb_max) * 4);
+          (void)cudaMemset(d_xub, 0, static_cast<size_t>(Rb_max) * 4);
+          cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+          (void)cudaEventCreate(&ev0);
+          (void)cudaEventCreate(&ev1);
+          struct BenchCase { const char* name; uint8_t code; int M; int K; int R; int rot_out; };
+          const BenchCase cases[] = {
+              {"t4   GU  [19968x6656, R=512]", kCodeT4,   19968,  6656, 512,   1},
+              {"t4   GU  [19968x6656, R=256]", kCodeT4,   19968,  6656, 256,   1},
+              {"t3p5 GU  [19968x6656, R=512]", kCodeT3P5, 19968,  6656, 512,   1},
+              {"t4   DN  [ 6656x19968,R=512]", kCodeT4,    6656, 19968, 512, 128},
+          };
+          for (const auto& bc : cases) {
+            const auto* cs = vx::fitq::code_spec(static_cast<vx::fitq::CodeType>(bc.code));
+            const double ops = 2.0 * static_cast<double>(bc.M) * static_cast<double>(bc.K) * static_cast<double>(bc.R);
+            for (int w = 0; w < 2; ++w) {
+              launch_m5_fitq1_packed_linear(bc.code, d_wb, d_srb, d_osb, 0.02f, cs->c256, bc.rot_out,
+                                            d_xb, d_xsb, d_xub, nullptr, bc.R, bc.M, bc.K, bc.M, false, false, false,
+                                            d_yb, nullptr, nullptr, /*allow_imma4=*/false);
+            }
+            (void)cudaDeviceSynchronize();
+            (void)cudaEventRecord(ev0, nullptr);
+            constexpr int kIters = 10;
+            for (int it = 0; it < kIters; ++it) {
+              launch_m5_fitq1_packed_linear(bc.code, d_wb, d_srb, d_osb, 0.02f, cs->c256, bc.rot_out,
+                                            d_xb, d_xsb, d_xub, nullptr, bc.R, bc.M, bc.K, bc.M, false, false, false,
+                                            d_yb, nullptr, nullptr, /*allow_imma4=*/false);
+            }
+            (void)cudaEventRecord(ev1, nullptr);
+            (void)cudaEventSynchronize(ev1);
+            float ms_i8 = 0.0f;
+            (void)cudaEventElapsedTime(&ms_i8, ev0, ev1);
+            ms_i8 /= kIters;
+            bool bench_used_i4 = true;
+            int bench_gz = 1;
+            for (int w = 0; w < 2; ++w) {
+              launch_m5_fitq1_packed_linear(bc.code, d_wb, d_srb, d_osb, 0.02f, cs->c256, bc.rot_out,
+                                            d_xb, d_xsb, d_xub, nullptr, bc.R, bc.M, bc.K, bc.M, false, false, false,
+                                            d_yb, nullptr, nullptr, /*allow_imma4=*/true);
+              const auto bd = fitq1_last_packed_dispatch();
+              bench_used_i4 = bench_used_i4 && bd.used_imma4;
+              bench_gz = bd.split_z;
+            }
+            (void)cudaDeviceSynchronize();
+            (void)cudaEventRecord(ev0, nullptr);
+            for (int it = 0; it < kIters; ++it) {
+              launch_m5_fitq1_packed_linear(bc.code, d_wb, d_srb, d_osb, 0.02f, cs->c256, bc.rot_out,
+                                            d_xb, d_xsb, d_xub, nullptr, bc.R, bc.M, bc.K, bc.M, false, false, false,
+                                            d_yb, nullptr, nullptr, /*allow_imma4=*/true);
+            }
+            (void)cudaEventRecord(ev1, nullptr);
+            (void)cudaEventSynchronize(ev1);
+            float ms_i4 = 0.0f;
+            (void)cudaEventElapsedTime(&ms_i4, ev0, ev1);
+            ms_i4 /= kIters;
+            if (!bench_used_i4) ++fails;
+            const double tops_i8 = (ms_i8 > 0.0f) ? (ops / (ms_i8 * 1e9)) : 0.0;
+            const double tops_i4 = (ms_i4 > 0.0f) ? (ops / (ms_i4 * 1e9)) : 0.0;
+            std::printf("  fitq1 %s: INT8=%.2f ms (%.1f TOP/s) -> INT4=%.2f ms (%.1f TOP/s, %.2fx, gz=%d)%s\n",
+                        bc.name, ms_i8, tops_i8, ms_i4, tops_i4, (ms_i4 > 0.0f) ? (ms_i8 / ms_i4) : 0.0,
+                        bench_gz, bench_used_i4 ? "" : " [FAIL:FALLBACK]");
+          }
+          (void)cudaEventDestroy(ev0);
+          (void)cudaEventDestroy(ev1);
+        } else {
+          (void)cudaGetLastError();
+        }
+        if (d_wb) cudaFree(d_wb);
+        if (d_srb) cudaFree(d_srb);
+        if (d_osb) cudaFree(d_osb);
+        if (d_xb) cudaFree(d_xb);
+        if (d_xsb) cudaFree(d_xsb);
+        if (d_xub) cudaFree(d_xub);
+        if (d_yb) cudaFree(d_yb);
+      }
     }
 
+    release_m5_fitq1_scratch(nullptr);
     cudaFree(dxi); cudaFree(dxs); cudaFree(dxu); cudaFree(dsr); cudaFree(dos);
     cudaFree(dy_i8); cudaFree(dy_i4); cudaFree(dy_i4_add);
   }

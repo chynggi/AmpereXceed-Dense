@@ -347,11 +347,13 @@ Measured on a stock **`350 W` RTX 3090 24GB** (`sm_86`, 82 SMs, Linux TCC, `GDDR
 
 Powered by **`v0.8.2` Native Ampere `sm_86` INT4 Tensor Core `FITQ-SP8`** (`64×128` + zero-spill 16-LDSM `64×256` + 82-SM `2 CTAs/SM` Split-K: `axd kcheck` **`158.3 TOP/s` `1.51×`** `FITQ_T4 GU`, **`153.2 TOP/s` `1.47×`** `T3P5 GU`, **`128.2 TOP/s` `1.51×`** `T4 DN`, **`71.5 TOP/s` `1.29×`** `T3P5 DF`) combined with `D=256/512` Tensor-Core `FlashPrefill`:
 
-| Prompt Length (`axd vx-prefill`) | `v0.8.0` INT8 KV | **`v0.8.2` INT8 KV (`1,959.1 MiB`, Best-of-3)** | Gain vs `v0.8.0` | `v0.8.0` FP4 KV | **`v0.8.2` FP4 KV (`1,068.6 MiB`, Best-of-3)** | Gain vs `v0.8.0` |
+| Prompt Length (`axd vx-prefill`) | `v0.8.0` INT8 KV | **`v0.8.2` INT8 KV (Best-of-3)** | Gain vs `v0.8.0` | `v0.8.0` FP4 KV | **`v0.8.2` FP4 KV (Best-of-3)** | Gain vs `v0.8.0` |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
 | **`4K`** (`4,096 tok`) | `1,449.3 tok/s` | **`2,072.5 tok/s`** (`1.98 s`) | **`+43.0%`** | `1,362.9 tok/s` | **`1,892.9 tok/s`** (`2.16 s`) | **`+38.9%`** |
 | **`16K`** (`16,384 tok`) | `1,207.0 tok/s` | **`1,610.2 tok/s`** (`10.17 s`) | **`+33.4%`** | `1,092.0 tok/s` | **`1,402.9 tok/s`** (`11.68 s`) | **`+28.5%`** |
 | **`32K`** (`32,768 tok`) | `998.5 tok/s` | **`1,251.5 tok/s`** (`26.18 s`) | **`+25.3%`** | `867.2 tok/s` | **`1,062.2 tok/s`** (`30.85 s`) | **`+22.5%`** |
+
+*(KV note at `--ctx 32832`: `axd plan` 512-row SWA baseline budgets `1,959.1 MiB` INT8 / `1,068.6 MiB` FP4; runtime auto-promotion to `max_batch=4096` expands the 50 SWA rings to 4,096-row slack = `3,320.5 MiB` INT8 / `1,856.1 MiB` FP4, automatically shrinking back down to 512 rows if VRAM is tight.)*
 
 | Context (`ctx`) & KV Mode (`axd plan`, `DFlash` ON) | KV Cache VRAM | Saved vs Naive FP16 KV | Total VRAM (`23.10 GiB` Linux) | 24 GB Full-VRAM Fit |
 | :--- | ---: | ---: | ---: | :---: |
@@ -656,7 +658,7 @@ Measured on local hardware using the standard **`sparkDash` EN** & **`sparkDash-
 - **Dual-Backend `mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32` Kernels**:
   - **Official `FITQ 1.0` (`.fitq`)**: Zero-spill `64×256×128` + `128×128×128` `s4×s4` Tensor Core kernels, zero-spill `m5_fitq1_pack_i8_to_s4_row_kernel`, and single-`IMAD` (`0x04AB04ABu`) `T3P5` unpacking (`245.0 TOP/s` on RTX 3090 / `82.5 TOP/s` on RTX 3060).
   - **`FITQ-128` (`.gguf`)**: `64×128` & 16-LDSM 2-pass `64×256` (`FITQ_T3P5` `0 B` spills) with half-warp `k_pack_fitq_act128_to_s4` (`REG:30 STACK:0`), coalesced `STG.128` epilogue, and parallel `FMUL(as*sc) || I2F -> FFMA` (`158.3 TOP/s` on RTX 3090 / `59.4 TOP/s` on RTX 3060).
-- **82-SM `2 CTAs/SM` Wave-Tail Split-K & Headroom-Gated Scratch**: Sets `wave_sz = 2 * sms` to eliminate narrow-`N` `W_down` wave tails (`FITQ_T4 DN` `+19.7%` to `128.2 TOP/s`), backed by VRAM-headroom-gated Split-K scratch (`42 MiB` FITQ 1.0 / `52 MiB` FITQ-128) pre-allocated at engine init before CUDA Graph capture.
+- **82-SM `2 CTAs/SM` Wave-Tail Split-K & Stream-Owned Headroom-Gated Scratch**: Sets `wave_sz = 2 * sms` to eliminate narrow-`N` `W_down` wave tails (`FITQ_T4 DN` `+19.7%` to `128.2 TOP/s`), backed by per-`(device, stream)` pinned IMMA4 + headroom-gated Split-K scratch (`42 MiB` FITQ 1.0 / `52 MiB` FITQ-128) pre-allocated at engine init with stream-ordered `cudaMemsetAsync`, CUDA Graph capture safety, and explicit release on teardown.
 - **Strict Prefill-Only Gating (`AXD_IMMA4_MODE=0|1|2`, default `2`)**: `allow_attn_imma4` (`Fitq1EngineBackend` / `Fitq1Tp2Backend`) and `cur_prefill_imma4` `ScopedFlag` (`HybridEngine`) restrict INT4 strictly to prefill chunks (`M >= 65`), keeping single/batched decode, DFlash verification, and the 5L DFlash drafter in exact INT8 (`parity=16/16`, `lossless=yes`).
 - **Auto `max_batch=4096` Full-VRAM Promotion & Windows WDDM Commit Guard**: Automatically promotes single-slot Full-VRAM `max_batch_` up to `4096` across all model families (with SWA ring slack & VRAM guards) to amortize weight reads on `4K–32K` prefill, and clamps Windows WDDM `unpack_u8_budget` by `commit_avail` (`dense_planner.cpp` + both engines) to prevent virtual-commit OOMs under multi-process memory load.
 

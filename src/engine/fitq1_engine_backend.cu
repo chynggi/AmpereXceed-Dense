@@ -964,10 +964,11 @@ class Fitq1EngineBackend final : public EngineBackend {
         cpu_pool_->isa() == vx::mistral5::fitq1_cpu::CpuIsa::Avx2) {
       const auto hm = vx::platform::memory_info();
       uint64_t avail_ram = (hm.available > 0) ? hm.available : plan_.hw.host_ram_avail_bytes;
-      if (hm.commit_avail > 0) avail_ram = std::min(avail_ram, hm.commit_avail);
+      if (hm.commit_limit > 0) avail_ram = std::min(avail_ram, hm.commit_avail);
       const uint64_t wddm_commit = plan_.hw.is_wddm ? plan_.total_vram_used_bytes : 0ull;
       const uint64_t keep_free = (plan_.hw.is_wddm ? (4ull << 30) : (8ull << 30)) + wddm_commit +
-                                 plan_.host_pinned_dma_bytes + plan_.host_avx2_ram_bytes;
+                                 plan_.host_pinned_dma_bytes + plan_.host_avx2_ram_bytes +
+                                 plan_.host_embd_ple_bytes;
       if (avail_ram > keep_free) unpack_u8_budget = avail_ram - keep_free;
     }
     const int unpack_threads = cpu_pool_ ? std::max(1, cpu_pool_->num_threads()) : 0;
@@ -1387,9 +1388,9 @@ class Fitq1EngineBackend final : public EngineBackend {
     AXD_F1_CK(cudaMalloc(&d_act_i8_, mb * max_k_dim * sizeof(int8_t)));
     AXD_F1_CK(cudaMalloc(&d_act_scale_, mb * sizeof(float)));
     AXD_F1_CK(cudaMalloc(&d_act_sum_, mb * sizeof(int32_t)));
-    if (cfg_.allow_imma && !cfg_.exact_fp32_fitq) {
-      vx::mistral5::fitq1::prealloc_m5_fitq1_imma4_scratch(max_batch_, max_k_dim, compute_stream_);
-    }
+    vx::mistral5::fitq1::prealloc_m5_fitq1_imma4_scratch(
+        max_batch_, max_k_dim, compute_stream_,
+        /*alloc_imma4=*/(cfg_.allow_imma && !cfg_.exact_fp32_fitq), /*large_splitk=*/true);
     AXD_F1_CK(cudaMalloc(&d_ffn_in_i8_, mb * spec_.n_embd * sizeof(int8_t)));
     AXD_F1_CK(cudaMalloc(&d_ffn_in_scale_, mb * sizeof(float)));
     AXD_F1_CK(cudaMalloc(&d_ffn_in_sum_, mb * sizeof(int32_t)));
@@ -1651,6 +1652,9 @@ class Fitq1EngineBackend final : public EngineBackend {
     }
     cev(pf_ev0_);
     cev(pf_ev1_);
+    if (compute_stream_) {
+      vx::mistral5::fitq1::release_m5_fitq1_scratch(compute_stream_);
+    }
     cst(compute_stream_);
     cst(dma_stream_);
   }
@@ -3217,12 +3221,7 @@ class Fitq1EngineBackend final : public EngineBackend {
   }
 
   static bool imma4_attn_prefill_enabled() {
-    static int cached = -1;
-    if (cached < 0) {
-      const char* env = std::getenv("AXD_IMMA4_MODE");
-      cached = (env && env[0] != '\0') ? ((std::atoi(env) >= 2) ? 1 : 0) : 1;
-    }
-    return cached != 0;
+    return vx::mistral5::fitq1::fitq1_imma4_mode_active() >= 2;
   }
 
   void run_gpu_ffn_dev_mats(const model::LayerSpec& ls, const Fitq1LayerRuntime& rt, int M,

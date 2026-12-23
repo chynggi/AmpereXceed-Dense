@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <mutex>
+#include <unordered_map>
 
 #include "core/error.h"
 #include "core/ggml_types.h"
@@ -1397,6 +1398,39 @@ __global__ void __launch_bounds__(256, (NP == 1) ? 3 : 2) k_fitq_sp_tc_sm70(
   }
 }
 
+struct FitqAct128S4;
+
+struct FitqSpImma4Scratch {
+  FitqAct128S4* d_xq4 = nullptr;
+  size_t cap_blks = 0;
+};
+
+struct FitqSpDispatchDiag {
+  bool used_imma4 = false;
+  int tile_n = 0;
+  int tile_m = 0;
+  int split_k = 1;
+};
+
+inline FitqSpDispatchDiag& fitq_sp_last_dispatch_ref() {
+  static thread_local FitqSpDispatchDiag diag{};
+  return diag;
+}
+
+inline FitqSpDispatchDiag fitq_sp_last_dispatch() {
+  return fitq_sp_last_dispatch_ref();
+}
+
+inline bool fitq_sp_stream_is_capturing(cudaStream_t s) {
+  cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+  const cudaError_t err = cudaStreamIsCapturing(s, &cap_st);
+  if (err != cudaSuccess) {
+    (void)cudaGetLastError();
+    return true;
+  }
+  return cap_st != cudaStreamCaptureStatusNone;
+}
+
 struct VoltaSplitKScratch {
   static constexpr int kMaxSplits = 8;
   static constexpr int kMaxToks = 16;
@@ -1410,46 +1444,111 @@ struct VoltaSplitKScratch {
   size_t ws_elems = 0;
 };
 
-inline VoltaSplitKScratch get_volta_splitk_scratch() {
-  static std::mutex mu;
-  static VoltaSplitKScratch per_dev[16] = {};
+struct FitqSpStreamScratchKey {
   int dev = 0;
-  (void)cudaGetDevice(&dev);
-  if (dev < 0 || dev >= 16) return {};
-  std::lock_guard<std::mutex> lk(mu);
-  auto& sc = per_dev[dev];
-  if (!sc.d_ws) {
-    size_t free_b = 0, total_b = 0;
-    const bool has_large_headroom =
-        (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) &&
-        (free_b > VoltaSplitKScratch::kPrefillWsElems * sizeof(float) + (1536ull << 20));
-    size_t want_elems = has_large_headroom ? VoltaSplitKScratch::kPrefillWsElems : VoltaSplitKScratch::kHighBatchWsElems;
-    if (cudaMalloc(&sc.d_ws, want_elems * sizeof(float)) != cudaSuccess) {
-      (void)cudaGetLastError();
+  uintptr_t stream = 0;
+  bool operator==(const FitqSpStreamScratchKey& o) const noexcept {
+    return dev == o.dev && stream == o.stream;
+  }
+};
+
+struct FitqSpStreamScratchKeyHash {
+  size_t operator()(const FitqSpStreamScratchKey& k) const noexcept {
+    return std::hash<uintptr_t>{}(k.stream) ^ (static_cast<size_t>(k.dev) * 0x9e3779b97f4a7c15ull);
+  }
+};
+
+struct FitqSpStreamScratchEntry {
+  VoltaSplitKScratch sk{};
+  FitqSpImma4Scratch im4{};
+  bool pinned = false;
+  bool used_in_capture = false;
+};
+
+struct FitqSpScratchRegistry {
+  std::mutex mu;
+  std::unordered_map<FitqSpStreamScratchKey, FitqSpStreamScratchEntry, FitqSpStreamScratchKeyHash> map;
+};
+
+inline FitqSpScratchRegistry& fitq_sp_scratch_registry() {
+  static FitqSpScratchRegistry reg;
+  return reg;
+}
+
+inline VoltaSplitKScratch alloc_volta_splitk_for_entry(FitqSpStreamScratchEntry& e, cudaStream_t s,
+                                                       bool large_splitk) {
+  if (e.sk.d_ws && e.sk.d_cnt) return e.sk;
+  size_t free_b = 0, total_b = 0;
+  const bool mem_ok = (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess);
+  if (!mem_ok) (void)cudaGetLastError();
+  const bool has_large_headroom =
+      large_splitk && mem_ok &&
+      (free_b > VoltaSplitKScratch::kPrefillWsElems * sizeof(float) + (1536ull << 20));
+  const bool has_high_headroom =
+      mem_ok && (free_b > VoltaSplitKScratch::kHighBatchWsElems * sizeof(float) + (512ull << 20));
+  if (!large_splitk && mem_ok &&
+      free_b <= VoltaSplitKScratch::kBaseWsElems * sizeof(float) + (96ull << 20)) {
+    return {};
+  }
+  size_t want_elems = has_large_headroom
+                          ? VoltaSplitKScratch::kPrefillWsElems
+                          : ((large_splitk && has_high_headroom) ? VoltaSplitKScratch::kHighBatchWsElems
+                                                                 : VoltaSplitKScratch::kBaseWsElems);
+  float* new_ws = nullptr;
+  if (cudaMalloc(&new_ws, want_elems * sizeof(float)) != cudaSuccess) {
+    (void)cudaGetLastError();
+    if (want_elems > VoltaSplitKScratch::kHighBatchWsElems) {
       want_elems = VoltaSplitKScratch::kHighBatchWsElems;
-      if (!has_large_headroom || cudaMalloc(&sc.d_ws, want_elems * sizeof(float)) != cudaSuccess) {
+      if (cudaMalloc(&new_ws, want_elems * sizeof(float)) != cudaSuccess) {
         (void)cudaGetLastError();
-        want_elems = VoltaSplitKScratch::kBaseWsElems;
-        if (cudaMalloc(&sc.d_ws, want_elems * sizeof(float)) != cudaSuccess) {
-          (void)cudaGetLastError();
-          sc.d_ws = nullptr;
-          return {};
-        }
+        new_ws = nullptr;
       }
     }
-    const size_t cnt_b = static_cast<size_t>(VoltaSplitKScratch::kMaxTiles) * sizeof(unsigned int);
-    if (cudaMalloc(&sc.d_cnt, cnt_b) == cudaSuccess) {
-      (void)cudaMemset(sc.d_cnt, 0, cnt_b);
-      sc.ws_elems = want_elems;
-    } else {
-      (void)cudaGetLastError();
-      (void)cudaFree(sc.d_ws);
-      sc.d_ws = nullptr;
-      sc.d_cnt = nullptr;
-      sc.ws_elems = 0;
+    if (!new_ws) {
+      want_elems = VoltaSplitKScratch::kBaseWsElems;
+      if (cudaMalloc(&new_ws, want_elems * sizeof(float)) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return {};
+      }
     }
   }
-  return sc;
+  const size_t cnt_b = static_cast<size_t>(VoltaSplitKScratch::kMaxTiles) * sizeof(unsigned int);
+  unsigned int* new_cnt = nullptr;
+  if (cudaMalloc(&new_cnt, cnt_b) != cudaSuccess) {
+    (void)cudaGetLastError();
+    (void)cudaFree(new_ws);
+    return {};
+  }
+  if (cudaMemsetAsync(new_cnt, 0, cnt_b, s) != cudaSuccess) {
+    (void)cudaGetLastError();
+    (void)cudaFree(new_ws);
+    (void)cudaFree(new_cnt);
+    return {};
+  }
+  e.sk.d_ws = new_ws;
+  e.sk.d_cnt = new_cnt;
+  e.sk.ws_elems = want_elems;
+  return e.sk;
+}
+
+inline VoltaSplitKScratch get_volta_splitk_scratch(cudaStream_t s = nullptr) {
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return {};
+  const bool capturing = fitq_sp_stream_is_capturing(s);
+  auto& reg = fitq_sp_scratch_registry();
+  std::lock_guard<std::mutex> lk(reg.mu);
+  const FitqSpStreamScratchKey key{dev, reinterpret_cast<uintptr_t>(s)};
+  auto it = reg.map.find(key);
+  if (it != reg.map.end() && it->second.sk.d_ws && it->second.sk.d_cnt) {
+    if (capturing) it->second.used_in_capture = true;
+    return it->second.sk;
+  }
+  if (capturing) return {};
+  if (it != reg.map.end() && (it->second.pinned || it->second.used_in_capture)) {
+    return {};
+  }
+  auto& entry = reg.map[key];
+  return alloc_volta_splitk_for_entry(entry, s, /*large_splitk=*/true);
 }
 
 // Legacy row-major fallback for non-SP synthetic kcheck (`fitq_sp == false`) on `sm_70`:
@@ -3236,57 +3335,34 @@ __device__ __forceinline__ uint2 fitq_sp_q4_to_s4_u2(const uint32_t (&q)[4]) {
 }
 
 inline int fitq_sp_imma4_env_mode() {
-  static int cached = -1;
-  if (cached < 0) {
+  static const int cached = []() {
     const char* env = std::getenv("AXD_IMMA4_MODE");
-    if (env && env[0] != '\0') {
-      cached = std::atoi(env);
-    } else {
-      cached = 2;  // Default FFN + Attention (M >= 65, excl. lm_head) on Ampere sm_80/sm_86!
-    }
-  }
+    if (env && env[0] != '\0') return std::atoi(env);
+    return 2;  // Default FFN + Attention (M >= 65, excl. lm_head) on Ampere sm_80/sm_86!
+  }();
   return cached;
 }
 
 inline float fitq_sp_imma4_clip_sigma() {
-  static float cached = -1.0f;
-  if (cached < 0.0f) {
+  static const float cached = []() {
     const char* env = std::getenv("AXD_IMMA4_CLIP");
     if (env && env[0] != '\0') {
       const float v = std::strtof(env, nullptr);
-      cached = (v > 0.0f) ? v : 100.0f;
-    } else {
-      cached = 3.0f;
+      return (v > 0.0f) ? v : 100.0f;
     }
-  }
+    return 3.0f;
+  }();
   return cached;
 }
 
-struct FitqSpImma4Scratch {
-  FitqAct128S4* d_xq4 = nullptr;
-  size_t cap_blks = 0;
-};
-
-inline FitqSpImma4Scratch get_fitq_sp_imma4_scratch(int M, int nb, cudaStream_t s = nullptr) {
-  static std::mutex mu;
-  static std::array<FitqSpImma4Scratch, 16> pool{};
-  int dev = 0;
-  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return {};
+inline FitqSpImma4Scratch alloc_fitq_sp_imma4_for_entry(FitqSpStreamScratchEntry& e, int M, int nb, cudaStream_t s) {
   const size_t need_blks = static_cast<size_t>(M) * static_cast<size_t>(nb);
   if (need_blks == 0u) return {};
-  std::lock_guard<std::mutex> lk(mu);
-  auto& sc = pool[static_cast<size_t>(dev)];
-  if (sc.d_xq4 && sc.cap_blks >= need_blks) {
-    return sc;
+  if (e.im4.d_xq4 && e.im4.cap_blks >= need_blks) {
+    return e.im4;
   }
-  cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-  if (s != nullptr && cudaStreamIsCapturing(s, &cap_st) == cudaSuccess &&
-      cap_st != cudaStreamCaptureStatusNone) {
-    return {};
-  }
-  if (sc.d_xq4) {
-    if (s != nullptr) (void)cudaStreamSynchronize(s);
-    else (void)cudaDeviceSynchronize();
+  if (e.im4.d_xq4) {
+    (void)cudaStreamSynchronize(s);
   }
   size_t alloc_blks = std::max<size_t>(need_blks, 131072ull);  // >= 10.0 MiB (covers M=512, K=21504!)
   FitqAct128S4* new_ptr = nullptr;
@@ -3298,10 +3374,32 @@ inline FitqSpImma4Scratch get_fitq_sp_imma4_scratch(int M, int nb, cudaStream_t 
       return {};
     }
   }
-  if (sc.d_xq4) (void)cudaFree(sc.d_xq4);
-  sc.d_xq4 = new_ptr;
-  sc.cap_blks = alloc_blks;
-  return sc;
+  if (e.im4.d_xq4) (void)cudaFree(e.im4.d_xq4);
+  e.im4.d_xq4 = new_ptr;
+  e.im4.cap_blks = alloc_blks;
+  return e.im4;
+}
+
+inline FitqSpImma4Scratch get_fitq_sp_imma4_scratch(int M, int nb, cudaStream_t s = nullptr) {
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return {};
+  const size_t need_blks = static_cast<size_t>(M) * static_cast<size_t>(nb);
+  if (need_blks == 0u) return {};
+  const bool capturing = fitq_sp_stream_is_capturing(s);
+  auto& reg = fitq_sp_scratch_registry();
+  std::lock_guard<std::mutex> lk(reg.mu);
+  const FitqSpStreamScratchKey key{dev, reinterpret_cast<uintptr_t>(s)};
+  auto it = reg.map.find(key);
+  if (it != reg.map.end() && it->second.im4.d_xq4 && it->second.im4.cap_blks >= need_blks) {
+    if (capturing) it->second.used_in_capture = true;
+    return it->second.im4;
+  }
+  if (capturing) return {};
+  if (it != reg.map.end() && (it->second.pinned || it->second.used_in_capture)) {
+    return {};
+  }
+  auto& entry = reg.map[key];
+  return alloc_fitq_sp_imma4_for_entry(entry, M, nb, s);
 }
 
 // Zero-SMEM, Zero-Spill Half-Warp (16-lane) `FitqAct128 -> FitqAct128S4` Packer (100% single-pass in registers!):
@@ -6051,7 +6149,7 @@ inline void launch_fitq_sp_tc_sm70_np(cudaStream_t stream, const uint8_t* d_w_sp
   unsigned int* d_cnt = nullptr;
   // Batch-invariant Split-K (`S` depends ONLY on `(N, K)`, never on `M` or `NP` -> `M=1` vs `M=16` diff == 0.0f!):
   if (N <= VoltaSplitKScratch::kMaxRows && M <= VoltaSplitKScratch::kMaxToks && nb_split >= 2 && n_tiles < 2 * sms) {
-    const auto sc = get_volta_splitk_scratch();
+    const auto sc = get_volta_splitk_scratch(stream);
     if (sc.d_ws && sc.d_cnt) {
       S = std::min({VoltaSplitKScratch::kMaxSplits, nb_split, std::max(1, (2 * sms + n_tiles / 2) / std::max(1, n_tiles))});
       d_ws = sc.d_ws;
@@ -6332,7 +6430,7 @@ inline void launch_fitq_sp8_imma_sm86_typed(cudaStream_t stream, const uint8_t* 
     float* d_ws = nullptr;
     unsigned int* d_cnt = nullptr;
     if (n_tiles <= VoltaSplitKScratch::kMaxTiles && nb >= 8 && n_tiles < 4 * sms) {
-      const auto sc = get_volta_splitk_scratch();
+      const auto sc = get_volta_splitk_scratch(stream);
       if (sc.d_ws && sc.d_cnt) {
         const size_t per_split_elems = static_cast<size_t>(MTILE) * static_cast<size_t>(N);
         const int max_ws_s = (per_split_elems > 0) ? static_cast<int>(sc.ws_elems / per_split_elems) : 1;
@@ -6382,9 +6480,7 @@ inline void launch_fitq_sp8_imma_128x64_sm86_typed(cudaStream_t stream, const ui
   static std::atomic<uint64_t> attr_mask{0};
   const uint64_t dev_bit = current_cuda_dev_bit();
   if (dev_bit == 0ull || (attr_mask.load(std::memory_order_acquire) & dev_bit) == 0ull) {
-    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-    if (stream == nullptr || (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
-                              cap_st == cudaStreamCaptureStatusNone)) {
+    if (!fitq_sp_stream_is_capturing(stream)) {
       (void)cudaFuncSetAttribute(k_fitq_sp8_imma_128x64_sm86<FTYPE, false>,
                                  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
       (void)cudaFuncSetAttribute(k_fitq_sp8_imma_128x64_sm86<FTYPE, false>,
@@ -6407,7 +6503,7 @@ inline void launch_fitq_sp8_imma_128x64_sm86_typed(cudaStream_t stream, const ui
   float* d_ws = nullptr;
   unsigned int* d_cnt = nullptr;
   if (base_ctas > 0 && base_ctas < 2 * sms && base_ctas <= VoltaSplitKScratch::kMaxTiles && nb >= 16) {
-    const auto sc = get_volta_splitk_scratch();
+    const auto sc = get_volta_splitk_scratch(stream);
     if (sc.d_ws && sc.d_cnt) {
       const size_t per_split_elems = static_cast<size_t>(M) * static_cast<size_t>(N);
       const int max_ws_s = (per_split_elems > 0) ? static_cast<int>(sc.ws_elems / per_split_elems) : 1;
@@ -6447,6 +6543,7 @@ inline void launch_fitq_sp8_imma_128x64_sm86_typed(cudaStream_t stream, const ui
     k_fitq_sp8_imma_128x64_sm86<FTYPE, false><<<grid, 256, smem_bytes, stream>>>(
         d_w_sp, N, K, d_xq, M, out_segs, accumulate, n_tiles, m_tiles);
   }
+  fitq_sp_last_dispatch_ref() = FitqSpDispatchDiag{false, 128, 64, S};
 }
 
 template <int FTYPE>
@@ -6457,9 +6554,7 @@ inline void launch_fitq_sp8_imma_128x128_sm86_typed(cudaStream_t stream, const u
   static std::atomic<uint64_t> attr_mask{0};
   const uint64_t dev_bit = current_cuda_dev_bit();
   if (dev_bit == 0ull || (attr_mask.load(std::memory_order_acquire) & dev_bit) == 0ull) {
-    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-    if (stream == nullptr || (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
-                              cap_st == cudaStreamCaptureStatusNone)) {
+    if (!fitq_sp_stream_is_capturing(stream)) {
       (void)cudaFuncSetAttribute(k_fitq_sp8_imma_128x128_sm86<FTYPE, false>,
                                  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
       (void)cudaFuncSetAttribute(k_fitq_sp8_imma_128x128_sm86<FTYPE, false>,
@@ -6482,7 +6577,7 @@ inline void launch_fitq_sp8_imma_128x128_sm86_typed(cudaStream_t stream, const u
   float* d_ws = nullptr;
   unsigned int* d_cnt = nullptr;
   if (base_ctas > 0 && base_ctas < 2 * sms && base_ctas <= VoltaSplitKScratch::kMaxTiles && nb >= 16) {
-    const auto sc = get_volta_splitk_scratch();
+    const auto sc = get_volta_splitk_scratch(stream);
     if (sc.d_ws && sc.d_cnt) {
       const size_t per_split_elems = static_cast<size_t>(M) * static_cast<size_t>(N);
       const int max_ws_s = (per_split_elems > 0) ? static_cast<int>(sc.ws_elems / per_split_elems) : 1;
@@ -6522,6 +6617,7 @@ inline void launch_fitq_sp8_imma_128x128_sm86_typed(cudaStream_t stream, const u
     k_fitq_sp8_imma_128x128_sm86<FTYPE, false><<<grid, 256, smem_bytes, stream>>>(
         d_w_sp, N, K, d_xq, M, out_segs, accumulate, n_tiles, m_tiles);
   }
+  fitq_sp_last_dispatch_ref() = FitqSpDispatchDiag{false, 128, 128, S};
 }
 
 template <int FTYPE>
@@ -6537,9 +6633,7 @@ inline bool launch_fitq_sp8_imma4_64x128_sm86_typed(cudaStream_t stream, const u
   static std::atomic<uint64_t> attr_mask{0};
   const uint64_t dev_bit = current_cuda_dev_bit();
   if (dev_bit == 0ull || (attr_mask.load(std::memory_order_acquire) & dev_bit) == 0ull) {
-    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-    if (stream == nullptr || (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
-                              cap_st == cudaStreamCaptureStatusNone)) {
+    if (!fitq_sp_stream_is_capturing(stream)) {
       (void)cudaFuncSetAttribute(k_fitq_sp8_imma4_64x128_sm86<FTYPE, false>,
                                  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
       (void)cudaFuncSetAttribute(k_fitq_sp8_imma4_64x128_sm86<FTYPE, true>,
@@ -6561,7 +6655,7 @@ inline bool launch_fitq_sp8_imma4_64x128_sm86_typed(cudaStream_t stream, const u
   float* d_ws = nullptr;
   unsigned int* d_cnt = nullptr;
   if (base_ctas > 0 && base_ctas < 2 * sms && base_ctas <= VoltaSplitKScratch::kMaxTiles && nb >= 16) {
-    const auto sc = get_volta_splitk_scratch();
+    const auto sc = get_volta_splitk_scratch(stream);
     if (sc.d_ws && sc.d_cnt) {
       const size_t per_split_elems = static_cast<size_t>(M) * static_cast<size_t>(N);
       const int max_ws_s = (per_split_elems > 0) ? static_cast<int>(sc.ws_elems / per_split_elems) : 1;
@@ -6601,6 +6695,7 @@ inline bool launch_fitq_sp8_imma4_64x128_sm86_typed(cudaStream_t stream, const u
     k_fitq_sp8_imma4_64x128_sm86<FTYPE, false><<<grid, 256, smem_bytes, stream>>>(
         d_w_sp, N, K, sc4.d_xq4, M, out_segs, accumulate, n_tiles, m_tiles);
   }
+  fitq_sp_last_dispatch_ref() = FitqSpDispatchDiag{true, 64, 128, S};
   return true;
 }
 
@@ -6618,9 +6713,7 @@ inline bool launch_fitq_sp8_imma4_64x256_sm86_typed(cudaStream_t stream, const u
   static std::atomic<uint64_t> attr_mask{0};
   const uint64_t dev_bit = current_cuda_dev_bit();
   if (dev_bit == 0ull || (attr_mask.load(std::memory_order_acquire) & dev_bit) == 0ull) {
-    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-    if (stream == nullptr || (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
-                              cap_st == cudaStreamCaptureStatusNone)) {
+    if (!fitq_sp_stream_is_capturing(stream)) {
       (void)cudaFuncSetAttribute(k_fitq_sp8_imma4_64x256_sm86<FTYPE, false>,
                                  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
       (void)cudaFuncSetAttribute(k_fitq_sp8_imma4_64x256_sm86<FTYPE, true>,
@@ -6650,7 +6743,7 @@ inline bool launch_fitq_sp8_imma4_64x256_sm86_typed(cudaStream_t stream, const u
   unsigned int* d_cnt = nullptr;
   if (base_ctas > 0 && base_ctas < 2 * wave_sz && (base_ctas < wave_sz || nb >= 64) &&
       base_ctas <= VoltaSplitKScratch::kMaxTiles && nb >= 16) {
-    const auto sc = get_volta_splitk_scratch();
+    const auto sc = get_volta_splitk_scratch(stream);
     if (sc.d_ws && sc.d_cnt) {
       const size_t per_split_elems = static_cast<size_t>(M) * static_cast<size_t>(N);
       const int max_ws_s = (per_split_elems > 0) ? static_cast<int>(sc.ws_elems / per_split_elems) : 1;
@@ -6691,13 +6784,43 @@ inline bool launch_fitq_sp8_imma4_64x256_sm86_typed(cudaStream_t stream, const u
     k_fitq_sp8_imma4_64x256_sm86<FTYPE, false><<<grid, 256, smem_bytes, stream>>>(
         d_w_sp, N, K, sc4.d_xq4, M, out_segs, accumulate, n_tiles, m_tiles);
   }
+  fitq_sp_last_dispatch_ref() = FitqSpDispatchDiag{true, 64, 256, S};
   return true;
 }
 
-inline void prealloc_fitq_sp_imma4_scratch(int max_M, int max_K, cudaStream_t s = nullptr) {
-  if (max_M <= 0 || max_K < 128 || fitq_sp_imma4_env_mode() <= 0) return;
-  if (current_device_cc_major() < 8) return;
-  (void)get_fitq_sp_imma4_scratch(max_M, max_K >> 7, s);
+inline void prealloc_fitq_sp_imma4_scratch(int max_M, int max_K, cudaStream_t s = nullptr,
+                                           bool alloc_imma4 = true, bool large_splitk = true) {
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return;
+  if (fitq_sp_stream_is_capturing(s)) return;
+  auto& reg = fitq_sp_scratch_registry();
+  std::lock_guard<std::mutex> lk(reg.mu);
+  const FitqSpStreamScratchKey key{dev, reinterpret_cast<uintptr_t>(s)};
+  auto& entry = reg.map[key];
+  (void)alloc_volta_splitk_for_entry(entry, s, large_splitk);
+  if (alloc_imma4 && max_M > 0 && max_K >= 128 &&
+      fitq_sp_imma4_env_mode() > 0 && current_device_cc_major() >= 8) {
+    (void)alloc_fitq_sp_imma4_for_entry(entry, max_M, max_K >> 7, s);
+  }
+  entry.pinned = true;
+}
+
+inline void release_fitq_sp_scratch(cudaStream_t s = nullptr) {
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return;
+  auto& reg = fitq_sp_scratch_registry();
+  FitqSpStreamScratchEntry entry{};
+  {
+    std::lock_guard<std::mutex> lk(reg.mu);
+    const FitqSpStreamScratchKey key{dev, reinterpret_cast<uintptr_t>(s)};
+    auto it = reg.map.find(key);
+    if (it == reg.map.end()) return;
+    entry = it->second;
+    reg.map.erase(it);
+  }
+  if (entry.im4.d_xq4) (void)cudaFree(entry.im4.d_xq4);
+  if (entry.sk.d_ws) (void)cudaFree(entry.sk.d_ws);
+  if (entry.sk.d_cnt) (void)cudaFree(entry.sk.d_cnt);
 }
 
 template <int FTYPE>
@@ -6817,20 +6940,23 @@ inline void launch_fitq_sp8_imma_prefill_sm86_typed(cudaStream_t stream, const u
   static std::atomic<uint64_t> attr_mask{0};
   const uint64_t dev_bit = current_cuda_dev_bit();
   if (dev_bit == 0ull || (attr_mask.load(std::memory_order_acquire) & dev_bit) == 0ull) {
-    (void)cudaFuncSetAttribute(k_fitq_sp8_imma_prefill_sm86<FTYPE>,
-                               cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-    if (smem_bytes > 48 * 1024) {
+    if (!fitq_sp_stream_is_capturing(stream)) {
       (void)cudaFuncSetAttribute(k_fitq_sp8_imma_prefill_sm86<FTYPE>,
-                                 cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                 static_cast<int>(smem_bytes));
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      if (smem_bytes > 48 * 1024) {
+        (void)cudaFuncSetAttribute(k_fitq_sp8_imma_prefill_sm86<FTYPE>,
+                                   cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                   static_cast<int>(smem_bytes));
+      }
+      if (dev_bit != 0ull) attr_mask.fetch_or(dev_bit, std::memory_order_release);
     }
-    if (dev_bit != 0ull) attr_mask.fetch_or(dev_bit, std::memory_order_release);
   }
   const int n_tiles = (N + 63) / 64;
   const int m_tiles = (M + 127) / 128;
   const dim3 grid(static_cast<unsigned>(n_tiles), static_cast<unsigned>(m_tiles));
   k_fitq_sp8_imma_prefill_sm86<FTYPE><<<grid, 256, smem_bytes, stream>>>(
       d_w_sp, N, K, d_xq, M, out_segs, accumulate, n_tiles, m_tiles);
+  fitq_sp_last_dispatch_ref() = FitqSpDispatchDiag{false, 64, 128, 1};
 }
 
 template <int FTYPE, int MAX_M>
@@ -6844,7 +6970,7 @@ inline void launch_fitq_sp8_dp4a_sm86_typed(cudaStream_t stream, const uint8_t* 
   float* d_ws = nullptr;
   unsigned int* d_cnt = nullptr;
   if (n_tiles <= VoltaSplitKScratch::kMaxTiles && nb >= 8 && n_tiles < 6 * sms) {
-    const auto sc = get_volta_splitk_scratch();
+    const auto sc = get_volta_splitk_scratch(stream);
     if (sc.d_ws && sc.d_cnt) {
       const size_t per_split_elems = static_cast<size_t>(MAX_M) * static_cast<size_t>(N);
       const int max_ws_s = (per_split_elems > 0) ? static_cast<int>(sc.ws_elems / per_split_elems) : 1;
@@ -6909,6 +7035,7 @@ inline void dispatch_fitq_linear_typed(cudaStream_t stream, const uint8_t* d_w, 
                                        void* d_w_unpack_scratch = nullptr, size_t unpack_scratch_bytes = 0,
                                        bool is_sp = false, bool allow_imma4 = false) {
   if (N <= 0 || M <= 0) return;
+  fitq_sp_last_dispatch_ref() = FitqSpDispatchDiag{};
   if (exact_fp32) {
     const int grid = (N + 7) / 8;
     k_fitq_exact_fp32_gemv<FTYPE><<<grid, 256, 0, stream>>>(
@@ -7071,7 +7198,7 @@ inline void launch_vtq_qp_tc_sm70_typed(cudaStream_t stream, const uint8_t* d_w_
   unsigned int* d_cnt = nullptr;
   const int target_ctas = (cc_maj >= 8) ? (5 * sms) : (2 * sms);
   if (N <= VoltaSplitKScratch::kMaxRows && nb_split >= 2 && n_tiles_64 < target_ctas) {
-    const auto sc = get_volta_splitk_scratch();
+    const auto sc = get_volta_splitk_scratch(stream);
     if (sc.d_ws && sc.d_cnt) {
       const int max_s = (cc_maj >= 8) ? std::min(VoltaSplitKScratch::kMaxSplits, std::max(1, nb / 8)) : std::min(VoltaSplitKScratch::kMaxSplits, nb_split);
       S = std::min({max_s,
@@ -7112,7 +7239,7 @@ inline void launch_vtq_qp_tc_sm70_typed(cudaStream_t stream, const uint8_t* d_w_
       // Start `S1` from 1 (not `S` computed for `n_tiles_64`) so `n_tiles_32` avoids unnecessary Split-K atomic overhead!
       int S1 = 1;
       if (N <= VoltaSplitKScratch::kMaxRows && nb_split >= 2 && n_tiles_32 < 4 * sms) {
-        const auto sc = get_volta_splitk_scratch();
+        const auto sc = get_volta_splitk_scratch(stream);
         if (sc.d_ws && sc.d_cnt) {
           const int target_ctas = (K >= 16384) ? (6 * sms) : (4 * sms);
           S1 = std::min({VoltaSplitKScratch::kMaxSplits, nb_split,
@@ -7437,7 +7564,7 @@ inline void launch_vtq_qp_imma_sm86_typed(cudaStream_t stream, const uint8_t* d_
   unsigned int* d_cnt = nullptr;
   const int target_ctas = 5 * sms;
   if (N <= VoltaSplitKScratch::kMaxRows && nb >= 16 && n_tiles_64 < target_ctas) {
-    const auto sc = get_volta_splitk_scratch();
+    const auto sc = get_volta_splitk_scratch(stream);
     if (sc.d_ws && sc.d_cnt) {
       const int max_s = std::min(VoltaSplitKScratch::kMaxSplits, std::max(1, nb / 8));
       S = std::min(max_s, std::max(1, (target_ctas + n_tiles_64 / 2) / std::max(1, n_tiles_64)));
@@ -7509,7 +7636,7 @@ inline void launch_vtq_qp_imma_64x64_sm86_typed(cudaStream_t stream, const uint8
   float* d_ws = nullptr;
   unsigned int* d_cnt = nullptr;
   if (base_ctas > 0 && base_ctas < 3 * sms && base_ctas <= VoltaSplitKScratch::kMaxTiles && nb >= 16) {
-    const auto sc = get_volta_splitk_scratch();
+    const auto sc = get_volta_splitk_scratch(stream);
     if (sc.d_ws && sc.d_cnt) {
       const size_t per_split_elems = static_cast<size_t>(M) * static_cast<size_t>(N);
       const int max_ws_s = (per_split_elems > 0) ? static_cast<int>(sc.ws_elems / per_split_elems) : 1;
@@ -7572,6 +7699,7 @@ inline void dispatch_vtq_linear_typed(cudaStream_t stream, const uint8_t* d_w, i
                                       void* d_w_unpack_scratch = nullptr, size_t unpack_scratch_bytes = 0,
                                       bool is_qp = false) {
   if (N <= 0 || M <= 0) return;
+  fitq_sp_last_dispatch_ref() = FitqSpDispatchDiag{};
   if (exact_fp32) {
     const int grid = (N + 7) / 8;
     vtq_gpu::k_vtq_exact_fp32_gemv<VTYPE, OutSeg4><<<grid, 256, 0, stream>>>(

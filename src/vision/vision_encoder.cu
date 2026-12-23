@@ -1844,7 +1844,11 @@ struct VisionEncoder::Impl {
       if (ev_dma_ready[pp]) { (void)cudaEventDestroy(ev_dma_ready[pp]); ev_dma_ready[pp] = nullptr; }
       if (ev_dma_consumed[pp]) { (void)cudaEventDestroy(ev_dma_consumed[pp]); ev_dma_consumed[pp] = nullptr; }
     }
-    if (compute_stream) { (void)cudaStreamDestroy(compute_stream); compute_stream = nullptr; }
+    if (compute_stream) {
+      kern::gpu::release_fitq_sp_scratch(compute_stream);
+      (void)cudaStreamDestroy(compute_stream);
+      compute_stream = nullptr;
+    }
     if (dma_stream) { (void)cudaStreamDestroy(dma_stream); dma_stream = nullptr; }
   }
 

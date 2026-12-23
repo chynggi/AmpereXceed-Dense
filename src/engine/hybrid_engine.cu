@@ -975,12 +975,58 @@ struct GgufEngineImpl {
                                   ? plan.hw.host_ram_avail_bytes
                                   : hm_live.available;
     if (hm_live.available > 0) avail_host_ram = std::min(avail_host_ram, hm_live.available);
-    if (hm_live.commit_avail > 0) avail_host_ram = std::min(avail_host_ram, hm_live.commit_avail);
+    if (hm_live.commit_limit > 0) avail_host_ram = std::min(avail_host_ram, hm_live.commit_avail);
+    uint64_t total_pf_cpu_bytes = 0;
+    uint64_t total_comp_stripe_bytes = 0;
+    for (int l = stage.l_begin; l < stage.l_end; ++l) {
+      const auto& ls = spec.layers[l];
+      const auto& lw = rw.layers[l];
+      const auto& lp = plan.layers[l];
+      const int n_cpu = lp.cpu_neurons();
+      if (n_cpu <= 0) continue;
+      const uint32_t fg_t = ls.has_ffn_gate ? lw.ffn_gate.type : 0;
+      const uint32_t fu_t = lw.ffn_up.type;
+      const uint32_t fd_t = lw.ffn_down.type;
+      const uint32_t f_t = ls.has_ffn_gate ? fg_t : fu_t;
+      const bool homog = ls.has_ffn_gate && (fg_t == fu_t) && (fu_t == fd_t) && !ls.has_ffn_bias;
+      const bool gate_in_vram = lp.cpu_gate_in_vram && homog &&
+                                vx::quant::fitq::is_fitq(static_cast<int>(f_t)) &&
+                                (spec.n_embd % 128 == 0);
+      const size_t rb_g = ls.has_ffn_gate ? lw.ffn_gate.row_bytes() : 0;
+      const size_t rb_u = lw.ffn_up.row_bytes();
+      const size_t rb_dc = vx::quant::row_bytes(fd_t, n_cpu);
+      const size_t g_full = ls.has_ffn_gate ? (static_cast<size_t>(n_cpu) * rb_g) : 0;
+      const size_t u_full = static_cast<size_t>(n_cpu) * rb_u;
+      const size_t dn_full = static_cast<size_t>(spec.n_embd) * rb_dc;
+      const bool pf_sp = homog && (!gate_in_vram) &&
+                         vx::quant::fitq::is_fitq(static_cast<int>(f_t)) &&
+                         (spec.n_embd % 128 == 0) && (n_cpu % 128 == 0);
+      const size_t pf_tot = pf_sp
+                                ? align64(align64(g_full + u_full) + dn_full)
+                                : align64(align64(((gate_in_vram || !ls.has_ffn_gate) ? size_t(0) : align64(g_full)) +
+                                                  u_full) +
+                                          dn_full);
+      total_pf_cpu_bytes += static_cast<uint64_t>(pf_tot + 64);
+      for (int s = 0; s < num_stripes; ++s) {
+        const int p1_len = (n_cpu * (s + 1)) / num_stripes - (n_cpu * s) / num_stripes;
+        const int p2_len = (spec.n_embd * (s + 1)) / num_stripes - (spec.n_embd * s) / num_stripes;
+        const size_t s_g = (!ls.has_ffn_gate || gate_in_vram) ? 0 : (static_cast<size_t>(p1_len) * rb_g);
+        const size_t s_u = static_cast<size_t>(p1_len) * rb_u;
+        const size_t s_d = static_cast<size_t>(p2_len) * rb_dc;
+        const size_t s_dt = gate_in_vram ? (static_cast<size_t>(p1_len) * rb_u) : 0;
+        const size_t off_u = align64(s_g);
+        const size_t off_d = align64(off_u + s_u);
+        const size_t off_dt = align64(off_d + s_d);
+        total_comp_stripe_bytes += static_cast<uint64_t>(align64(off_dt + s_dt) + 64);
+      }
+    }
     const uint64_t est_wddm_commit = plan.hw.is_wddm ? plan.total_vram_used_bytes : 0ull;
-    const uint64_t est_unpack_need = est_wddm_commit + plan.host_pinned_dma_bytes +
-                                     plan.host_avx2_ram_bytes * 4ull + plan.host_embd_ple_bytes +
-                                     (4ull << 30);
-    const bool host_ram_ok_for_unpack = (avail_host_ram > est_unpack_need);
+    const uint64_t baseline_host_bytes = est_wddm_commit + plan.host_pinned_dma_bytes +
+                                         total_pf_cpu_bytes + total_comp_stripe_bytes +
+                                         plan.host_embd_ple_bytes + (4ull << 30);
+    uint64_t unpack_i8_budget = (avail_host_ram > baseline_host_bytes)
+                                    ? (avail_host_ram - baseline_host_bytes)
+                                    : 0ull;
     bool any_unregistered_pf = false;
 
     for (int l = stage.l_begin; l < stage.l_end; ++l) {
@@ -1258,12 +1304,50 @@ struct GgufEngineImpl {
         rt.cpu_gate_in_vram = lp.cpu_gate_in_vram && rt.ffn_homog_gated &&
                               vx::quant::fitq::is_fitq(static_cast<int>(rt.ffn_type)) &&
                               (spec.n_embd % 128 == 0);
-        const bool unpack_cpu_i8 = !cfg.exact_fp32_fitq && rt.ffn_homog_gated &&
+        const bool can_unpack_i8 = !cfg.exact_fp32_fitq && rt.ffn_homog_gated &&
                                    kern::cpu::host_has_avx2_fma() &&
                                    vx::quant::fitq::is_fitq(static_cast<int>(rt.ffn_type)) &&
                                    (spec.n_embd % 128 == 0) &&
-                                   (rt.n_cpu % 128 == 0) &&
-                                   host_ram_ok_for_unpack;
+                                   (rt.n_cpu % 128 == 0);
+        uint64_t extra_unpack_bytes = 0;
+        if (can_unpack_i8) {
+          const int nb_embd_e = spec.n_embd / 128;
+          const int nb_cpu_e = rt.n_cpu / 128;
+          uint64_t layer_unpack_bytes = 0;
+          uint64_t layer_comp_bytes = 0;
+          for (int s = 0; s < num_stripes; ++s) {
+            const int p1_len = (rt.n_cpu * (s + 1)) / num_stripes - (rt.n_cpu * s) / num_stripes;
+            const int p2_len = (spec.n_embd * (s + 1)) / num_stripes - (spec.n_embd * s) / num_stripes;
+            const size_t gate_q_b = rt.cpu_gate_in_vram ? 0 : (static_cast<size_t>(p1_len) * spec.n_embd);
+            const size_t gate_d_b = rt.cpu_gate_in_vram ? 0 : (static_cast<size_t>(p1_len) * nb_embd_e * sizeof(float));
+            const size_t up_q_b = static_cast<size_t>(p1_len) * spec.n_embd;
+            const size_t up_d_b = static_cast<size_t>(p1_len) * nb_embd_e * sizeof(float);
+            const size_t dn_q_b = static_cast<size_t>(p2_len) * rt.n_cpu;
+            const size_t dn_d_b = static_cast<size_t>(p2_len) * nb_cpu_e * sizeof(float);
+            const size_t dnT_q_b = rt.cpu_gate_in_vram ? (static_cast<size_t>(p1_len) * spec.n_embd) : 0;
+            const size_t dnT_d_b = rt.cpu_gate_in_vram ? (static_cast<size_t>(p1_len) * nb_embd_e * sizeof(float)) : 0;
+            const size_t off_gd = align64(gate_q_b);
+            const size_t off_uq = align64(off_gd + gate_d_b);
+            const size_t off_ud = align64(off_uq + up_q_b);
+            const size_t off_dq = align64(off_ud + up_d_b);
+            const size_t off_dd = align64(off_dq + dn_q_b);
+            const size_t off_tq = align64(off_dd + dn_d_b);
+            const size_t off_td = align64(off_tq + dnT_q_b);
+            layer_unpack_bytes += static_cast<uint64_t>(align64(off_td + dnT_d_b) + 64);
+
+            const size_t s_g = (!ls.has_ffn_gate || rt.cpu_gate_in_vram) ? 0 : (static_cast<size_t>(p1_len) * rt.rb_gate);
+            const size_t s_u = static_cast<size_t>(p1_len) * rt.rb_up;
+            const size_t s_d = static_cast<size_t>(p2_len) * rt.rb_down_cpu;
+            const size_t s_dt = rt.cpu_gate_in_vram ? (static_cast<size_t>(p1_len) * rt.rb_up) : 0;
+            const size_t off_u = align64(s_g);
+            const size_t off_d = align64(off_u + s_u);
+            const size_t off_dt = align64(off_d + s_d);
+            layer_comp_bytes += static_cast<uint64_t>(align64(off_dt + s_dt) + 64);
+          }
+          extra_unpack_bytes = (layer_unpack_bytes > layer_comp_bytes) ? (layer_unpack_bytes - layer_comp_bytes) : 0ull;
+        }
+        const bool unpack_cpu_i8 = can_unpack_i8 && (unpack_i8_budget >= extra_unpack_bytes);
+        if (unpack_cpu_i8) unpack_i8_budget -= extra_unpack_bytes;
 
         if (rt.cpu_gate_in_vram) {
           // Upload `W_gate_cpu` (`[n_cpu, n_embd]`) directly to VRAM in FITQ-SP for GPU GeGLU gate routing!
@@ -1609,8 +1693,10 @@ struct GgufEngineImpl {
       AXD_CU_CK(cudaHostGetDevicePointer(&d_gate_act_mapped, h_gate_act_pin, 0));
     }
     AXD_CU_CK(cudaMalloc(&d_ffn_accum, mb * spec.n_embd * sizeof(float)));
-    if (cfg.allow_imma && !cfg.exact_fp32_fitq) {
-      kern::gpu::prealloc_fitq_sp_imma4_scratch(max_batch, std::max({spec.n_embd, max_q_dim, max_ffn_buf}), compute_stream);
+    if (!cfg.exact_fp32_fitq) {
+      kern::gpu::prealloc_fitq_sp_imma4_scratch(
+          max_batch, std::max({spec.n_embd, max_q_dim, max_ffn_buf}), compute_stream,
+          /*alloc_imma4=*/cfg.allow_imma, /*large_splitk=*/true);
     }
     logit_row_cap = kMaxSpecWindow;
     if (max_slots > 1) {
@@ -1937,6 +2023,7 @@ struct GgufEngineImpl {
     chf(h_y_cpu_mapped); d_y_cpu_mapped = nullptr;
     cev(pf_ev0);
     cev(pf_ev1);
+    if (compute_stream) kern::gpu::release_fitq_sp_scratch(compute_stream);
     cst(compute_stream);
     cst(dma_stream);
   }

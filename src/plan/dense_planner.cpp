@@ -85,7 +85,7 @@ uint64_t query_physical_free_vram_bytes(int gpu_idx, std::string_view pci_bus_id
 HardwareEnvelope envelope_from_probe(const vx::probe::Result& pr, int gpu_idx) {
   HardwareEnvelope env;
   uint64_t avail_ram = pr.mem.available > 0 ? pr.mem.available : pr.mem.total;
-  if (pr.mem.commit_avail > 0) {
+  if (pr.mem.commit_limit > 0) {
     avail_ram = std::min(avail_ram, pr.mem.commit_avail);
   }
   env.host_ram_avail_bytes = avail_ram;

@@ -146,8 +146,24 @@ void launch_m5_fitq1_inv_rot_out(const float* y_tilde, const uint32_t* out_signs
 
 // ---- Dense Linear Projections (Packed T2..T6 & Plain8) ----
 
-// Pre-allocate Ampere IMMA4 s4 activation scratch during engine init (eliminates lazy WDDM oversubscription).
-void prealloc_m5_fitq1_imma4_scratch(int max_R, int max_K, cudaStream_t s = nullptr);
+// Thread-local diagnostic snapshot of the most recent `launch_m5_fitq1_packed_linear(_segs)` dispatch.
+struct Fitq1DispatchDiag {
+  bool used_imma4 = false;
+  int tile_m = 0;
+  int tile_r = 0;
+  int split_z = 1;
+};
+
+// Active `AXD_IMMA4_MODE` setting (0=off, 1=FFN prefill, 2=FFN+Attn prefill default, 3=force).
+int fitq1_imma4_mode_active();
+Fitq1DispatchDiag fitq1_last_packed_dispatch();
+
+// Pre-allocate stream-owned Split-K/Z + Ampere IMMA4 s4 activation scratch during engine init
+// (eliminates lazy WDDM oversubscription, pins buffer addresses for CUDA Graph lifetime, and isolates
+// concurrent streams on the same GPU). Must be paired with `release_m5_fitq1_scratch(s)` before stream destroy.
+void prealloc_m5_fitq1_imma4_scratch(int max_R, int max_K, cudaStream_t s = nullptr,
+                                     bool alloc_imma4 = true, bool large_splitk = true);
+void release_m5_fitq1_scratch(cudaStream_t s = nullptr);
 
 // Packed matrix Y [R, M] = R_out^-1(W~ * R_in(X)) using pre-rotated activations (x_i8/x_scale/x_sum or x_rot_f32).
 // When `allow_imma4` is true (e.g., Prefill FFN on Ampere sm_80/sm_86 with R >= 65 and K % 128 == 0), uses

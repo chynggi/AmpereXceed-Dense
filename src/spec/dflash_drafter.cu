@@ -2234,6 +2234,10 @@ struct DFlashDrafter::Impl {
       AXD_DF_CK(cudaMalloc(&d_fitq1_scale, lc * sizeof(float)));
       AXD_DF_CK(cudaMalloc(&d_fitq1_sum, lc * sizeof(int32_t)));
       AXD_DF_CK(cudaMalloc(&d_fitq1_rot_tmp, lc * spec.n_embd * sizeof(float)));
+      vx::mistral5::fitq1::prealloc_m5_fitq1_imma4_scratch(0, 0, stream, /*alloc_imma4=*/false, /*large_splitk=*/false);
+    }
+    if (any_fitq || any_vtq) {
+      kern::gpu::prealloc_fitq_sp_imma4_scratch(0, 0, stream, /*alloc_imma4=*/false, /*large_splitk=*/false);
     }
   }
 
@@ -2286,7 +2290,12 @@ struct DFlashDrafter::Impl {
     d_batch_ingest_pos = nullptr; d_batch_ingest_sid = nullptr;
     d_batch_seqs_swa = nullptr; d_batch_seqs_glob = nullptr; d_batch_sel_descs = nullptr;
     cf(d_proposal_batch); chf(h_proposal_batch_pin);
-    if (stream) { (void)cudaStreamDestroy(stream); stream = nullptr; }
+    if (stream) {
+      kern::gpu::release_fitq_sp_scratch(stream);
+      vx::mistral5::fitq1::release_m5_fitq1_scratch(stream);
+      (void)cudaStreamDestroy(stream);
+      stream = nullptr;
+    }
   }
 
   ~Impl() { cleanup(); }

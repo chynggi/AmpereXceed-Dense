@@ -2562,6 +2562,14 @@ class Fitq1Tp2Backend final : public EngineBackend {
                                  std::getenv("AXD_TP2_NO_REPL_WO")[0] == '1');
     const bool force_repl_wo_env = (std::getenv("AXD_TP2_FORCE_REPL_WO") != nullptr &&
                                     std::getenv("AXD_TP2_FORCE_REPL_WO")[0] == '1');
+    size_t pre_free[2] = {0, 0};
+    exec_->run_both([&](int r) {
+      size_t fb = 0, tb = 0;
+      if (cudaMemGetInfo(&fb, &tb) == cudaSuccess) pre_free[r] = fb;
+      else (void)cudaGetLastError();
+    });
+    const uint64_t min_free_pre = std::min(pre_free[0], pre_free[1]);
+    uint64_t actual_extra_wo_bytes = 0;
     if (!no_repl_wo_env && (!p2p_is_nvlink_ || force_repl_wo_env)) {
       uint64_t extra_wo_bytes = 0;
       for (int l = 0; l < spec_.n_layer; ++l) {
@@ -2570,13 +2578,6 @@ class Fitq1Tp2Backend final : public EngineBackend {
         }
       }
       if (extra_wo_bytes > 0) {
-        size_t pre_free[2] = {0, 0};
-        exec_->run_both([&](int r) {
-          size_t fb = 0, tb = 0;
-          if (cudaMemGetInfo(&fb, &tb) == cudaSuccess) pre_free[r] = fb;
-          else (void)cudaGetLastError();
-        });
-        const uint64_t min_free_pre = std::min(pre_free[0], pre_free[1]);
         const uint64_t need_with_repl = plan_.total_vram_used_bytes + extra_wo_bytes + (512ull << 20);
         if (plan_.usable_vram_budget >= need_with_repl && min_free_pre >= need_with_repl) {
           for (int l = 0; l < spec_.n_layer; ++l) {
@@ -2587,6 +2588,7 @@ class Fitq1Tp2Backend final : public EngineBackend {
               any_wo_replicated_ = true;
             }
           }
+          actual_extra_wo_bytes = extra_wo_bytes;
         }
       }
     }
@@ -2596,18 +2598,29 @@ class Fitq1Tp2Backend final : public EngineBackend {
     slot_seq_len_.assign(static_cast<size_t>(max_slots_), 0);
     slot_max_seq_.assign(static_cast<size_t>(max_slots_), 0);
     int uniform_swa_win = 0;
+    uint64_t swa_kv_row_bytes_per_rank = 0;
     for (int l = 0; l < spec_.n_layer; ++l) {
       const auto& ls = spec_.layers[static_cast<size_t>(l)];
+      const auto& sm = shard_meta_[static_cast<size_t>(l)];
       if (ls.is_sliding) {
         uniform_swa_win = std::max(uniform_swa_win, ls.sliding_window);
         min_swa_win_ = (min_swa_win_ == 0) ? ls.sliding_window : std::min(min_swa_win_, ls.sliding_window);
+        uint64_t kv_row = 0;
+        if (kv_fp4_) {
+          kv_row = 2ull * (static_cast<uint64_t>(sm.kv_local >> 1) +
+                           static_cast<uint64_t>(sm.kv_local >> 5) * sizeof(__half));
+        } else if (kv_int8_) {
+          kv_row = 2ull * (static_cast<uint64_t>(sm.kv_local) +
+                           static_cast<uint64_t>(sm.n_head_kv_local) * sizeof(__half));
+        } else {
+          kv_row = 2ull * static_cast<uint64_t>(sm.kv_local) * sizeof(__half);
+        }
+        swa_kv_row_bytes_per_rank += kv_row;
       }
-      max_q_local_ = std::max(max_q_local_, shard_meta_[static_cast<size_t>(l)].q_local);
+      max_q_local_ = std::max(max_q_local_, sm.q_local);
       max_q_full_ = std::max(max_q_full_, ls.q_dim());
-      max_kv_local_ = std::max(max_kv_local_, shard_meta_[static_cast<size_t>(l)].kv_local);
-      max_n_ff_local_ = std::max({max_n_ff_local_,
-                                  shard_meta_[static_cast<size_t>(l)].ffn_n[0],
-                                  shard_meta_[static_cast<size_t>(l)].ffn_n[1]});
+      max_kv_local_ = std::max(max_kv_local_, sm.kv_local);
+      max_n_ff_local_ = std::max({max_n_ff_local_, sm.ffn_n[0], sm.ffn_n[1]});
     }
     has_swa_layers_ = (uniform_swa_win > 0);
     use_paged_kv_ = (max_slots_ > 1) && (cfg_.paged_kv_pool_tokens > 0 || plan_.paged_kv_global_blocks > 0);
@@ -2623,11 +2636,51 @@ class Fitq1Tp2Backend final : public EngineBackend {
     }
 
     int env_max_batch = 0;
-    if (const char* e = std::getenv("AXD_MAX_BATCH"); e && *e) {
-      env_max_batch = std::clamp(std::atoi(e), 64, 4096);
+    {
+      const char* e = std::getenv("AXD_MAX_BATCH");
+      if (!e || !*e) e = std::getenv("BXD_MAX_BATCH");
+      if (!e || !*e) e = std::getenv("VXD_MAX_BATCH");
+      if (e && *e) {
+        char* endp = nullptr;
+        const long parsed = std::strtol(e, &endp, 10);
+        if (endp != e && parsed > 0) {
+          const int clamped = static_cast<int>(std::clamp<long>(parsed, 64l, 4096l));
+          env_max_batch = std::max(64, (clamped / 64) * 64);
+        }
+      }
     }
-    int swa_slack = (env_max_batch > kPrefillChunkSize) ? env_max_batch : (max_slots_ > 1 ? 1024 : 4096);
+    const size_t per_tok_bytes =
+        static_cast<size_t>(spec_.n_embd) * 7 * sizeof(float) +
+        static_cast<size_t>(max_q_full_) * 3 * sizeof(float) +
+        static_cast<size_t>(max_n_ff_local_) * 2 * sizeof(float) +
+        static_cast<size_t>(std::max({spec_.n_embd, max_q_full_, max_n_ff_local_})) * 2 * sizeof(int8_t) +
+        static_cast<size_t>(spec_.n_embd) * 4 * sizeof(float);  // bulk comm headroom
+
+    int swa_slack = kPrefillChunkSize;
     if (has_swa_layers_ && !use_paged_kv_) {
+      // Honor explicit `AXD_MAX_BATCH` upper bound (e.g. `AXD_MAX_BATCH=512` stays at 512!) AND
+      // verify both GPUs have spare VRAM for extra SWA rows + activation workspace BEFORE allocating KV!
+      int want_slack = (env_max_batch > 0)
+                           ? std::max(kPrefillChunkSize, env_max_batch)
+                           : (max_slots_ > 1 ? 1024 : 4096);
+      if (want_slack > kPrefillChunkSize) {
+        const uint64_t plan_reserved = plan_.drafter_vram_bytes + plan_.opts.vision_vram_bytes;
+        const uint64_t extra_reserved = (cfg_.reserved_vram_after_engine > plan_reserved)
+                                            ? (cfg_.reserved_vram_after_engine - plan_reserved)
+                                            : 0ull;
+        const uint64_t base_budget = std::min<uint64_t>(plan_.usable_vram_budget, min_free_pre);
+        const uint64_t base_used = plan_.total_vram_used_bytes + actual_extra_wo_bytes + extra_reserved;
+        const uint64_t spare_vram = (base_budget > base_used) ? (base_budget - base_used) : 0ull;
+        while (want_slack > kPrefillChunkSize) {
+          const uint64_t extra_swa_bytes = static_cast<uint64_t>(want_slack - kPrefillChunkSize) *
+                                           swa_kv_row_bytes_per_rank *
+                                           static_cast<uint64_t>(max_slots_);
+          const uint64_t act_guard = static_cast<uint64_t>(want_slack) * per_tok_bytes + (512ull << 20);
+          if (spare_vram >= extra_swa_bytes + act_guard) break;
+          want_slack = std::max(kPrefillChunkSize, (want_slack / 2) & ~63);
+        }
+        swa_slack = want_slack;
+      }
       uniform_swa_ring_cap_ = std::min(cfg_.max_context, uniform_swa_win + swa_slack);
       uniform_swa_slot_stride_ = uniform_swa_ring_cap_ + kMaxSpecWindow + 8;
     }
@@ -2648,12 +2701,6 @@ class Fitq1Tp2Backend final : public EngineBackend {
     min_free = std::min(rank_free_after_weights_[0], rank_free_after_weights_[1]);
     const size_t reserve_b = static_cast<size_t>(cfg_.reserved_vram_after_engine) + (512ull << 20);
     const size_t avail_ws = (min_free > reserve_b) ? (min_free - reserve_b) : (128ull << 20);
-    const size_t per_tok_bytes =
-        static_cast<size_t>(spec_.n_embd) * 7 * sizeof(float) +
-        static_cast<size_t>(max_q_full_) * 3 * sizeof(float) +
-        static_cast<size_t>(max_n_ff_local_) * 2 * sizeof(float) +
-        static_cast<size_t>(std::max({spec_.n_embd, max_q_full_, max_n_ff_local_})) * 2 * sizeof(int8_t) +
-        static_cast<size_t>(spec_.n_embd) * 4 * sizeof(float);  // bulk comm headroom
     const int desired_mb = (env_max_batch > 0) ? env_max_batch : (max_slots_ > 1 ? 1024 : 4096);
     int chosen_mb = kPrefillChunkSize;
     for (int cand : {4096, 2048, 1024, 512, 256}) {
@@ -2662,10 +2709,13 @@ class Fitq1Tp2Backend final : public EngineBackend {
         break;
       }
     }
+    if (env_max_batch > 0) chosen_mb = std::min(chosen_mb, env_max_batch);
     if (has_swa_layers_ && !use_paged_kv_) {
       chosen_mb = std::min(chosen_mb, std::max(kPrefillChunkSize, swa_slack));
     }
-    max_batch_ = std::max(kPrefillChunkSize, chosen_mb);
+    max_batch_ = (env_max_batch > 0 && env_max_batch < kPrefillChunkSize)
+                     ? std::max(64, chosen_mb)
+                     : std::max(kPrefillChunkSize, chosen_mb);
     stats_.max_batch = max_batch_;
 
     // Reserve full `kMaxBatchTokens` (256) logit rows when free VRAM allows (`~100 MiB/GPU`),
@@ -2767,10 +2817,10 @@ class Fitq1Tp2Backend final : public EngineBackend {
     // Allocate activation & sampler workspaces on BOTH GPUs
     exec_->run_both([&](int r) {
       init_rank_workspace(r);
-      if (cfg_.allow_imma && !cfg_.exact_fp32_fitq) {
-        const int max_k_r = std::max({spec_.n_embd, max_q_full_, max_n_ff_local_});
-        vx::mistral5::fitq1::prealloc_m5_fitq1_imma4_scratch(max_batch_, max_k_r, ranks_[r].compute_stream);
-      }
+      const int max_k_r = std::max({spec_.n_embd, max_q_full_, max_n_ff_local_});
+      vx::mistral5::fitq1::prealloc_m5_fitq1_imma4_scratch(
+          max_batch_, max_k_r, ranks_[r].compute_stream,
+          /*alloc_imma4=*/(cfg_.allow_imma && !cfg_.exact_fp32_fitq), /*large_splitk=*/true);
     });
 
     const char* wo_mode_lbl = any_wo_replicated_
@@ -3572,12 +3622,7 @@ class Fitq1Tp2Backend final : public EngineBackend {
   }
 
   static bool imma4_attn_prefill_enabled() {
-    static int cached = -1;
-    if (cached < 0) {
-      const char* env = std::getenv("AXD_IMMA4_MODE");
-      cached = (env && env[0] != '\0') ? ((std::atoi(env) >= 2) ? 1 : 0) : 1;
-    }
-    return cached != 0;
+    return vx::mistral5::fitq1::fitq1_imma4_mode_active() >= 2;
   }
 
   // ---- Adaptive 3-Tier Collective Dispatch (P2P-LL128 OR 1CTA-LL128 + Graph Hardware Host-DMA) ----
@@ -5017,7 +5062,11 @@ class Fitq1Tp2Backend final : public EngineBackend {
             (void)cudaStreamDestroy(rs.comm_rx_stream);
             rs.comm_rx_stream = nullptr;
           }
-          if (rs.compute_stream) { (void)cudaStreamDestroy(rs.compute_stream); rs.compute_stream = nullptr; }
+          if (rs.compute_stream) {
+            vx::mistral5::fitq1::release_m5_fitq1_scratch(rs.compute_stream);
+            (void)cudaStreamDestroy(rs.compute_stream);
+            rs.compute_stream = nullptr;
+          }
         });
       } catch (...) {
       }

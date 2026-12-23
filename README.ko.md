@@ -347,11 +347,13 @@ python3 tools/fitq128/convert_hf_dflash_fitq.py \
 
 **`v0.8.2` 네이티브 Ampere `sm_86` INT4 텐서 코어 `FITQ-SP8`** (`64×128` + 0-스필 16-LDSM `64×256` + 82-SM `2 CTAs/SM` Split-K: `axd kcheck` `FITQ_T4 GU` **`158.3 TOP/s` `1.51×`**, `T3P5 GU` **`153.2 TOP/s` `1.47×`**, `T4 DN` **`128.2 TOP/s` `1.51×`**, `T3P5 DF` **`71.5 TOP/s` `1.29×`**)과 `D=256/512` 텐서 코어 `FlashPrefill` 결합 실측치입니다:
 
-| 입력 길이 (`axd vx-prefill`) | `v0.8.0` INT8 KV | **`v0.8.2` INT8 KV (`1,959.1 MiB`, Best-of-3)** | `v0.8.0` 대비 | `v0.8.0` FP4 KV | **`v0.8.2` FP4 KV (`1,068.6 MiB`, Best-of-3)** | `v0.8.0` 대비 |
+| 입력 길이 (`axd vx-prefill`) | `v0.8.0` INT8 KV | **`v0.8.2` INT8 KV (Best-of-3)** | `v0.8.0` 대비 | `v0.8.0` FP4 KV | **`v0.8.2` FP4 KV (Best-of-3)** | `v0.8.0` 대비 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
 | **`4K`** (`4,096 tok`) | `1,449.3 tok/s` | **`2,072.5 tok/s`** (`1.98 s`) | **`+43.0%`** | `1,362.9 tok/s` | **`1,892.9 tok/s`** (`2.16 s`) | **`+38.9%`** |
 | **`16K`** (`16,384 tok`) | `1,207.0 tok/s` | **`1,610.2 tok/s`** (`10.17 s`) | **`+33.4%`** | `1,092.0 tok/s` | **`1,402.9 tok/s`** (`11.68 s`) | **`+28.5%`** |
 | **`32K`** (`32,768 tok`) | `998.5 tok/s` | **`1,251.5 tok/s`** (`26.18 s`) | **`+25.3%`** | `867.2 tok/s` | **`1,062.2 tok/s`** (`30.85 s`) | **`+22.5%`** |
+
+*(KV 참고, `--ctx 32832` 기준: `axd plan` 512행 SWA 기본 예산은 INT8 `1,959.1 MiB` / FP4 `1,068.6 MiB`이며, 런타임 `max_batch=4096` 자동 승격 시 50개 SWA 링 여유분이 4,096행으로 확장되어 실할당은 INT8 `3,320.5 MiB` / FP4 `1,856.1 MiB`가 되고 VRAM 여유가 부족하면 자동으로 512행까지 축소됩니다.)*
 
 | 문맥 길이 (`ctx`) 및 KV 모드 (`axd plan`, `DFlash` ON) | KV 캐시 VRAM | 일반 FP16 KV 대비 절감 | 총 VRAM (`23.10 GiB` Linux) | 24GB 풀-VRAM 여유 |
 | :--- | ---: | ---: | ---: | :---: |
@@ -656,7 +658,7 @@ Non-P2P `2× RTX 3090`에서 **`TP=2 Host-DMA (replicated+AG1)`는 모든 `M=1` 
 - **듀얼 백엔드 `mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32` 커널**:
   - **공식 `FITQ 1.0` (`.fitq`)**: 레지스터 스필 `0 B`의 `64×256×128` + `128×128×128` `s4×s4` 텐서 코어 커널, 0-스필 `m5_fitq1_pack_i8_to_s4_row_kernel`, 단일 `IMAD` (`0x04AB04ABu`) `T3P5` 언패킹 (RTX 3090 **`245.0 TOP/s`** / RTX 3060 **`82.5 TOP/s`**).
   - **`FITQ-128` (`.gguf`)**: `64×128` 및 16-LDSM 2-패스 `64×256` (`FITQ_T3P5` 스필 `0 B`), 하프-워프 `k_pack_fitq_act128_to_s4` (`REG:30 STACK:0`), 코얼레싱 `STG.128` 에필로그, 병렬 `FMUL(as*sc) || I2F -> FFMA` (RTX 3090 **`158.3 TOP/s`** / RTX 3060 **`59.4 TOP/s`**).
-- **82-SM `2 CTAs/SM` 웨이브-테일 Split-K 및 여유 VRAM 게이트 스크래치**: `wave_sz = 2 * sms`로 좁은 `N` 차원의 `W_down` 테일 웨이브를 제거(`FITQ_T4 DN` `+19.7%` → `128.2 TOP/s`)하며, CUDA Graph 캡처 전 엔진 초기화 시점에 여유 VRAM 게이트 기반 Split-K 스크래치(`FITQ 1.0` `42 MiB` / `FITQ-128` `52 MiB`)를 사전 할당합니다.
+- **82-SM `2 CTAs/SM` 웨이브-테일 Split-K 및 스트림 소유 여유 VRAM 게이트 스크래치**: `wave_sz = 2 * sms`로 좁은 `N` 차원의 `W_down` 테일 웨이브를 제거(`FITQ_T4 DN` `+19.7%` → `128.2 TOP/s`)하며, 엔진 초기화 시점에 `(device, stream)`별 고정 IMMA4 + 여유 VRAM 게이트 Split-K 스크래치(`FITQ 1.0` `42 MiB` / `FITQ-128` `52 MiB`)를 스트림 순서 보장 `cudaMemsetAsync`로 사전 할당하고 CUDA Graph 캡처 안전성 및 엔진 종료 시 명시적 해제를 보장합니다.
 - **엄격한 프리필 전용 게이팅 (`AXD_IMMA4_MODE=0|1|2`, 기본 `2`)**: `allow_attn_imma4` (`Fitq1EngineBackend` / `Fitq1Tp2Backend`) 및 `cur_prefill_imma4` `ScopedFlag` (`HybridEngine`)로 INT4를 프리필 청크(`M >= 65`)에만 엄격히 제한하고, 단일/배치 디코드·DFlash 검증·5레이어 DFlash 드래프터는 정밀 INT8을 유지해 `parity=16/16` 및 `lossless=yes`를 보장합니다.
 - **자동 `max_batch=4096` 풀-VRAM 승격 및 Windows WDDM 커밋 가드**: 전 모델군 단일 슬롯 풀-VRAM 환경에서 SWA 링 여유 및 VRAM 가드를 확인해 `max_batch_`를 최대 `4096`으로 자동 승격해 `4K–32K` 프리필의 가중치 읽기를 상각하며, `dense_planner.cpp` 및 양쪽 엔진에서 Windows WDDM `unpack_u8_budget`을 `commit_avail`로 클램핑해 다중 프로세스 환경의 가상 커밋 OOM을 원천 차단합니다.
 

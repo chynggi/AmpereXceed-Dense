@@ -193,8 +193,10 @@ void resolve_auto_devices(const axd::model::DenseModelSpec& model_spec,
                           bool use_dflash,
                           std::vector<int>& devices_list,
                           int& primary_device,
-                          bool& out_tp_nvlink) {
+                          bool& out_tp_nvlink,
+                          bool& out_tp_p2p) {
   out_tp_nvlink = false;
+  out_tp_p2p = false;
   if (pr.gpus.size() >= 2) {
     std::vector<int> all_ids;
     std::vector<double> solo_h2d;
@@ -242,6 +244,7 @@ void resolve_auto_devices(const axd::model::DenseModelSpec& model_spec,
         devices_list = sel.devices;
         primary_device = devices_list[0];
         out_tp_nvlink = sel.tp_nvlink;
+        out_tp_p2p = sel.tp_p2p;
         std::printf("[TOPO] --devices auto -> GPUs [");
         for (size_t i = 0; i < devices_list.size(); ++i) std::printf("%s%d", i ? "," : "", devices_list[i]);
         std::printf("] (%s)\n", sel.reason.c_str());
@@ -511,12 +514,15 @@ int cmd_plan(int argc, char** argv) {
     if (plan_devices_auto) {
       int pdev = 0;
       bool nv = false;
+      bool p2p = false;
       resolve_auto_devices(mspec, pr, popts, popts.parallel_pref, popts.tp_link_mode,
                            popts.drafter_vram_bytes, popts.drafter_vram_bytes > 0,
-                           popts.devices, pdev, nv);
+                           popts.devices, pdev, nv, p2p);
       popts.tp_nvlink = nv;
+      popts.tp_p2p = p2p;
     } else if (popts.devices.size() == 2 && popts.parallel_pref != axd::plan::ParallelPref::Pipeline) {
       popts.tp_nvlink = vx::probe::all_pairs_nvlink(popts.devices);
+      popts.tp_p2p = popts.tp_nvlink || vx::probe::all_pairs_p2p(popts.devices);
     }
 #else
     vx::probe::probe_gpus_driver_fallback(pr, o);
@@ -1468,9 +1474,11 @@ int cmd_run(int argc, char** argv) {
   popts.cpu_geglu_skip_ratio = geglu_skip;
   popts.dma_share_override = dma_ratio;
   bool resolved_tp_nvlink = false;
+  bool resolved_tp_p2p = false;
   if (devices_auto) {
     resolve_auto_devices(model_spec, pr, popts, parallel_pref, tp_link_mode,
-                         drafter_vram_reserve, use_dflash, devices_list, device, resolved_tp_nvlink);
+                         drafter_vram_reserve, use_dflash, devices_list, device,
+                         resolved_tp_nvlink, resolved_tp_p2p);
     hw = axd::plan::envelope_from_probe(pr, device);
     gpu_pci_id.clear();
     for (const auto& g : pr.gpus) {
@@ -1480,12 +1488,14 @@ int cmd_run(int argc, char** argv) {
   axd::plan::validate_parallel_devices(parallel_pref, devices_list, "axd run");
   if (!devices_auto && devices_list.size() == 2 && parallel_pref != axd::plan::ParallelPref::Pipeline) {
     resolved_tp_nvlink = vx::probe::all_pairs_nvlink(devices_list);
+    resolved_tp_p2p = resolved_tp_nvlink || vx::probe::all_pairs_p2p(devices_list);
   }
   popts.devices = devices_list;
   for (int d : devices_list) {
     popts.device_vram_free_bytes.push_back(axd::plan::envelope_from_probe(pr, d).vram_free_bytes);
   }
   popts.tp_nvlink = resolved_tp_nvlink;
+  popts.tp_p2p = resolved_tp_p2p;
   popts.tp_keep_full_head_on_rank0 = (devices_list.size() == 2 && parallel_pref != axd::plan::ParallelPref::Pipeline && use_dflash);
   auto splan = axd::plan::build_split_plan(model_spec, hw, popts);
   const bool auto_wide_spec = (drafter_arg != "none") && (spec_m <= 0) &&
@@ -2044,20 +2054,24 @@ int cmd_serve(int argc, char** argv) {
   popts.cpu_geglu_skip_ratio = geglu_skip;
   popts.dma_share_override = dma_ratio;
   bool resolved_tp_nvlink = false;
+  bool resolved_tp_p2p = false;
   if (devices_auto) {
     resolve_auto_devices(model_spec, pr, popts, parallel_pref, tp_link_mode,
-                         drafter_vram_reserve, use_dflash, devices_list, device, resolved_tp_nvlink);
+                         drafter_vram_reserve, use_dflash, devices_list, device,
+                         resolved_tp_nvlink, resolved_tp_p2p);
     hw = axd::plan::envelope_from_probe(pr, device);
   }
   axd::plan::validate_parallel_devices(parallel_pref, devices_list, "axd serve");
   if (!devices_auto && devices_list.size() == 2 && parallel_pref != axd::plan::ParallelPref::Pipeline) {
     resolved_tp_nvlink = vx::probe::all_pairs_nvlink(devices_list);
+    resolved_tp_p2p = resolved_tp_nvlink || vx::probe::all_pairs_p2p(devices_list);
   }
   popts.devices = devices_list;
   for (int d : devices_list) {
     popts.device_vram_free_bytes.push_back(axd::plan::envelope_from_probe(pr, d).vram_free_bytes);
   }
   popts.tp_nvlink = resolved_tp_nvlink;
+  popts.tp_p2p = resolved_tp_p2p;
   popts.tp_keep_full_head_on_rank0 = (devices_list.size() == 2 && parallel_pref != axd::plan::ParallelPref::Pipeline && use_dflash);
   auto splan = axd::plan::build_split_plan(model_spec, hw, popts);
   const bool auto_wide_spec = (drafter_arg != "none") && (spec_m <= 0) &&
@@ -2278,18 +2292,22 @@ int cmd_chat(int argc, char** argv) {
   popts.drafter_vram_bytes = drafter_vram_reserve;
   popts.wddm_margin_bytes = vram_margin_bytes;
   bool resolved_tp_nvlink = false;
+  bool resolved_tp_p2p = false;
   if (devices_auto) {
     resolve_auto_devices(model_spec, pr, popts, parallel_pref, tp_link_mode,
-                         drafter_vram_reserve, use_dflash, devices_list, device, resolved_tp_nvlink);
+                         drafter_vram_reserve, use_dflash, devices_list, device,
+                         resolved_tp_nvlink, resolved_tp_p2p);
     hw = axd::plan::envelope_from_probe(pr, device);
   }
   axd::plan::validate_parallel_devices(parallel_pref, devices_list, "axd chat");
   if (!devices_auto && devices_list.size() == 2 && parallel_pref != axd::plan::ParallelPref::Pipeline) {
     resolved_tp_nvlink = vx::probe::all_pairs_nvlink(devices_list);
+    resolved_tp_p2p = resolved_tp_nvlink || vx::probe::all_pairs_p2p(devices_list);
   }
   popts.devices = devices_list;
   for (int d : devices_list) popts.device_vram_free_bytes.push_back(axd::plan::envelope_from_probe(pr, d).vram_free_bytes);
   popts.tp_nvlink = resolved_tp_nvlink;
+  popts.tp_p2p = resolved_tp_p2p;
   popts.tp_keep_full_head_on_rank0 = (devices_list.size() == 2 && parallel_pref != axd::plan::ParallelPref::Pipeline && use_dflash);
   auto splan = axd::plan::build_split_plan(model_spec, hw, popts);
 
@@ -2680,18 +2698,22 @@ int cmd_bench_serve(int argc, char** argv) {
   popts.drafter_vram_bytes = drafter_vram_reserve;
   popts.wddm_margin_bytes = vram_margin_bytes;
   bool resolved_tp_nvlink = false;
+  bool resolved_tp_p2p = false;
   if (devices_auto) {
     resolve_auto_devices(model_spec, pr, popts, parallel_pref, tp_link_mode,
-                         drafter_vram_reserve, use_dflash, devices_list, device, resolved_tp_nvlink);
+                         drafter_vram_reserve, use_dflash, devices_list, device,
+                         resolved_tp_nvlink, resolved_tp_p2p);
     hw = axd::plan::envelope_from_probe(pr, device);
   }
   axd::plan::validate_parallel_devices(parallel_pref, devices_list, "axd bench-serve");
   if (!devices_auto && devices_list.size() == 2 && parallel_pref != axd::plan::ParallelPref::Pipeline) {
     resolved_tp_nvlink = vx::probe::all_pairs_nvlink(devices_list);
+    resolved_tp_p2p = resolved_tp_nvlink || vx::probe::all_pairs_p2p(devices_list);
   }
   popts.devices = devices_list;
   for (int d : devices_list) popts.device_vram_free_bytes.push_back(axd::plan::envelope_from_probe(pr, d).vram_free_bytes);
   popts.tp_nvlink = resolved_tp_nvlink;
+  popts.tp_p2p = resolved_tp_p2p;
   popts.tp_keep_full_head_on_rank0 = (devices_list.size() == 2 && parallel_pref != axd::plan::ParallelPref::Pipeline && use_dflash);
   auto splan = axd::plan::build_split_plan(model_spec, hw, popts);
   const std::string plan_txt = axd::plan::format_split_plan(model_spec, splan);

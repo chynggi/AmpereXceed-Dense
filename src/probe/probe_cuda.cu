@@ -1338,4 +1338,22 @@ bool all_pairs_nvlink(const std::vector<int>& devs) {
   return true;
 }
 
+bool all_pairs_p2p(const std::vector<int>& devs) {
+  const size_t n = devs.size();
+  if (n < 2) return false;
+  for (size_t i = 0; i < n; ++i) {
+    for (size_t j = i + 1; j < n; ++j) {
+      const int da = devs[i], db = devs[j];
+      if (da == db) continue;
+      int ok_ab = 0, ok_ba = 0;
+      if (cudaDeviceCanAccessPeer(&ok_ab, da, db) != cudaSuccess || !ok_ab ||
+          cudaDeviceCanAccessPeer(&ok_ba, db, da) != cudaSuccess || !ok_ba) {
+        (void)cudaGetLastError();
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 }  // namespace vx::probe

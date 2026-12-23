@@ -30,10 +30,17 @@ namespace axd::kern::tp2 {
 
 inline constexpr int kLl128RingSlots = 4;
 inline constexpr int kLl128ElemsPerCta = 512;
-inline constexpr int kLl128MaxElemsF16 = static_cast<int>(axd::multi::kP2pLl128F16MaxElems);  // 2M elems (covers M=256 * D=6656 = 1.70M in 1 CUDA Graph launch!)
-inline constexpr int kLl128MaxElemsF32 = static_cast<int>(axd::multi::kP2pLl128F32MaxElems);  // 512K elems in exact FP32 mode (covers M=64 * D=6656)
-inline constexpr int kLl128MaxBlksF16 = (kLl128MaxElemsF16 + kLl128ElemsPerCta - 1) / kLl128ElemsPerCta;  // 4096
-inline constexpr int kLl128MaxBlksF32 = (kLl128MaxElemsF32 + kLl128ElemsPerCta - 1) / kLl128ElemsPerCta;  // 1024
+inline constexpr int kP2p1CtaMaxElems = static_cast<int>(axd::multi::kP2p1CtaMaxElems);                // 16K elems (Tier-1 1-CTA P2P)
+inline constexpr int kPcieP2pBoundedMaxElems = static_cast<int>(axd::multi::kPcieP2pBoundedMaxElems);    // 128K elems (Tier-2 <=16-CTA PCIe P2P)
+inline constexpr int kNvLinkP2pBoundedMaxElems = static_cast<int>(axd::multi::kNvLinkP2pBoundedMaxElems);// 512K elems (Tier-2 <=64-CTA NVLink P2P)
+inline constexpr int kPcieP2pBoundedF32MaxElems = static_cast<int>(axd::multi::kPcieP2pBoundedF32MaxElems);
+inline constexpr int kNvLinkP2pBoundedF32MaxElems = static_cast<int>(axd::multi::kNvLinkP2pBoundedF32MaxElems);
+inline constexpr int kPcieP2pCtaCap = axd::multi::kPcieP2pCtaCap;
+inline constexpr int kNvLinkP2pCtaCap = axd::multi::kNvLinkP2pCtaCap;
+inline constexpr int kLl128MaxElemsF16 = static_cast<int>(axd::multi::kP2pLl128F16MaxElems);
+inline constexpr int kLl128MaxElemsF32 = static_cast<int>(axd::multi::kP2pLl128F32MaxElems);
+inline constexpr int kLl128MaxBlksF16 = (kLl128MaxElemsF16 + kLl128ElemsPerCta - 1) / kLl128ElemsPerCta;
+inline constexpr int kLl128MaxBlksF32 = (kLl128MaxElemsF32 + kLl128ElemsPerCta - 1) / kLl128ElemsPerCta;
 
 // Adaptive 3-Tier PCIe Host-DMA constants (for non-P2P / NODE / PHB multi-GPU topologies):
 //   Tier 1 (n <= kHostLl1281CtaMaxElems)  : 1-CTA Single-Flag Block-Scaled LL128-F16 (1x 64B flag, 20-30 us)
@@ -68,7 +75,8 @@ struct Ll128RingLayout {
   static constexpr Ll128RingLayout make_sized(int max_el, bool exact_f32) noexcept {
     Ll128RingLayout lo{};
     lo.max_elems = max_el;
-    lo.max_blks = (lo.max_elems + kLl128ElemsPerCta - 1) / kLl128ElemsPerCta;
+    const int raw_blks = (lo.max_elems + kLl128ElemsPerCta - 1) / kLl128ElemsPerCta;
+    lo.max_blks = (raw_blks < kNvLinkP2pCtaCap) ? kNvLinkP2pCtaCap : raw_blks;
     lo.elem_bytes = exact_f32 ? sizeof(float) : sizeof(__half);
     const size_t raw_data = static_cast<size_t>(lo.max_elems) * lo.elem_bytes;
     lo.flag_byte_off = (raw_data + 255ULL) & ~255ULL;
@@ -843,6 +851,7 @@ __device__ __forceinline__ float tp2_cta256_max(float v, float sm_warp[8]) {
   return sm_warp[0];
 }
 
+template <bool BACKOFF_SLEEP = true>
 __device__ __forceinline__ bool tp2_wait_seq_fast(const uint32_t* flag_seq,
                                                   uint32_t seq,
                                                   unsigned long long timeout_ns = 15ULL * 1000ULL * 1000ULL * 1000ULL) {
@@ -850,7 +859,7 @@ __device__ __forceinline__ bool tp2_wait_seq_fast(const uint32_t* flag_seq,
   uint32_t spins = 0u;
   while (tp2_ld_u32_acq_sys(flag_seq) != seq) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-    __nanosleep(16);
+    if constexpr (BACKOFF_SLEEP) __nanosleep(16);
 #endif
     if ((++spins & 16383u) == 0u) {
       if (!t_end) {
@@ -861,6 +870,547 @@ __device__ __forceinline__ bool tp2_wait_seq_fast(const uint32_t* flag_seq,
     }
   }
   return true;
+}
+
+// ============================================================================
+// 6A. Deadlock-Free Bounded-CTA Direct-Push P2P & Host-Ring Collectives
+//     (Tier 1: grid=1 single-flag; Tier 2: 2..cta_cap <= min_sm_count CTAs)
+// ============================================================================
+// Each CTA `b = blockIdx.x` owns ONE contiguous 8-elem-aligned slice `[c_begin, c_end)` of `uint4` chunks,
+// writes coalesced `st.global.wt.v4.u32` directly to peer VRAM (or host ring), signals ONE 64B cacheline flag
+// `my_flag[b]`, polls ONE local flag `peer_flag[b]`, and reduces/scatters bit-symmetrically (Rank 0 == Rank 1).
+// Because `grid <= cta_cap <= min_sm_count`, 100% SM co-residency is guaranteed -> ZERO wave-deadlock hazard!
+template <bool IS_HOST_RING, bool ADD_TO_DST>
+static __global__ void __launch_bounds__(256) k_tp2_bounded_allreduce_f16(
+    uint8_t* __restrict__ write_ring_base,
+    const uint8_t* __restrict__ read_ring_base,
+    size_t slice_bytes,
+    size_t flag_byte_off,
+    int rank,
+    const uint32_t* __restrict__ d_epoch,
+    int sync_id,
+    const float* __restrict__ src_buf,
+    float* __restrict__ dst_buf,
+    int64_t n,
+    uint32_t* __restrict__ d_timeout_flag,
+    unsigned long long timeout_ns) {
+  __shared__ float sm_warp[8];
+  __shared__ float sm_peer_scale;
+  __shared__ int sm_timed_out;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int b = static_cast<int>(blockIdx.x);
+  const int g = static_cast<int>(gridDim.x);
+  const int64_t n8 = n >> 3;
+  const int tail = static_cast<int>(n & 7);
+  const int64_t total_chunks = n8 + (tail > 0 ? 1 : 0);
+  const int64_t c_begin = (total_chunks * b) / g;
+  const int64_t c_end = (total_chunks * (b + 1)) / g;
+  const int64_t full_end = (c_end > n8) ? n8 : c_end;
+  const bool has_tail = (tail > 0) && (c_end > n8);
+
+  const uint32_t ep = *d_epoch;
+  const uint32_t seq = (ep << 10) | static_cast<uint32_t>(sync_id & 0x3FF);
+  const int slot = sync_id & (kLl128RingSlots - 1);
+
+  uint8_t* wr_slice = IS_HOST_RING
+                          ? (write_ring_base + (static_cast<size_t>(slot) * 2ULL + static_cast<size_t>(rank)) * slice_bytes)
+                          : (write_ring_base + static_cast<size_t>(slot) * slice_bytes);
+  const uint8_t* rd_slice = IS_HOST_RING
+                                ? (read_ring_base + (static_cast<size_t>(slot) * 2ULL + static_cast<size_t>(1 - rank)) * slice_bytes)
+                                : (read_ring_base + static_cast<size_t>(slot) * slice_bytes);
+
+  float mx = 0.0f;
+  for (int64_t i = c_begin + tid; i < full_end; i += 256) {
+    const float4* s4 = reinterpret_cast<const float4*>(src_buf + (i << 3));
+    const float4 a0 = __ldg(s4 + 0);
+    const float4 a1 = __ldg(s4 + 1);
+    mx = fmaxf(mx, fmaxf(fmaxf(fabsf(a0.x), fabsf(a0.y)), fmaxf(fabsf(a0.z), fabsf(a0.w))));
+    mx = fmaxf(mx, fmaxf(fmaxf(fabsf(a1.x), fabsf(a1.y)), fmaxf(fabsf(a1.z), fabsf(a1.w))));
+  }
+  if (has_tail && tid < tail) {
+    mx = fmaxf(mx, fabsf(__ldg(src_buf + (n8 << 3) + tid)));
+  }
+  const float my_scale = tp2_choose_f16_blk_scale(tp2_cta256_max(mx, sm_warp));
+  const float inv_scale = 1.0f / my_scale;
+
+  uint4* wr_u4 = reinterpret_cast<uint4*>(wr_slice);
+  for (int64_t i = c_begin + tid; i < full_end; i += 256) {
+    const float4* s4 = reinterpret_cast<const float4*>(src_buf + (i << 3));
+    const float4 a0 = __ldg(s4 + 0);
+    const float4 a1 = __ldg(s4 + 1);
+    const __half2 h0 = __floats2half2_rn(a0.x * inv_scale, a0.y * inv_scale);
+    const __half2 h1 = __floats2half2_rn(a0.z * inv_scale, a0.w * inv_scale);
+    const __half2 h2 = __floats2half2_rn(a1.x * inv_scale, a1.y * inv_scale);
+    const __half2 h3 = __floats2half2_rn(a1.z * inv_scale, a1.w * inv_scale);
+    tp2_st_u4_wt(wr_u4 + i,
+                 make_uint4(*reinterpret_cast<const uint32_t*>(&h0),
+                            *reinterpret_cast<const uint32_t*>(&h1),
+                            *reinterpret_cast<const uint32_t*>(&h2),
+                            *reinterpret_cast<const uint32_t*>(&h3)));
+  }
+  if (has_tail && tid == 0) {
+    float tv[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    for (int j = 0; j < tail; ++j) tv[j] = src_buf[(n8 << 3) + j];
+    const __half2 h0 = __floats2half2_rn(tv[0] * inv_scale, tv[1] * inv_scale);
+    const __half2 h1 = __floats2half2_rn(tv[2] * inv_scale, tv[3] * inv_scale);
+    const __half2 h2 = __floats2half2_rn(tv[4] * inv_scale, tv[5] * inv_scale);
+    const __half2 h3 = __floats2half2_rn(tv[6] * inv_scale, tv[7] * inv_scale);
+    tp2_st_u4_wt(wr_u4 + n8,
+                 make_uint4(*reinterpret_cast<const uint32_t*>(&h0),
+                            *reinterpret_cast<const uint32_t*>(&h1),
+                            *reinterpret_cast<const uint32_t*>(&h2),
+                            *reinterpret_cast<const uint32_t*>(&h3)));
+  }
+
+  __syncthreads();
+  if (tid == 0) {
+    sm_timed_out = 0;
+    Ll128Flag* my_flag = reinterpret_cast<Ll128Flag*>(wr_slice + flag_byte_off) + b;
+    tp2_st_f32_wt(&my_flag->scale, my_scale);
+    __threadfence_system();
+    tp2_st_u32_rel_sys(&my_flag->seq, seq);
+
+    const Ll128Flag* peer_flag = reinterpret_cast<const Ll128Flag*>(rd_slice + flag_byte_off) + b;
+    if (!tp2_wait_seq_fast<IS_HOST_RING>(&peer_flag->seq, seq, timeout_ns)) {
+      sm_timed_out = 1;
+      sm_peer_scale = 1.0f;
+      if (d_timeout_flag) *d_timeout_flag = 1u;
+    } else {
+      sm_peer_scale = tp2_ld_f32_cv(&peer_flag->scale);
+    }
+  }
+  __syncthreads();
+  if (sm_timed_out) return;
+
+  const float pscale = sm_peer_scale;
+  const uint4* rd_u4 = reinterpret_cast<const uint4*>(rd_slice);
+  for (int64_t i = c_begin + tid; i < full_end; i += 256) {
+    const int64_t e0 = i << 3;
+    const uint4 raw = tp2_ld_u4_cv(rd_u4 + i);
+    const float2 p0 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+    const float2 p1 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+    const float2 p2 = __half22float2(*reinterpret_cast<const __half2*>(&raw.z));
+    const float2 p3 = __half22float2(*reinterpret_cast<const __half2*>(&raw.w));
+
+    const float4* s4 = reinterpret_cast<const float4*>(src_buf + e0);
+    const float4 a0 = __ldg(s4 + 0);
+    const float4 a1 = __ldg(s4 + 1);
+    const float2 q0 = __half22float2(__floats2half2_rn(a0.x * inv_scale, a0.y * inv_scale));
+    const float2 q1 = __half22float2(__floats2half2_rn(a0.z * inv_scale, a0.w * inv_scale));
+    const float2 q2 = __half22float2(__floats2half2_rn(a1.x * inv_scale, a1.y * inv_scale));
+    const float2 q3 = __half22float2(__floats2half2_rn(a1.z * inv_scale, a1.w * inv_scale));
+
+    const float o0 = q0.x * my_scale + p0.x * pscale;
+    const float o1 = q0.y * my_scale + p0.y * pscale;
+    const float o2 = q1.x * my_scale + p1.x * pscale;
+    const float o3 = q1.y * my_scale + p1.y * pscale;
+    const float o4 = q2.x * my_scale + p2.x * pscale;
+    const float o5 = q2.y * my_scale + p2.y * pscale;
+    const float o6 = q3.x * my_scale + p3.x * pscale;
+    const float o7 = q3.y * my_scale + p3.y * pscale;
+
+    float4* d4 = reinterpret_cast<float4*>(dst_buf + e0);
+    if constexpr (ADD_TO_DST) {
+      const float4 e_0 = d4[0];
+      const float4 e_1 = d4[1];
+      d4[0] = make_float4(e_0.x + o0, e_0.y + o1, e_0.z + o2, e_0.w + o3);
+      d4[1] = make_float4(e_1.x + o4, e_1.y + o5, e_1.z + o6, e_1.w + o7);
+    } else {
+      d4[0] = make_float4(o0, o1, o2, o3);
+      d4[1] = make_float4(o4, o5, o6, o7);
+    }
+  }
+  if (has_tail && tid == 0) {
+    const uint4 raw = tp2_ld_u4_cv(rd_u4 + n8);
+    const float2 p0 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+    const float2 p1 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+    const float2 p2 = __half22float2(*reinterpret_cast<const __half2*>(&raw.z));
+    const float2 p3 = __half22float2(*reinterpret_cast<const __half2*>(&raw.w));
+    const float pv[8] = {p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y};
+    for (int j = 0; j < tail; ++j) {
+      const int64_t idx = (n8 << 3) + j;
+      const float sv = __half2float(__float2half_rn(src_buf[idx] * inv_scale)) * my_scale;
+      const float o = sv + pv[j] * pscale;
+      if constexpr (ADD_TO_DST) dst_buf[idx] += o;
+      else dst_buf[idx] = o;
+    }
+  }
+}
+
+template <bool IS_HOST_RING, bool ADD_TO_DST>
+static __global__ void __launch_bounds__(256) k_tp2_bounded_allreduce_f32(
+    uint8_t* __restrict__ write_ring_base,
+    const uint8_t* __restrict__ read_ring_base,
+    size_t slice_bytes,
+    size_t flag_byte_off,
+    int rank,
+    const uint32_t* __restrict__ d_epoch,
+    int sync_id,
+    const float* __restrict__ src_buf,
+    float* __restrict__ dst_buf,
+    int64_t n,
+    uint32_t* __restrict__ d_timeout_flag,
+    unsigned long long timeout_ns) {
+  __shared__ int sm_timed_out;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int b = static_cast<int>(blockIdx.x);
+  const int g = static_cast<int>(gridDim.x);
+  const int64_t n8 = n >> 3;
+  const int tail = static_cast<int>(n & 7);
+  const int64_t total_chunks = n8 + (tail > 0 ? 1 : 0);
+  const int64_t c_begin = (total_chunks * b) / g;
+  const int64_t c_end = (total_chunks * (b + 1)) / g;
+  const int64_t full_end = (c_end > n8) ? n8 : c_end;
+  const bool has_tail = (tail > 0) && (c_end > n8);
+
+  const uint32_t ep = *d_epoch;
+  const uint32_t seq = (ep << 10) | static_cast<uint32_t>(sync_id & 0x3FF);
+  const int slot = sync_id & (kLl128RingSlots - 1);
+
+  uint8_t* wr_slice = IS_HOST_RING
+                          ? (write_ring_base + (static_cast<size_t>(slot) * 2ULL + static_cast<size_t>(rank)) * slice_bytes)
+                          : (write_ring_base + static_cast<size_t>(slot) * slice_bytes);
+  const uint8_t* rd_slice = IS_HOST_RING
+                                ? (read_ring_base + (static_cast<size_t>(slot) * 2ULL + static_cast<size_t>(1 - rank)) * slice_bytes)
+                                : (read_ring_base + static_cast<size_t>(slot) * slice_bytes);
+
+  uint4* wr_u4 = reinterpret_cast<uint4*>(wr_slice);
+  for (int64_t i = c_begin + tid; i < full_end; i += 256) {
+    const float4* s4 = reinterpret_cast<const float4*>(src_buf + (i << 3));
+    const float4 a0 = __ldg(s4 + 0);
+    const float4 a1 = __ldg(s4 + 1);
+    const int64_t u4_base = i << 1;
+    tp2_st_u4_wt(wr_u4 + u4_base + 0,
+                 make_uint4(__float_as_uint(a0.x), __float_as_uint(a0.y),
+                            __float_as_uint(a0.z), __float_as_uint(a0.w)));
+    tp2_st_u4_wt(wr_u4 + u4_base + 1,
+                 make_uint4(__float_as_uint(a1.x), __float_as_uint(a1.y),
+                            __float_as_uint(a1.z), __float_as_uint(a1.w)));
+  }
+  if (has_tail && tid == 0) {
+    float tv[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    for (int j = 0; j < tail; ++j) tv[j] = src_buf[(n8 << 3) + j];
+    const int64_t u4_base = n8 << 1;
+    tp2_st_u4_wt(wr_u4 + u4_base + 0,
+                 make_uint4(__float_as_uint(tv[0]), __float_as_uint(tv[1]),
+                            __float_as_uint(tv[2]), __float_as_uint(tv[3])));
+    tp2_st_u4_wt(wr_u4 + u4_base + 1,
+                 make_uint4(__float_as_uint(tv[4]), __float_as_uint(tv[5]),
+                            __float_as_uint(tv[6]), __float_as_uint(tv[7])));
+  }
+
+  __syncthreads();
+  if (tid == 0) {
+    sm_timed_out = 0;
+    Ll128Flag* my_flag = reinterpret_cast<Ll128Flag*>(wr_slice + flag_byte_off) + b;
+    tp2_st_f32_wt(&my_flag->scale, 1.0f);
+    __threadfence_system();
+    tp2_st_u32_rel_sys(&my_flag->seq, seq);
+
+    const Ll128Flag* peer_flag = reinterpret_cast<const Ll128Flag*>(rd_slice + flag_byte_off) + b;
+    if (!tp2_wait_seq_fast<IS_HOST_RING>(&peer_flag->seq, seq, timeout_ns)) {
+      sm_timed_out = 1;
+      if (d_timeout_flag) *d_timeout_flag = 1u;
+    }
+  }
+  __syncthreads();
+  if (sm_timed_out) return;
+
+  const uint4* rd_u4 = reinterpret_cast<const uint4*>(rd_slice);
+  for (int64_t i = c_begin + tid; i < full_end; i += 256) {
+    const int64_t e0 = i << 3;
+    const int64_t u4_base = i << 1;
+    const uint4 r0 = tp2_ld_u4_cv(rd_u4 + u4_base + 0);
+    const uint4 r1 = tp2_ld_u4_cv(rd_u4 + u4_base + 1);
+    const float4* s4 = reinterpret_cast<const float4*>(src_buf + e0);
+    const float4 a0 = __ldg(s4 + 0);
+    const float4 a1 = __ldg(s4 + 1);
+    const float o0 = a0.x + __uint_as_float(r0.x);
+    const float o1 = a0.y + __uint_as_float(r0.y);
+    const float o2 = a0.z + __uint_as_float(r0.z);
+    const float o3 = a0.w + __uint_as_float(r0.w);
+    const float o4 = a1.x + __uint_as_float(r1.x);
+    const float o5 = a1.y + __uint_as_float(r1.y);
+    const float o6 = a1.z + __uint_as_float(r1.z);
+    const float o7 = a1.w + __uint_as_float(r1.w);
+    float4* d4 = reinterpret_cast<float4*>(dst_buf + e0);
+    if constexpr (ADD_TO_DST) {
+      const float4 e_0 = d4[0];
+      const float4 e_1 = d4[1];
+      d4[0] = make_float4(e_0.x + o0, e_0.y + o1, e_0.z + o2, e_0.w + o3);
+      d4[1] = make_float4(e_1.x + o4, e_1.y + o5, e_1.z + o6, e_1.w + o7);
+    } else {
+      d4[0] = make_float4(o0, o1, o2, o3);
+      d4[1] = make_float4(o4, o5, o6, o7);
+    }
+  }
+  if (has_tail && tid == 0) {
+    const int64_t u4_base = n8 << 1;
+    const uint4 r0 = tp2_ld_u4_cv(rd_u4 + u4_base + 0);
+    const uint4 r1 = tp2_ld_u4_cv(rd_u4 + u4_base + 1);
+    const float pv[8] = {
+        __uint_as_float(r0.x), __uint_as_float(r0.y), __uint_as_float(r0.z), __uint_as_float(r0.w),
+        __uint_as_float(r1.x), __uint_as_float(r1.y), __uint_as_float(r1.z), __uint_as_float(r1.w)};
+    for (int j = 0; j < tail; ++j) {
+      const int64_t idx = (n8 << 3) + j;
+      const float o = src_buf[idx] + pv[j];
+      if constexpr (ADD_TO_DST) dst_buf[idx] += o;
+      else dst_buf[idx] = o;
+    }
+  }
+}
+
+template <bool IS_HOST_RING, bool EXACT_F32>
+static __global__ void __launch_bounds__(256) k_tp2_bounded_allgather(
+    uint8_t* __restrict__ write_ring_base,
+    const uint8_t* __restrict__ read_ring_base,
+    size_t slice_bytes,
+    size_t flag_byte_off,
+    int rank,
+    const uint32_t* __restrict__ d_epoch,
+    int sync_id,
+    const float* __restrict__ src_local,
+    float* __restrict__ dst_full,
+    int M,
+    int d_local,
+    uint32_t* __restrict__ d_timeout_flag,
+    unsigned long long timeout_ns) {
+  __shared__ float sm_warp[8];
+  __shared__ float sm_peer_scale;
+  __shared__ int sm_timed_out;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int b = static_cast<int>(blockIdx.x);
+  const int g = static_cast<int>(gridDim.x);
+  const int64_t n_local = static_cast<int64_t>(M) * static_cast<int64_t>(d_local);
+  const int64_t n8 = n_local >> 3;
+  const int64_t c_begin = (n8 * b) / g;
+  const int64_t c_end = (n8 * (b + 1)) / g;
+
+  const uint32_t ep = *d_epoch;
+  const uint32_t seq = (ep << 10) | static_cast<uint32_t>(sync_id & 0x3FF);
+  const int slot = sync_id & (kLl128RingSlots - 1);
+
+  uint8_t* wr_slice = IS_HOST_RING
+                          ? (write_ring_base + (static_cast<size_t>(slot) * 2ULL + static_cast<size_t>(rank)) * slice_bytes)
+                          : (write_ring_base + static_cast<size_t>(slot) * slice_bytes);
+  const uint8_t* rd_slice = IS_HOST_RING
+                                ? (read_ring_base + (static_cast<size_t>(slot) * 2ULL + static_cast<size_t>(1 - rank)) * slice_bytes)
+                                : (read_ring_base + static_cast<size_t>(slot) * slice_bytes);
+
+  float my_scale = 1.0f;
+  float inv_scale = 1.0f;
+  uint4* wr_u4 = reinterpret_cast<uint4*>(wr_slice);
+  if constexpr (!EXACT_F32) {
+    float mx = 0.0f;
+    for (int64_t i = c_begin + tid; i < c_end; i += 256) {
+      const float4* s4 = reinterpret_cast<const float4*>(src_local + (i << 3));
+      const float4 a0 = __ldg(s4 + 0);
+      const float4 a1 = __ldg(s4 + 1);
+      mx = fmaxf(mx, fmaxf(fmaxf(fabsf(a0.x), fabsf(a0.y)), fmaxf(fabsf(a0.z), fabsf(a0.w))));
+      mx = fmaxf(mx, fmaxf(fmaxf(fabsf(a1.x), fabsf(a1.y)), fmaxf(fabsf(a1.z), fabsf(a1.w))));
+    }
+    my_scale = tp2_choose_f16_blk_scale(tp2_cta256_max(mx, sm_warp));
+    inv_scale = 1.0f / my_scale;
+    for (int64_t i = c_begin + tid; i < c_end; i += 256) {
+      const float4* s4 = reinterpret_cast<const float4*>(src_local + (i << 3));
+      const float4 a0 = __ldg(s4 + 0);
+      const float4 a1 = __ldg(s4 + 1);
+      const __half2 h0 = __floats2half2_rn(a0.x * inv_scale, a0.y * inv_scale);
+      const __half2 h1 = __floats2half2_rn(a0.z * inv_scale, a0.w * inv_scale);
+      const __half2 h2 = __floats2half2_rn(a1.x * inv_scale, a1.y * inv_scale);
+      const __half2 h3 = __floats2half2_rn(a1.z * inv_scale, a1.w * inv_scale);
+      tp2_st_u4_wt(wr_u4 + i,
+                   make_uint4(*reinterpret_cast<const uint32_t*>(&h0),
+                              *reinterpret_cast<const uint32_t*>(&h1),
+                              *reinterpret_cast<const uint32_t*>(&h2),
+                              *reinterpret_cast<const uint32_t*>(&h3)));
+    }
+  } else {
+    for (int64_t i = c_begin + tid; i < c_end; i += 256) {
+      const float4* s4 = reinterpret_cast<const float4*>(src_local + (i << 3));
+      const float4 a0 = __ldg(s4 + 0);
+      const float4 a1 = __ldg(s4 + 1);
+      const int64_t u4_base = i << 1;
+      tp2_st_u4_wt(wr_u4 + u4_base + 0,
+                   make_uint4(__float_as_uint(a0.x), __float_as_uint(a0.y),
+                              __float_as_uint(a0.z), __float_as_uint(a0.w)));
+      tp2_st_u4_wt(wr_u4 + u4_base + 1,
+                   make_uint4(__float_as_uint(a1.x), __float_as_uint(a1.y),
+                              __float_as_uint(a1.z), __float_as_uint(a1.w)));
+    }
+  }
+
+  __syncthreads();
+  if (tid == 0) {
+    sm_timed_out = 0;
+    Ll128Flag* my_flag = reinterpret_cast<Ll128Flag*>(wr_slice + flag_byte_off) + b;
+    tp2_st_f32_wt(&my_flag->scale, my_scale);
+    __threadfence_system();
+    tp2_st_u32_rel_sys(&my_flag->seq, seq);
+
+    const Ll128Flag* peer_flag = reinterpret_cast<const Ll128Flag*>(rd_slice + flag_byte_off) + b;
+    if (!tp2_wait_seq_fast<IS_HOST_RING>(&peer_flag->seq, seq, timeout_ns)) {
+      sm_timed_out = 1;
+      sm_peer_scale = 1.0f;
+      if (d_timeout_flag) *d_timeout_flag = 1u;
+    } else {
+      sm_peer_scale = tp2_ld_f32_cv(&peer_flag->scale);
+    }
+  }
+  __syncthreads();
+  if (sm_timed_out) return;
+
+  const float pscale = sm_peer_scale;
+  const uint4* rd_u4 = reinterpret_cast<const uint4*>(rd_slice);
+  const int64_t d_full = static_cast<int64_t>(d_local) * 2;
+  const int peer = 1 - rank;
+  for (int64_t i = c_begin + tid; i < c_end; i += 256) {
+    const int64_t elem0 = i << 3;
+    const int64_t r = elem0 / d_local;
+    const int64_t c = elem0 - r * d_local;
+    const float4* s4 = reinterpret_cast<const float4*>(src_local + elem0);
+    const float4 a0 = __ldg(s4 + 0);
+    const float4 a1 = __ldg(s4 + 1);
+    float4* my_dst = reinterpret_cast<float4*>(dst_full + r * d_full + static_cast<int64_t>(rank) * d_local + c);
+    float4* peer_dst = reinterpret_cast<float4*>(dst_full + r * d_full + static_cast<int64_t>(peer) * d_local + c);
+    if constexpr (!EXACT_F32) {
+      const float2 q0 = __half22float2(__floats2half2_rn(a0.x * inv_scale, a0.y * inv_scale));
+      const float2 q1 = __half22float2(__floats2half2_rn(a0.z * inv_scale, a0.w * inv_scale));
+      const float2 q2 = __half22float2(__floats2half2_rn(a1.x * inv_scale, a1.y * inv_scale));
+      const float2 q3 = __half22float2(__floats2half2_rn(a1.z * inv_scale, a1.w * inv_scale));
+      my_dst[0] = make_float4(q0.x * my_scale, q0.y * my_scale, q1.x * my_scale, q1.y * my_scale);
+      my_dst[1] = make_float4(q2.x * my_scale, q2.y * my_scale, q3.x * my_scale, q3.y * my_scale);
+
+      const uint4 raw = tp2_ld_u4_cv(rd_u4 + i);
+      const float2 p0 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+      const float2 p1 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+      const float2 p2 = __half22float2(*reinterpret_cast<const __half2*>(&raw.z));
+      const float2 p3 = __half22float2(*reinterpret_cast<const __half2*>(&raw.w));
+      peer_dst[0] = make_float4(p0.x * pscale, p0.y * pscale, p1.x * pscale, p1.y * pscale);
+      peer_dst[1] = make_float4(p2.x * pscale, p2.y * pscale, p3.x * pscale, p3.y * pscale);
+    } else {
+      my_dst[0] = a0;
+      my_dst[1] = a1;
+      const int64_t u4_base = i << 1;
+      const uint4 r0 = tp2_ld_u4_cv(rd_u4 + u4_base + 0);
+      const uint4 r1 = tp2_ld_u4_cv(rd_u4 + u4_base + 1);
+      peer_dst[0] = make_float4(__uint_as_float(r0.x), __uint_as_float(r0.y),
+                                __uint_as_float(r0.z), __uint_as_float(r0.w));
+      peer_dst[1] = make_float4(__uint_as_float(r1.x), __uint_as_float(r1.y),
+                                __uint_as_float(r1.z), __uint_as_float(r1.w));
+    }
+  }
+}
+
+inline void launch_tp2_bounded_allreduce(bool is_host_ring,
+                                         bool exact_f32,
+                                         bool add_to_dst,
+                                         int grid,
+                                         uint8_t* write_ring_base,
+                                         const uint8_t* read_ring_base,
+                                         const Ll128RingLayout& lo,
+                                         int rank,
+                                         const uint32_t* d_epoch,
+                                         int sync_id,
+                                         const float* src_buf,
+                                         float* dst_buf,
+                                         int64_t n,
+                                         uint32_t* d_timeout_flag,
+                                         cudaStream_t stream,
+                                         unsigned long long timeout_ns = 15ULL * 1000ULL * 1000ULL * 1000ULL) {
+  if (n <= 0) return;
+  const int64_t total_chunks = (n + 7) >> 3;
+  const int eff_grid = static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(grid, std::min<int64_t>(total_chunks, lo.max_blks))));
+  if (exact_f32) {
+    if (is_host_ring) {
+      if (add_to_dst) {
+        k_tp2_bounded_allreduce_f32<true, true><<<eff_grid, 256, 0, stream>>>(
+            write_ring_base, read_ring_base, lo.slice_bytes, lo.flag_byte_off,
+            rank, d_epoch, sync_id, src_buf, dst_buf, n, d_timeout_flag, timeout_ns);
+      } else {
+        k_tp2_bounded_allreduce_f32<true, false><<<eff_grid, 256, 0, stream>>>(
+            write_ring_base, read_ring_base, lo.slice_bytes, lo.flag_byte_off,
+            rank, d_epoch, sync_id, src_buf, dst_buf, n, d_timeout_flag, timeout_ns);
+      }
+    } else {
+      if (add_to_dst) {
+        k_tp2_bounded_allreduce_f32<false, true><<<eff_grid, 256, 0, stream>>>(
+            write_ring_base, read_ring_base, lo.slice_bytes, lo.flag_byte_off,
+            rank, d_epoch, sync_id, src_buf, dst_buf, n, d_timeout_flag, timeout_ns);
+      } else {
+        k_tp2_bounded_allreduce_f32<false, false><<<eff_grid, 256, 0, stream>>>(
+            write_ring_base, read_ring_base, lo.slice_bytes, lo.flag_byte_off,
+            rank, d_epoch, sync_id, src_buf, dst_buf, n, d_timeout_flag, timeout_ns);
+      }
+    }
+  } else {
+    if (is_host_ring) {
+      if (add_to_dst) {
+        k_tp2_bounded_allreduce_f16<true, true><<<eff_grid, 256, 0, stream>>>(
+            write_ring_base, read_ring_base, lo.slice_bytes, lo.flag_byte_off,
+            rank, d_epoch, sync_id, src_buf, dst_buf, n, d_timeout_flag, timeout_ns);
+      } else {
+        k_tp2_bounded_allreduce_f16<true, false><<<eff_grid, 256, 0, stream>>>(
+            write_ring_base, read_ring_base, lo.slice_bytes, lo.flag_byte_off,
+            rank, d_epoch, sync_id, src_buf, dst_buf, n, d_timeout_flag, timeout_ns);
+      }
+    } else {
+      if (add_to_dst) {
+        k_tp2_bounded_allreduce_f16<false, true><<<eff_grid, 256, 0, stream>>>(
+            write_ring_base, read_ring_base, lo.slice_bytes, lo.flag_byte_off,
+            rank, d_epoch, sync_id, src_buf, dst_buf, n, d_timeout_flag, timeout_ns);
+      } else {
+        k_tp2_bounded_allreduce_f16<false, false><<<eff_grid, 256, 0, stream>>>(
+            write_ring_base, read_ring_base, lo.slice_bytes, lo.flag_byte_off,
+            rank, d_epoch, sync_id, src_buf, dst_buf, n, d_timeout_flag, timeout_ns);
+      }
+    }
+  }
+}
+
+inline void launch_tp2_bounded_allgather(bool is_host_ring,
+                                         bool exact_f32,
+                                         int grid,
+                                         uint8_t* write_ring_base,
+                                         const uint8_t* read_ring_base,
+                                         const Ll128RingLayout& lo,
+                                         int rank,
+                                         const uint32_t* d_epoch,
+                                         int sync_id,
+                                         const float* src_local,
+                                         float* dst_full,
+                                         int M,
+                                         int d_local,
+                                         uint32_t* d_timeout_flag,
+                                         cudaStream_t stream,
+                                         unsigned long long timeout_ns = 15ULL * 1000ULL * 1000ULL * 1000ULL) {
+  const int64_t n8 = (static_cast<int64_t>(M) * static_cast<int64_t>(d_local)) >> 3;
+  if (n8 <= 0) return;
+  const int eff_grid = static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(grid, std::min<int64_t>(n8, lo.max_blks))));
+  if (is_host_ring) {
+    if (exact_f32) {
+      k_tp2_bounded_allgather<true, true><<<eff_grid, 256, 0, stream>>>(
+          write_ring_base, read_ring_base, lo.slice_bytes, lo.flag_byte_off,
+          rank, d_epoch, sync_id, src_local, dst_full, M, d_local, d_timeout_flag, timeout_ns);
+    } else {
+      k_tp2_bounded_allgather<true, false><<<eff_grid, 256, 0, stream>>>(
+          write_ring_base, read_ring_base, lo.slice_bytes, lo.flag_byte_off,
+          rank, d_epoch, sync_id, src_local, dst_full, M, d_local, d_timeout_flag, timeout_ns);
+    }
+  } else {
+    if (exact_f32) {
+      k_tp2_bounded_allgather<false, true><<<eff_grid, 256, 0, stream>>>(
+          write_ring_base, read_ring_base, lo.slice_bytes, lo.flag_byte_off,
+          rank, d_epoch, sync_id, src_local, dst_full, M, d_local, d_timeout_flag, timeout_ns);
+    } else {
+      k_tp2_bounded_allgather<false, false><<<eff_grid, 256, 0, stream>>>(
+          write_ring_base, read_ring_base, lo.slice_bytes, lo.flag_byte_off,
+          rank, d_epoch, sync_id, src_local, dst_full, M, d_local, d_timeout_flag, timeout_ns);
+    }
+  }
 }
 
 // Tier 1: 1-CTA Single-Flag Block-Scaled LL128-F16 AllReduce (Host-Ring, `n <= kHostLl1281CtaMaxElems`).
@@ -1134,7 +1684,23 @@ static __global__ void __launch_bounds__(1) k_tp2_hostdma_sig_wait(
   const uint32_t seq = ((*d_epoch) << 10) | static_cast<uint32_t>(sync_id & 0x3FF);
   __threadfence_system();
   tp2_st_u32_rel_sys(&my_flag->seq, seq);
-  if (!tp2_wait_seq_fast(&peer_flag->seq, seq, timeout_ns)) {
+  if (!tp2_wait_seq_fast<true>(&peer_flag->seq, seq, timeout_ns)) {
+    if (d_timeout_flag) *d_timeout_flag = 1u;
+  }
+}
+
+// Tier 3 P2P Hardware Copy-Engine DMA barrier: pushes flag to peer VRAM, tight-polls ONLY local VRAM (sub-us!).
+static __global__ void __launch_bounds__(1) k_tp2_p2p_dma_sig_wait(
+    Ll128Flag* __restrict__ peer_flag_dst,
+    const Ll128Flag* __restrict__ my_flag_src,
+    const uint32_t* __restrict__ d_epoch,
+    int sync_id,
+    uint32_t* __restrict__ d_timeout_flag,
+    unsigned long long timeout_ns) {
+  const uint32_t seq = ((*d_epoch) << 10) | static_cast<uint32_t>(sync_id & 0x3FF);
+  __threadfence_system();
+  tp2_st_u32_rel_sys(&peer_flag_dst->seq, seq);
+  if (!tp2_wait_seq_fast<false>(&my_flag_src->seq, seq, timeout_ns)) {
     if (d_timeout_flag) *d_timeout_flag = 1u;
   }
 }

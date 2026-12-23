@@ -3391,10 +3391,16 @@ void test_v080_tp2_topology_and_hyper_policies() {
                    classify_topology(d_p2p) == TopologyClass::DualPcieP2P &&
                    d_p2p.supports_p2p_ll128() && !d_p2p.is_fast_p2p(),
                "2x RTX 3090 PCIe P2P classified as DualPcieP2P");
+    const auto cp_p2p_t1 = plan_dense_collective(d_p2p, 1, 6656, false, false, false);
+    AXD_EXPECT(cp_p2p_t1.path == CollectivePath::PcieP2pLl128 && cp_p2p_t1.use_direct_push && cp_p2p_t1.cta_cap == 1,
+               "PCIe P2P M=1 D=6656 (<=16K elems) dispatches Tier-1 1-CTA direct-push");
     const auto cp_p2p = plan_dense_collective(d_p2p, 16, 6656, false, false, false);
     AXD_EXPECT(cp_p2p.path == CollectivePath::PcieP2pLl128 && cp_p2p.use_low_precision_wire &&
-                   cp_p2p.use_direct_push && cp_p2p.cta_cap <= 16,
-               "PCIe P2P M=16 D=6656 dispatches PcieP2pLl128 with CTA cap <= 16");
+                   cp_p2p.use_direct_push && cp_p2p.cta_cap >= 2 && cp_p2p.cta_cap <= 16,
+               "PCIe P2P M=16 D=6656 dispatches Tier-2 bounded PcieP2pLl128 with CTA cap <= 16");
+    const auto cp_p2p_dma = plan_dense_collective(d_p2p, 32, 6656, false, false, false);
+    AXD_EXPECT(cp_p2p_dma.path == CollectivePath::BulkRowScaledF16 && cp_p2p_dma.use_direct_push,
+               "PCIe P2P M=32 D=6656 (>128K elems) switches to Tier-3 P2P Hardware DMA");
 
     vx::probe::PairTopologyInfo host_pair = p2p_pair;
     host_pair.p2p_supported = false;
@@ -3414,7 +3420,7 @@ void test_v080_tp2_topology_and_hyper_policies() {
 
     const auto cp_bulk = plan_dense_collective(d_p2p, 512, 6656, false, false, false);
     AXD_EXPECT(cp_bulk.path == CollectivePath::BulkRowScaledF16 && cp_bulk.use_direct_push,
-               "Prefill M=512 D=6656 (>2M elems) dispatches BulkRowScaledF16");
+               "Prefill M=512 D=6656 (>128K elems) dispatches Tier-3 Bulk P2P DMA");
 
     vx::probe::PairTopologyInfo nvl_pair = p2p_pair;
     nvl_pair.topo = vx::probe::PairTopo::NvLink;
@@ -3424,9 +3430,15 @@ void test_v080_tp2_topology_and_hyper_policies() {
     AXD_EXPECT(d_nvl.link_kind == CommLinkKind::NvLinkMesh && d_nvl.is_fast_p2p() &&
                    classify_topology(d_nvl) == TopologyClass::DualNvLink,
                "2x RTX 3090 NVLink classified as DualNvLink");
-    const auto cp_nvl = plan_dense_collective(d_nvl, 16, 6656, false, false, false);
-    AXD_EXPECT(cp_nvl.path == CollectivePath::NvLinkLl128Push && cp_nvl.use_direct_push,
-               "NVLink M=16 D=6656 dispatches NvLinkLl128Push");
+    const auto cp_nvl_t1 = plan_dense_collective(d_nvl, 1, 6656, false, false, false);
+    AXD_EXPECT(cp_nvl_t1.path == CollectivePath::NvLinkLl128Push && cp_nvl_t1.use_direct_push && cp_nvl_t1.cta_cap == 1,
+               "NVLink M=1 D=6656 dispatches Tier-1 1-CTA direct-push");
+    const auto cp_nvl = plan_dense_collective(d_nvl, 64, 6656, false, false, false);
+    AXD_EXPECT(cp_nvl.path == CollectivePath::NvLinkLl128Push && cp_nvl.use_direct_push && cp_nvl.cta_cap == 32,
+               "NVLink M=64 D=6656 (<=512K elems) dispatches Tier-2 bounded NvLinkLl128Push (32 CTAs)");
+    const auto cp_nvl_dma = plan_dense_collective(d_nvl, 128, 6656, false, false, false);
+    AXD_EXPECT(cp_nvl_dma.path == CollectivePath::BulkRowScaledF16 && cp_nvl_dma.use_direct_push,
+               "NVLink M=128 D=6656 (>512K elems) switches to Tier-3 NVLink Hardware DMA");
   }
 
   // 2) select_optimal_gpu_topology & build_split_plan TP=2 for Muse-Glimmer-30B on 2x RTX 3090
@@ -3678,6 +3690,52 @@ void test_v080_tp2_topology_and_hyper_policies() {
         }
         AXD_EXPECT(pp_dflash_rejected,
                    "DFlashDrafter rejects multi-GPU PipelineEngineBackend before accessing cross-GPU head/taps");
+
+        // 4d) PipelineEngineBackend with max_slots == 1 (axd run --parallel pp regression test):
+        // must allocate batch descriptors for multi-stage PP even when max_slots == 1, execute prefill +
+        // decode_one + evaluate_tree/commit_tree_path without segfault, and match single-GPU logits!
+        axd::plan::PlanOptions pp1_po = po;
+        pp1_po.max_slots = 1;
+        pp1_po.paged_kv_pool_tokens = 0;
+        pp1_po.devices = {0, 0};
+        pp1_po.parallel_pref = axd::plan::ParallelPref::Pipeline;
+        const auto pp1_sp = axd::plan::build_split_plan(syn.spec, axd::plan::make_preset_card("rtx3090-24g"), pp1_po);
+        axd::engine::EngineConfig pp1_ecfg = ecfg;
+        pp1_ecfg.max_slots = 1;
+        pp1_ecfg.paged_kv_pool_tokens = 0;
+        pp1_ecfg.devices = {0, 0};
+        pp1_ecfg.parallel_pref = axd::plan::ParallelPref::Pipeline;
+        axd::engine::HybridDenseEngine pp1_eng(syn, pp1_sp, pp1_ecfg);
+
+        axd::plan::PlanOptions ref1_po = po;
+        ref1_po.max_slots = 1;
+        ref1_po.paged_kv_pool_tokens = 0;
+        const auto ref1_sp = axd::plan::build_split_plan(syn.spec, axd::plan::make_preset_card("rtx3090-24g"), ref1_po);
+        axd::engine::EngineConfig ref1_ecfg = ecfg;
+        ref1_ecfg.max_slots = 1;
+        ref1_ecfg.paged_kv_pool_tokens = 0;
+        axd::engine::HybridDenseEngine ref1_eng(syn, ref1_sp, ref1_ecfg);
+
+        const std::vector<int32_t> p1_toks = {2, 5, 9, 14};
+        const int32_t pp1_p = pp1_eng.prefill(p1_toks, nullptr);
+        const int32_t ref1_p = ref1_eng.prefill(p1_toks, nullptr);
+        const int32_t pp1_d1 = pp1_eng.decode_one(pp1_p, nullptr, false);
+        const int32_t ref1_d1 = ref1_eng.decode_one(ref1_p, nullptr, false);
+        axd::engine::TreeWindow pp1_tw;
+        pp1_tw.tokens = {pp1_d1, 6, 7};
+        pp1_tw.parent = {0, 0, 1};
+        int32_t pp1_am[3] = {}, ref1_am[3] = {};
+        pp1_eng.evaluate_tree(pp1_tw, pp1_am, nullptr, nullptr, false);
+        ref1_eng.evaluate_tree(pp1_tw, ref1_am, nullptr, nullptr, false);
+        const int32_t pp1_acc[2] = {0, 1};
+        pp1_eng.commit_tree_path(pp1_acc);
+        ref1_eng.commit_tree_path(pp1_acc);
+        const int32_t pp1_d2 = pp1_eng.decode_one(8, nullptr, false);
+        const int32_t ref1_d2 = ref1_eng.decode_one(8, nullptr, false);
+        AXD_EXPECT(pp1_p == ref1_p && pp1_d1 == ref1_d1 && pp1_am[0] == ref1_am[0] &&
+                       pp1_am[1] == ref1_am[1] && pp1_d2 == ref1_d2 &&
+                       pp1_eng.seq_len() == 8 && ref1_eng.seq_len() == 8,
+                   "PipelineEngineBackend max_slots=1 prefill + decode_one + evaluate_tree/commit_tree_path matches 1-GPU ref");
       }
     }
   }

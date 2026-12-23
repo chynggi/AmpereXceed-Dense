@@ -284,6 +284,7 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   //     and symmetric per-GPU VRAM fits the 2-way sharded model cleanly), compute exact per-GPU VRAM ledger!
   //   - `PP`: Otherwise sum usable VRAM across all selected GPUs and assign contiguous layer ranges proportionally.
   p.tp_world = 1;
+  p.tp_p2p = false;
   p.tp_nvlink = false;
   p.tp_link_label = "single-gpu";
   p.layer_device.assign(static_cast<size_t>(m.n_layer), opts.devices.empty() ? 0 : opts.devices[0]);
@@ -301,6 +302,11 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   if (explicit_tp2 && !heads_tp2_ok) {
     vx::fail("dense_planner: --parallel tp requires even n_head and even n_head_kv (or MQA n_head_kv=1) across all layers");
   }
+  // Empirical 2x RTX 3090 Non-P2P showdown (Muse-Glimmer 30B 4.5bpw): TP=2 Host-DMA (replicated+AG1)
+  // beats PP=2 across 100% of workloads (+44.8%..+46.5% 4K-32K prefill, +37.5%..+42.9% M=1 AR,
+  // +58.1% E2E / 2.10x pure decode at C=32, -47.7% TTFT, plus exclusive DFlash-2 support).
+  // Therefore Auto mode always prefers TP=2 on symmetric Full-VRAM 2-GPU FITQ 1.0 pairs (even Non-P2P)
+  // and falls back to PP only when GPUs are asymmetric (<70% free ratio), overflow Full-VRAM, or >2 GPUs.
   const bool auto_try_tp2 = (!explicit_tp2 && distinct_pair && m.is_fitq1_container &&
                              heads_tp2_ok && opts.parallel_pref == ParallelPref::Auto);
   bool use_tp2 = explicit_tp2;
@@ -357,10 +363,11 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   if (use_tp2) {
     p.tp_world = 2;
     p.tp_nvlink = opts.tp_nvlink;
-    if (opts.tp_link_mode == TpLinkMode::Host) p.tp_link_label = "PCIe-Host-LL128";
-    else if (opts.tp_nvlink) p.tp_link_label = "NVLink-LL128";
-    else if (opts.tp_link_mode == TpLinkMode::P2P) p.tp_link_label = "PCIe-P2P-LL128";
-    else p.tp_link_label = "TP2-Auto-LL128";
+    p.tp_p2p = opts.tp_p2p || opts.tp_nvlink;
+    if (opts.tp_link_mode == TpLinkMode::Host) p.tp_link_label = "PCIe-Host-DMA";
+    else if (opts.tp_nvlink) p.tp_link_label = "NVLink-P2P";
+    else if (opts.tp_p2p || opts.tp_link_mode == TpLinkMode::P2P) p.tp_link_label = "PCIe-P2P";
+    else p.tp_link_label = "TP2-Auto";
     if (opts.device_vram_free_bytes.size() >= 2) {
       uint64_t min_avail = UINT64_MAX;
       for (size_t g = 0; g < 2; ++g) {
@@ -828,7 +835,7 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   // Zero-copy spin-doorbell (`2.6 us` measured on 2970WX + RTX 3060!) * 60 layers = only `0.16 ms` total sync overhead!
   const double tp_ar_comm_ms =
       (p.tp_world == 2)
-          ? (p.tp_nvlink ? (m.n_layer * 0.008) : (m.n_layer * 0.025))
+          ? (p.tp_nvlink ? (m.n_layer * 0.008) : (p.tp_p2p ? (m.n_layer * 0.016) : (m.n_layer * 0.045)))
           : 0.0;
   const double sync_overhead_ms = ((p.host_avx2_active_bytes > 0) ? (m.n_layer * 0.004) : 0.15) + tp_ar_comm_ms;
 
@@ -937,6 +944,7 @@ TopologySelection select_optimal_gpu_topology(const model::DenseModelSpec& model
       po.devices = {ga.device_id, gb.device_id};
       po.device_vram_free_bytes = {ga.vram_free_bytes, gb.vram_free_bytes};
       po.tp_world = 2;
+      po.tp_p2p = p2p_ok;
       po.tp_nvlink = nv_ok;
       po.tp_keep_full_head_on_rank0 =
           (drafter_kind == DrafterTopologyKind::DFlashTp1) ||

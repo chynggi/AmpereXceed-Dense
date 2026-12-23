@@ -146,14 +146,20 @@ void launch_m5_fitq1_inv_rot_out(const float* y_tilde, const uint32_t* out_signs
 
 // ---- Dense Linear Projections (Packed T2..T6 & Plain8) ----
 
+// Pre-allocate Ampere IMMA4 s4 activation scratch during engine init (eliminates lazy WDDM oversubscription).
+void prealloc_m5_fitq1_imma4_scratch(int max_R, int max_K, cudaStream_t s = nullptr);
+
 // Packed matrix Y [R, M] = R_out^-1(W~ * R_in(X)) using pre-rotated activations (x_i8/x_scale/x_sum or x_rot_f32).
+// When `allow_imma4` is true (e.g., Prefill FFN on Ampere sm_80/sm_86 with R >= 65 and K % 128 == 0), uses
+// native 569-TOP/s INT4 Tensor Core (`mma.m16n8k64.s4.s4`) over Hadamard-rotated per-128-block s4 activations.
 void launch_m5_fitq1_packed_linear(uint8_t code, const uint32_t* streams, const uint16_t* s_row,
                                    const uint32_t* out_signs, float unit, int32_t c256, int rot_out,
                                    const int8_t* x_i8, const float* x_scale, const int32_t* x_sum,
                                    const float* x_rot_f32,
                                    int R, int M, int K, int ld_y, bool add_to_y,
                                    bool exact_mode, bool det_mode,
-                                   float* y_out, float* y_tmp, cudaStream_t s);
+                                   float* y_out, float* y_tmp, cudaStream_t s,
+                                   bool allow_imma4 = false);
 
 // Fused split-output packed matrix: rows [0..split_m) -> y1 [R, ld_y1], rows [split_m..M) -> y2 [R, ld_y2].
 // Requires (split_m % rot_out) == 0 and (M % rot_out) == 0 when rot_out > 1 (zero temp buffer, 2 launches instead of 8!).
@@ -172,7 +178,8 @@ void launch_m5_fitq1_packed_linear_segs(uint8_t code, const uint32_t* streams, c
                                         const int8_t* x_i8, const float* x_scale, const int32_t* x_sum,
                                         const float* x_rot_f32,
                                         int R, int M, int K, const Fitq1OutSeg4& segs,
-                                        bool add_to_y, bool exact_mode, bool det_mode, cudaStream_t s);
+                                        bool add_to_y, bool exact_mode, bool det_mode, cudaStream_t s,
+                                        bool allow_imma4 = false);
 
 // Plain8 matrix Y [R, M] = R_out^-1(W~ * R_in(X)) using pre-rotated activations.
 void launch_m5_fitq1_plain8_linear(const uint8_t* u8_w, const uint16_t* s_row,

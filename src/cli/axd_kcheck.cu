@@ -3372,11 +3372,13 @@ int run_gpu_kcheck(int device) {
       std::uniform_int_distribution<int> fu8(0, 255);
 
       // (a) FITQ-SP8 IMMA across M = {4, 16, 32, 48, 140} + Fused LM-Argmax (M = {1, 4, 16, 64}) + GPU FITQ Row Dequant
-      for (uint32_t ftype : {static_cast<uint32_t>(vx::GgmlType::FITQ_T3P5),
-                             static_cast<uint32_t>(vx::GgmlType::FITQ_T4)}) {
+      for (uint32_t ftype : {static_cast<uint32_t>(vx::GgmlType::FITQ_T2),
+                             static_cast<uint32_t>(vx::GgmlType::FITQ_T3P5),
+                             static_cast<uint32_t>(vx::GgmlType::FITQ_T4),
+                             static_cast<uint32_t>(vx::GgmlType::FITQ_T5)}) {
         const int N_f = 1024;
         const int K_f = 1024;  // nb=8 -> triggers both normal and Split-K paths when N small / K large
-        const int M_max = 140;
+        const int M_max = 260;
         const size_t rb_f = vx::quant::row_bytes(ftype, K_f);
         const auto ti_f = vx::ggml_type_info(ftype);
         const int nb_f = K_f / 128;
@@ -3486,6 +3488,48 @@ int run_gpu_kcheck(int device) {
         std::printf(" [%s] FITQ-SP8 IMMA ldmatrix + 128x64 + 128x128 (%s, M=4/16/32/48/140 + acc): worst_cos=%.7f\n",
                     all_m_ok ? "PASS" : "FAIL", std::string(vx::ggml_type_name(ftype)).c_str(), worst_cos);
 
+        // Native Ampere INT4 Tensor Core (`mma.m16n8k64.s4.s4`, 64x128 + 64x256) parity + accumulate=true!
+        for (int mt4 : {140, 260}) {
+          if (mt4 > M_max) continue;
+          kern::gpu::launch_dense_linear_cuda(nullptr, ftype, d_w_sp, rb_f, N_f, K_f, d_x, K_f,
+                                              d_xq, d_x_rot, d_x_sum, mt4, d_y_ref, N_f,
+                                              false, /*exact_fp32=*/true, /*allow_tc=*/false,
+                                              nullptr, false, nullptr, 0, /*fitq_sp=*/true, /*allow_imma4=*/false);
+          kern::gpu::launch_dense_linear_cuda(nullptr, ftype, d_w_sp, rb_f, N_f, K_f, d_x, K_f,
+                                              d_xq, d_x_rot, d_x_sum, mt4, d_y_got, N_f,
+                                              false, /*exact_fp32=*/false, /*allow_tc=*/true,
+                                              nullptr, false, nullptr, 0, /*fitq_sp=*/true, /*allow_imma4=*/true);
+          (void)cudaDeviceSynchronize();
+          std::vector<float> h_ref4(static_cast<size_t>(mt4) * N_f), h_got4(static_cast<size_t>(mt4) * N_f);
+          (void)cudaMemcpy(h_ref4.data(), d_y_ref, h_ref4.size() * sizeof(float), cudaMemcpyDeviceToHost);
+          (void)cudaMemcpy(h_got4.data(), d_y_got, h_got4.size() * sizeof(float), cudaMemcpyDeviceToHost);
+          const double c4 = cosine_similarity(h_ref4, h_got4);
+          double n_ref4 = 0.0, n_got4 = 0.0;
+          for (size_t i = 0; i < h_ref4.size(); ++i) {
+            n_ref4 += static_cast<double>(h_ref4[i]) * static_cast<double>(h_ref4[i]);
+            n_got4 += static_cast<double>(h_got4[i]) * static_cast<double>(h_got4[i]);
+          }
+          const double nr4 = (n_ref4 > 0.0) ? std::sqrt(n_got4 / n_ref4) : 0.0;
+          std::vector<float> h_init4(h_got4.size(), 0.25f);
+          (void)cudaMemcpy(d_y_got, h_init4.data(), h_init4.size() * sizeof(float), cudaMemcpyHostToDevice);
+          kern::gpu::launch_dense_linear_cuda(nullptr, ftype, d_w_sp, rb_f, N_f, K_f, d_x, K_f,
+                                              d_xq, d_x_rot, d_x_sum, mt4, d_y_got, N_f,
+                                              true, /*exact_fp32=*/false, /*allow_tc=*/true,
+                                              nullptr, false, nullptr, 0, /*fitq_sp=*/true, /*allow_imma4=*/true);
+          (void)cudaDeviceSynchronize();
+          std::vector<float> h_acc4(h_got4.size());
+          (void)cudaMemcpy(h_acc4.data(), d_y_got, h_acc4.size() * sizeof(float), cudaMemcpyDeviceToHost);
+          double add_err4 = 0.0;
+          for (size_t i = 0; i < h_got4.size(); ++i) {
+            add_err4 = std::max(add_err4, std::fabs(static_cast<double>(h_acc4[i]) - (static_cast<double>(h_got4[i]) + 0.25)));
+          }
+          const bool ok_i4 = (c4 > 0.980) && (nr4 > 0.95 && nr4 < 1.05) && (add_err4 < 1e-4);
+          if (!ok_i4) ++failures;
+          std::printf(" [%s] FITQ-SP8 IMMA4 %s (%s, M=%d + acc): cos=%.5f norm_r=%.4f add_err=%.1e\n",
+                      ok_i4 ? "PASS" : "FAIL", (mt4 >= 193) ? "64x256" : "64x128",
+                      std::string(vx::ggml_type_name(ftype)).c_str(), mt4, c4, nr4, add_err4);
+        }
+
         // Fused FITQ-SP8 LM-Head + Argmax parity vs materialized IMMA/dp4a logits at M = {1, 4, 16, 64}
         float* d_pv = nullptr;
         int32_t *d_pi = nullptr, *d_am_fused = nullptr;
@@ -3520,6 +3564,85 @@ int run_gpu_kcheck(int device) {
         if (!ok_lm_all) ++failures;
         std::printf(" [%s] Fused FITQ-SP8 LM-Head+Argmax (%s, M=1/4/16/64): %d/%d exact argmax\n",
                     ok_lm_all ? "PASS" : "FAIL", std::string(vx::ggml_type_name(ftype)).c_str(), lm_match, lm_tot);
+      }
+
+      // (a2) Real-silicon FITQ-SP8 INT8 vs INT4 Tensor Core TOP/s microbench on Gemma 4 31B FFN shapes!
+      {
+        struct SpBenchCase { const char* name; uint32_t ftype; int N; int K; int M; };
+        const SpBenchCase sp_cases[] = {
+            {"FITQ_T3P5 GU [21504x5376, M=512]", vx::quant::fitq::kFITQ_T3P5, 21504,  5376, 512},
+            {"FITQ_T4   GU [21504x5376, M=512]", vx::quant::fitq::kFITQ_T4,   21504,  5376, 512},
+            {"FITQ_T4   DN [ 5376x21504,M=512]", vx::quant::fitq::kFITQ_T4,    5376, 21504, 512},
+            {"FITQ_T3P5 DF [ 5376x5376, M=128]", vx::quant::fitq::kFITQ_T3P5,  5376,  5376, 128},
+        };
+        const size_t max_w_b = static_cast<size_t>(21504) * (5376 / 128) * 66u;
+        const size_t max_xq_b = static_cast<size_t>(512) * (21504 / 128) * sizeof(kern::gpu::FitqAct128);
+        const size_t max_y_b = static_cast<size_t>(512) * 21504 * sizeof(float);
+        uint8_t* d_wb = nullptr;
+        kern::gpu::FitqAct128* d_xqb = nullptr;
+        float* d_yb = nullptr;
+        if (cudaMalloc(&d_wb, max_w_b) == cudaSuccess &&
+            cudaMalloc(&d_xqb, max_xq_b) == cudaSuccess &&
+            cudaMalloc(&d_yb, max_y_b) == cudaSuccess) {
+          (void)cudaMemset(d_wb, 0x3C, max_w_b);
+          (void)cudaMemset(d_xqb, 0x15, max_xq_b);
+          cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+          (void)cudaEventCreate(&ev0);
+          (void)cudaEventCreate(&ev1);
+          for (const auto& bc : sp_cases) {
+            const size_t rb_b = static_cast<size_t>(bc.K / 128) *
+                                ((bc.ftype == vx::quant::fitq::kFITQ_T3P5) ? 58u : 66u);
+            const double ops = 2.0 * static_cast<double>(bc.N) * static_cast<double>(bc.K) * static_cast<double>(bc.M);
+            for (int w = 0; w < 2; ++w) {
+              kern::gpu::launch_dense_linear_cuda(nullptr, bc.ftype, d_wb, rb_b, bc.N, bc.K, nullptr, bc.K,
+                                                  d_xqb, nullptr, nullptr, bc.M, d_yb, bc.N,
+                                                  false, false, true, nullptr, false, nullptr, 0, true, false);
+            }
+            (void)cudaDeviceSynchronize();
+            (void)cudaEventRecord(ev0, nullptr);
+            constexpr int kSpIters = 10;
+            for (int it = 0; it < kSpIters; ++it) {
+              kern::gpu::launch_dense_linear_cuda(nullptr, bc.ftype, d_wb, rb_b, bc.N, bc.K, nullptr, bc.K,
+                                                  d_xqb, nullptr, nullptr, bc.M, d_yb, bc.N,
+                                                  false, false, true, nullptr, false, nullptr, 0, true, false);
+            }
+            (void)cudaEventRecord(ev1, nullptr);
+            (void)cudaEventSynchronize(ev1);
+            float ms8 = 0.0f;
+            (void)cudaEventElapsedTime(&ms8, ev0, ev1);
+            ms8 /= kSpIters;
+
+            for (int w = 0; w < 2; ++w) {
+              kern::gpu::launch_dense_linear_cuda(nullptr, bc.ftype, d_wb, rb_b, bc.N, bc.K, nullptr, bc.K,
+                                                  d_xqb, nullptr, nullptr, bc.M, d_yb, bc.N,
+                                                  false, false, true, nullptr, false, nullptr, 0, true, true);
+            }
+            (void)cudaDeviceSynchronize();
+            (void)cudaEventRecord(ev0, nullptr);
+            for (int it = 0; it < kSpIters; ++it) {
+              kern::gpu::launch_dense_linear_cuda(nullptr, bc.ftype, d_wb, rb_b, bc.N, bc.K, nullptr, bc.K,
+                                                  d_xqb, nullptr, nullptr, bc.M, d_yb, bc.N,
+                                                  false, false, true, nullptr, false, nullptr, 0, true, true);
+            }
+            (void)cudaEventRecord(ev1, nullptr);
+            (void)cudaEventSynchronize(ev1);
+            float ms4 = 0.0f;
+            (void)cudaEventElapsedTime(&ms4, ev0, ev1);
+            ms4 /= kSpIters;
+
+            const double t8 = (ms8 > 0.0f) ? (ops / (ms8 * 1e9)) : 0.0;
+            const double t4 = (ms4 > 0.0f) ? (ops / (ms4 * 1e9)) : 0.0;
+            std::printf(" [BENCH] %s: INT8=%.2f ms (%.1f TOP/s) -> INT4=%.2f ms (%.1f TOP/s, %.2fx)\n",
+                        bc.name, ms8, t8, ms4, t4, (ms4 > 0.0f) ? (ms8 / ms4) : 0.0);
+          }
+          (void)cudaEventDestroy(ev0);
+          (void)cudaEventDestroy(ev1);
+        } else {
+          (void)cudaGetLastError();
+        }
+        if (d_wb) (void)cudaFree(d_wb);
+        if (d_xqb) (void)cudaFree(d_xqb);
+        if (d_yb) (void)cudaFree(d_yb);
       }
 
       // (b) Fused Split-KV Combine + Optional Sigmoid Gate + Rot128 parity (`D=128/256/512`)

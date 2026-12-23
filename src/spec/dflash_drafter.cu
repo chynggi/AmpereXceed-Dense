@@ -2342,7 +2342,8 @@ struct DFlashDrafter::Impl {
                                         nullptr, nullptr, M, d_out, w.nrows,
                                         accumulate, /*exact_fp32=*/false, /*allow_tc=*/true,
                                         fitq_f16_dst(is_vtq, M), /*force_wmma_fp16=*/false,
-                                        d_w_unpack_scratch, unpack_scratch_bytes, w.fitq_sp);
+                                        d_w_unpack_scratch, unpack_scratch_bytes, w.fitq_sp,
+                                        /*allow_imma4=*/false);
   }
 
   void linear_prequant_2seg(const DeviceWeight2D& w, const float* d_in, int M,
@@ -2359,7 +2360,8 @@ struct DFlashDrafter::Impl {
                                              nullptr, nullptr, M, segs,
                                              /*accumulate=*/false, /*exact_fp32=*/false, /*allow_tc=*/true,
                                              fitq_f16_dst(is_vtq, M), /*force_wmma_fp16=*/false,
-                                             d_w_unpack_scratch, unpack_scratch_bytes, w.fitq_sp);
+                                             d_w_unpack_scratch, unpack_scratch_bytes, w.fitq_sp,
+                                             /*allow_imma4=*/false);
   }
 
   void linear_proj(const DeviceWeight2D& w, const float* d_in, int M, float* d_out, bool accumulate = false) {

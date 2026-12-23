@@ -2626,7 +2626,7 @@ class Fitq1Tp2Backend final : public EngineBackend {
     if (const char* e = std::getenv("AXD_MAX_BATCH"); e && *e) {
       env_max_batch = std::clamp(std::atoi(e), 64, 4096);
     }
-    int swa_slack = (env_max_batch > kPrefillChunkSize) ? env_max_batch : (max_slots_ > 1 ? 1024 : 2048);
+    int swa_slack = (env_max_batch > kPrefillChunkSize) ? env_max_batch : (max_slots_ > 1 ? 1024 : 4096);
     if (has_swa_layers_ && !use_paged_kv_) {
       uniform_swa_ring_cap_ = std::min(cfg_.max_context, uniform_swa_win + swa_slack);
       uniform_swa_slot_stride_ = uniform_swa_ring_cap_ + kMaxSpecWindow + 8;
@@ -2654,7 +2654,7 @@ class Fitq1Tp2Backend final : public EngineBackend {
         static_cast<size_t>(max_n_ff_local_) * 2 * sizeof(float) +
         static_cast<size_t>(std::max({spec_.n_embd, max_q_full_, max_n_ff_local_})) * 2 * sizeof(int8_t) +
         static_cast<size_t>(spec_.n_embd) * 4 * sizeof(float);  // bulk comm headroom
-    const int desired_mb = (env_max_batch > 0) ? env_max_batch : 2048;
+    const int desired_mb = (env_max_batch > 0) ? env_max_batch : (max_slots_ > 1 ? 1024 : 4096);
     int chosen_mb = kPrefillChunkSize;
     for (int cand : {4096, 2048, 1024, 512, 256}) {
       if (cand <= desired_mb && static_cast<size_t>(cand) * per_tok_bytes <= avail_ws) {
@@ -2767,6 +2767,10 @@ class Fitq1Tp2Backend final : public EngineBackend {
     // Allocate activation & sampler workspaces on BOTH GPUs
     exec_->run_both([&](int r) {
       init_rank_workspace(r);
+      if (cfg_.allow_imma && !cfg_.exact_fp32_fitq) {
+        const int max_k_r = std::max({spec_.n_embd, max_q_full_, max_n_ff_local_});
+        vx::mistral5::fitq1::prealloc_m5_fitq1_imma4_scratch(max_batch_, max_k_r, ranks_[r].compute_stream);
+      }
     });
 
     const char* wo_mode_lbl = any_wo_replicated_
@@ -3541,7 +3545,8 @@ class Fitq1Tp2Backend final : public EngineBackend {
   void linear_prerot(Tp2RankState& rs, const DevTp2Mat& w, int R,
                      const int8_t* x_i8, const float* x_scale, const int32_t* x_sum,
                      const float* x_rot_f32, float* y_out, int ld_y, bool add_to_y,
-                     float* y_tmp_opt = nullptr, const float* x_raw_opt = nullptr, int ldx_raw = 0) {
+                     float* y_tmp_opt = nullptr, const float* x_raw_opt = nullptr, int ldx_raw = 0,
+                     bool allow_imma4 = false) {
     if (w.is_exact) {
       const int dt_code = (w.exact_dtype == vx::fitq::ExactDtype::F16)
                               ? 0
@@ -3562,8 +3567,17 @@ class Fitq1Tp2Backend final : public EngineBackend {
           w.code, w.d_streams, w.d_s_row, w.d_out_signs, w.unit, w.c256, w.rot_out,
           x_i8, x_scale, x_sum, x_rot_f32,
           R, w.nrows, w.ncols, ld_y, add_to_y, cfg_.exact_fp32_fitq, false,
-          y_out, y_tmp_opt, rs.compute_stream);
+          y_out, y_tmp_opt, rs.compute_stream, allow_imma4);
     }
+  }
+
+  static bool imma4_attn_prefill_enabled() {
+    static int cached = -1;
+    if (cached < 0) {
+      const char* env = std::getenv("AXD_IMMA4_MODE");
+      cached = (env && env[0] != '\0') ? ((std::atoi(env) >= 2) ? 1 : 0) : 1;
+    }
+    return cached != 0;
   }
 
   // ---- Adaptive 3-Tier Collective Dispatch (P2P-LL128 OR 1CTA-LL128 + Graph Hardware Host-DMA) ----
@@ -4205,7 +4219,8 @@ class Fitq1Tp2Backend final : public EngineBackend {
             rs.d_act_i8, rs.d_act_scale, rs.d_act_sum,
             cfg_.exact_fp32_fitq ? rs.d_rot_f32_tmp : nullptr,
             M, rt.wqkvg.nrows, rt.wqkvg.ncols, segs, /*add_to_y=*/false,
-            cfg_.exact_fp32_fitq, false, rs.compute_stream);
+            cfg_.exact_fp32_fitq, false, rs.compute_stream,
+            is_prefill_chunk && imma4_attn_prefill_enabled());
       } else {
         bool rot_valid = shared_rot_ready;
         if (!shared_rot_ready) {
@@ -4225,7 +4240,8 @@ class Fitq1Tp2Backend final : public EngineBackend {
           }
           linear_prerot(rs, w, M, rs.d_act_i8, rs.d_act_scale, rs.d_act_sum,
                         cfg_.exact_fp32_fitq ? rs.d_rot_f32_tmp : nullptr,
-                        y_dst, w.nrows, false, nullptr, rs.d_x_norm, spec_.n_embd);
+                        y_dst, w.nrows, false, nullptr, rs.d_x_norm, spec_.n_embd,
+                        is_prefill_chunk && imma4_attn_prefill_enabled());
         };
         proj_a(rt.wq, rs.d_q);
         proj_a(rt.wk, rs.d_k_raw);
@@ -4392,7 +4408,8 @@ class Fitq1Tp2Backend final : public EngineBackend {
         }
         linear_prerot(rs, rt.wo, M, rs.d_act_i8, rs.d_act_scale, rs.d_act_sum,
                       cfg_.exact_fp32_fitq ? rs.d_rot_f32_tmp : nullptr,
-                      rs.d_proj_tmp, spec_.n_embd, /*add_to_y=*/false, nullptr, rs.d_attn_full, ls.q_dim());
+                      rs.d_proj_tmp, spec_.n_embd, /*add_to_y=*/false, nullptr, rs.d_attn_full, ls.q_dim(),
+                      is_prefill_chunk && imma4_attn_prefill_enabled());
         add_bias(rs, rs.d_proj_tmp, spec_.n_embd, rt.d_bo, M, spec_.n_embd);
         ptoc(t_attn_c);
       } else if (sm.wo_row_sharded) {
@@ -4420,7 +4437,8 @@ class Fitq1Tp2Backend final : public EngineBackend {
         }
         linear_prerot(rs, rt.wo, M, rs.d_act_i8, rs.d_act_scale, rs.d_act_sum,
                       cfg_.exact_fp32_fitq ? rs.d_rot_f32_tmp : nullptr,
-                      rs.d_wo_local, sm.wo_out_half, /*add_to_y=*/false, nullptr, rs.d_attn_full, ls.q_dim());
+                      rs.d_wo_local, sm.wo_out_half, /*add_to_y=*/false, nullptr, rs.d_attn_full, ls.q_dim(),
+                      is_prefill_chunk && imma4_attn_prefill_enabled());
         add_bias(rs, rs.d_wo_local, sm.wo_out_half, rt.d_bo, M, sm.wo_out_half);
         ptoc(t_attn_c);
 
@@ -4453,7 +4471,8 @@ class Fitq1Tp2Backend final : public EngineBackend {
         }
         linear_prerot(rs, rt.wo, M, rs.d_act_i8, rs.d_act_scale, rs.d_act_sum,
                       cfg_.exact_fp32_fitq ? rs.d_rot_f32_tmp : nullptr,
-                      rs.d_wo_local, spec_.n_embd, /*add_to_y=*/false, nullptr, rs.d_attn_out, sm.q_local);
+                      rs.d_wo_local, spec_.n_embd, /*add_to_y=*/false, nullptr, rs.d_attn_out, sm.q_local,
+                      is_prefill_chunk && imma4_attn_prefill_enabled());
         if (r == 0 && rt.d_bo) add_bias(rs, rs.d_wo_local, spec_.n_embd, rt.d_bo, M, spec_.n_embd);
         ptoc(t_attn_c);
 
@@ -4522,7 +4541,8 @@ class Fitq1Tp2Backend final : public EngineBackend {
             rt.ffn_gu_fused.unit, rt.ffn_gu_fused.c256, rt.ffn_gu_fused.rot_out,
             rs.d_ffn_in_i8, rs.d_ffn_in_scale, rs.d_ffn_in_sum,
             cfg_.exact_fp32_fitq ? rs.d_ffn_in_rot_f32 : nullptr,
-            M, 2 * fn, spec_.n_embd, segs, /*add_to_y=*/false, cfg_.exact_fp32_fitq, false, rs.compute_stream);
+            M, 2 * fn, spec_.n_embd, segs, /*add_to_y=*/false, cfg_.exact_fp32_fitq, false, rs.compute_stream,
+            is_prefill_chunk);
         add_bias(rs, rs.d_gate_buf, fn, rt.d_b_ffn_gate, M, fn);
         add_bias(rs, rs.d_up_buf, fn, rt.d_b_ffn_up, M, fn);
       } else {
@@ -4535,7 +4555,7 @@ class Fitq1Tp2Backend final : public EngineBackend {
           }
           linear_prerot(rs, rt.ffn_gate, M, rs.d_ffn_in_i8, rs.d_ffn_in_scale, rs.d_ffn_in_sum,
                         cfg_.exact_fp32_fitq ? rs.d_ffn_in_rot_f32 : nullptr,
-                        rs.d_gate_buf, fn, false, nullptr, rs.d_x_norm, spec_.n_embd);
+                        rs.d_gate_buf, fn, false, nullptr, rs.d_x_norm, spec_.n_embd, is_prefill_chunk);
           add_bias(rs, rs.d_gate_buf, fn, rt.d_b_ffn_gate, M, fn);
         }
         const int8_t* ui8 = rs.d_ffn_in_i8;
@@ -4551,7 +4571,7 @@ class Fitq1Tp2Backend final : public EngineBackend {
           uf32 = cfg_.exact_fp32_fitq ? rs.d_rot_f32_tmp : nullptr;
         }
         linear_prerot(rs, rt.ffn_up, M, ui8, usc, usm, uf32,
-                      rs.d_up_buf, fn, false, nullptr, rs.d_x_norm, spec_.n_embd);
+                      rs.d_up_buf, fn, false, nullptr, rs.d_x_norm, spec_.n_embd, is_prefill_chunk);
         add_bias(rs, rs.d_up_buf, fn, rt.d_b_ffn_up, M, fn);
       }
 
@@ -4582,7 +4602,8 @@ class Fitq1Tp2Backend final : public EngineBackend {
 
       linear_prerot(rs, rt.ffn_down, M, rs.d_act_i8, rs.d_act_scale, rs.d_act_sum,
                     cfg_.exact_fp32_fitq ? rs.d_up_buf : nullptr,
-                    rs.d_ffn_partial, spec_.n_embd, /*add_to_y=*/false, nullptr, rs.d_gate_buf, fn);
+                    rs.d_ffn_partial, spec_.n_embd, /*add_to_y=*/false, nullptr, rs.d_gate_buf, fn,
+                    is_prefill_chunk);
       if (r == 0 && rt.d_b_ffn_down) add_bias(rs, rs.d_ffn_partial, spec_.n_embd, rt.d_b_ffn_down, M, spec_.n_embd);
       ptoc(t_ffn_c);
 

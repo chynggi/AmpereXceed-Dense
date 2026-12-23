@@ -84,7 +84,11 @@ uint64_t query_physical_free_vram_bytes(int gpu_idx, std::string_view pci_bus_id
 
 HardwareEnvelope envelope_from_probe(const vx::probe::Result& pr, int gpu_idx) {
   HardwareEnvelope env;
-  env.host_ram_avail_bytes = pr.mem.available > 0 ? pr.mem.available : pr.mem.total;
+  uint64_t avail_ram = pr.mem.available > 0 ? pr.mem.available : pr.mem.total;
+  if (pr.mem.commit_avail > 0) {
+    avail_ram = std::min(avail_ram, pr.mem.commit_avail);
+  }
+  env.host_ram_avail_bytes = avail_ram;
 
   // Deterministic Memory-Controller NUMA Node Selector:
   // On multi-die systems (e.g. Threadripper 2970WX: Nodes {0, 2} own local quad-channel DDR4 while Nodes {1, 3} have 0 local DRAM!),
@@ -467,7 +471,7 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   const uint64_t tp_ring_ws = (p.tp_world == 2) ? (48ull * 1024 * 1024) : 0ull;
   const uint64_t batch_ws_extra = (slots > 1) ? (128ull * 1024 * 1024) : 0ull;
   const uint64_t base_ws =
-      (m.is_fitq1_container ? (368ull * 1024 * 1024) : (224ull * 1024 * 1024)) +
+      (m.is_fitq1_container ? (384ull * 1024 * 1024) : (256ull * 1024 * 1024)) +
       batch_ws_extra + tp_ring_ws + opts.vision_vram_bytes;
   p.drafter_vram_bytes = (opts.spec_window_m > 1) ? opts.drafter_vram_bytes : 0;
   const uint64_t eff_head_bytes =

@@ -727,6 +727,7 @@ struct GgufEngineImpl {
   int dec_prof_last_m = 0;
   cudaEvent_t pf_ev0 = nullptr;
   cudaEvent_t pf_ev1 = nullptr;
+  bool cur_prefill_imma4 = false;
 
   GgufEngineImpl(const ref::RawDenseWeights& rw, const plan::SplitPlan& sp, const EngineConfig& c,
                  StageSlice st = {})
@@ -969,9 +970,17 @@ struct GgufEngineImpl {
     std::vector<float> down_f32_row;
     std::vector<float> down_T_f32;
     std::vector<uint8_t> down_T_fitq;
-    const uint64_t avail_host_ram = (plan.hw.host_ram_avail_bytes > 0)
-                                        ? plan.hw.host_ram_avail_bytes
-                                        : vx::platform::memory_info().available;
+    const auto hm_live = vx::platform::memory_info();
+    uint64_t avail_host_ram = (plan.hw.host_ram_avail_bytes > 0)
+                                  ? plan.hw.host_ram_avail_bytes
+                                  : hm_live.available;
+    if (hm_live.available > 0) avail_host_ram = std::min(avail_host_ram, hm_live.available);
+    if (hm_live.commit_avail > 0) avail_host_ram = std::min(avail_host_ram, hm_live.commit_avail);
+    const uint64_t est_wddm_commit = plan.hw.is_wddm ? plan.total_vram_used_bytes : 0ull;
+    const uint64_t est_unpack_need = est_wddm_commit + plan.host_pinned_dma_bytes +
+                                     plan.host_avx2_ram_bytes * 4ull + plan.host_embd_ple_bytes +
+                                     (4ull << 30);
+    const bool host_ram_ok_for_unpack = (avail_host_ram > est_unpack_need);
     bool any_unregistered_pf = false;
 
     for (int l = stage.l_begin; l < stage.l_end; ++l) {
@@ -1254,7 +1263,7 @@ struct GgufEngineImpl {
                                    vx::quant::fitq::is_fitq(static_cast<int>(rt.ffn_type)) &&
                                    (spec.n_embd % 128 == 0) &&
                                    (rt.n_cpu % 128 == 0) &&
-                                   (avail_host_ram > (16ull * 1024 * 1024 * 1024));
+                                   host_ram_ok_for_unpack;
 
         if (rt.cpu_gate_in_vram) {
           // Upload `W_gate_cpu` (`[n_cpu, n_embd]`) directly to VRAM in FITQ-SP for GPU GeGLU gate routing!
@@ -1600,6 +1609,9 @@ struct GgufEngineImpl {
       AXD_CU_CK(cudaHostGetDevicePointer(&d_gate_act_mapped, h_gate_act_pin, 0));
     }
     AXD_CU_CK(cudaMalloc(&d_ffn_accum, mb * spec.n_embd * sizeof(float)));
+    if (cfg.allow_imma && !cfg.exact_fp32_fitq) {
+      kern::gpu::prealloc_fitq_sp_imma4_scratch(max_batch, std::max({spec.n_embd, max_q_dim, max_ffn_buf}), compute_stream);
+    }
     logit_row_cap = kMaxSpecWindow;
     if (max_slots > 1) {
       size_t free_b = 0, total_b = 0;
@@ -2059,12 +2071,16 @@ struct GgufEngineImpl {
     void* scratch_ptr = nullptr;
     size_t scratch_b = 0;
     resolve_unpack_scratch(in_ffn_phase, scratch_ptr, scratch_b);
+    const int imma4_mode = kern::gpu::fitq_sp_imma4_env_mode();
+    const bool allow_imma4 =
+        cur_prefill_imma4 && (M >= 65) && (imma4_mode > 0) &&
+        (in_ffn_phase || (imma4_mode >= 3) || (imma4_mode >= 2 && N < 65536));
     kern::gpu::launch_dense_linear_segs_cuda(
         compute_stream, type, d_w, rb, N, K,
         d_in, ld, d_xq_override ? d_xq_override : d_xq, d_x_rot, d_x_sum, M, out_segs,
         accumulate, cfg.exact_fp32_fitq, cfg.allow_imma,
         need_wmma_f16_rot(M) ? d_x_rot_f16 : nullptr,
-        cfg.force_wmma_fp16, scratch_ptr, scratch_b, fitq_sp);
+        cfg.force_wmma_fp16, scratch_ptr, scratch_b, fitq_sp, allow_imma4);
   }
 
   void linear_gpu(uint32_t type, const uint8_t* d_w, size_t rb, int N, int K,
@@ -2468,6 +2484,12 @@ struct GgufEngineImpl {
                     const float* h_in_hidden_override = nullptr,
                     float* h_out_hidden_override = nullptr,
                     bool keep_device_logits = false) {
+    struct ScopedFlag {
+      bool& ref;
+      bool prev;
+      ScopedFlag(bool& r, bool v) : ref(r), prev(r) { ref = v; }
+      ~ScopedFlag() { ref = prev; }
+    } imma4_scope(cur_prefill_imma4, is_prefill_chunk);
     bool gpu_vtq_deq = false;
     if (!skip_lm_head) last_logits_scaled = need_host_logits;
     const bool need_embd_for_ple = (has_ple && h_in_hidden_override != nullptr && tokens != nullptr);
@@ -3594,6 +3616,12 @@ struct GgufEngineImpl {
     }
 
     const bool want_taps = (on_prefill_tap_chunk && d_tap_bf16 != nullptr && !tap_layer_ids.empty());
+    struct ScopedFlag {
+      bool& ref;
+      bool prev;
+      ScopedFlag(bool& r, bool v) : ref(r), prev(r) { ref = v; }
+      ~ScopedFlag() { ref = prev; }
+    } imma4_scope(cur_prefill_imma4, true);
     const int num_taps = want_taps ? static_cast<int>(tap_layer_ids.size()) : 0;
     std::vector<std::vector<uint16_t>> h_sc_taps_slot;
     std::vector<uint16_t> h_tap_interleave;

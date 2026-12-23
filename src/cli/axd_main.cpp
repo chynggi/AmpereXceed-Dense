@@ -380,7 +380,7 @@ std::unique_ptr<axd::spec::DFlashDrafter> maybe_create_dflash_drafter(
 
 void print_usage() {
   std::printf(
-      "AmpereXceed-Dense (`axd` v0.8.0) - Ampere sm_86/sm_80 Multi-GPU TP=2 + 3-Way Offload + Continuous Batching + Paged/Radix KV + FP4-KV + FITQ 1.0/FITQ-128 + DP=2 DFlash-2 + Vision + LoRA Engine\n"
+      "AmpereXceed-Dense (`axd` v0.8.2) - Ampere sm_86/sm_80 Native INT4 IMMA + Multi-GPU TP=2 + 3-Way Offload + Continuous Batching + Paged/Radix KV + FP4-KV + FITQ 1.0/FITQ-128 + DP=2 DFlash-2 + Vision + LoRA Engine\n"
       "\n"
       "Commands:\n"
       "  axd probe\n"
@@ -2365,7 +2365,7 @@ int cmd_chat(int argc, char** argv) {
   double total_gen_ms = 0.0;
 
   std::printf("\n================================================================================\n");
-  std::printf(" AmpereXceed-Dense Interactive Chat REPL (`axd chat` v0.8.0)\n");
+  std::printf(" AmpereXceed-Dense Interactive Chat REPL (`axd chat` v0.8.2)\n");
   std::printf(" Model: %s | ctx=%d | kv=%s | temp=%.2f | commands: /clear /system /temp /max-tokens /reasoning /stats /save /exit\n",
               model_spec.name.c_str(), max_ctx, kv_fp4 ? "fp4" : (kv_q8 ? "int8" : "fp16"), temperature);
   std::printf("================================================================================\n");

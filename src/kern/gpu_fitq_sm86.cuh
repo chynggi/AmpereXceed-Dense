@@ -6473,26 +6473,39 @@ inline void launch_fitq_sp8_imma_sm86_typed(cudaStream_t stream, const uint8_t* 
 }
 
 template <int FTYPE>
+inline void launch_fitq_sp8_imma_prefill_sm86_typed(cudaStream_t stream, const uint8_t* d_w_sp, int N, int K,
+                                                    const FitqAct128* d_xq, int M,
+                                                    const OutSeg4& out_segs, bool accumulate);
+
+template <int FTYPE>
 inline void launch_fitq_sp8_imma_128x64_sm86_typed(cudaStream_t stream, const uint8_t* d_w_sp, int N, int K,
                                                    const FitqAct128* d_xq, int M,
                                                    const OutSeg4& out_segs, bool accumulate) {
   constexpr size_t smem_bytes = sizeof(ImmaSp8Smem128x64);
   static std::atomic<uint64_t> attr_mask{0};
   const uint64_t dev_bit = current_cuda_dev_bit();
-  if (dev_bit == 0ull || (attr_mask.load(std::memory_order_acquire) & dev_bit) == 0ull) {
+  bool attr_ready = (dev_bit != 0ull) && ((attr_mask.load(std::memory_order_acquire) & dev_bit) != 0ull);
+  if (!attr_ready) {
     if (!fitq_sp_stream_is_capturing(stream)) {
       (void)cudaFuncSetAttribute(k_fitq_sp8_imma_128x64_sm86<FTYPE, false>,
                                  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-      (void)cudaFuncSetAttribute(k_fitq_sp8_imma_128x64_sm86<FTYPE, false>,
-                                 cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                 static_cast<int>(smem_bytes));
+      const bool ok_ns = (cudaFuncSetAttribute(k_fitq_sp8_imma_128x64_sm86<FTYPE, false>,
+                                               cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                               static_cast<int>(smem_bytes)) == cudaSuccess);
       (void)cudaFuncSetAttribute(k_fitq_sp8_imma_128x64_sm86<FTYPE, true>,
                                  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-      (void)cudaFuncSetAttribute(k_fitq_sp8_imma_128x64_sm86<FTYPE, true>,
-                                 cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                 static_cast<int>(smem_bytes));
-      if (dev_bit != 0ull) attr_mask.fetch_or(dev_bit, std::memory_order_release);
+      const bool ok_sk = (cudaFuncSetAttribute(k_fitq_sp8_imma_128x64_sm86<FTYPE, true>,
+                                               cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                               static_cast<int>(smem_bytes)) == cudaSuccess);
+      if (!ok_ns || !ok_sk) (void)cudaGetLastError();
+      attr_ready = ok_ns && ok_sk;
+      if (attr_ready && dev_bit != 0ull) attr_mask.fetch_or(dev_bit, std::memory_order_release);
     }
+  }
+  if (smem_bytes > 48 * 1024 && !attr_ready) {
+    // >48 KiB dynamic SMEM cannot be opted-in mid-capture: fall back to <=48 KiB (42.25 KiB) INT8 kernel!
+    launch_fitq_sp8_imma_prefill_sm86_typed<FTYPE>(stream, d_w_sp, N, K, d_xq, M, out_segs, accumulate);
+    return;
   }
   const int n_tiles = (N + 127) / 128;
   const int m_tiles = (M + 63) / 64;
@@ -6553,20 +6566,27 @@ inline void launch_fitq_sp8_imma_128x128_sm86_typed(cudaStream_t stream, const u
   constexpr size_t smem_bytes = sizeof(ImmaSp8Smem128x128);
   static std::atomic<uint64_t> attr_mask{0};
   const uint64_t dev_bit = current_cuda_dev_bit();
-  if (dev_bit == 0ull || (attr_mask.load(std::memory_order_acquire) & dev_bit) == 0ull) {
+  bool attr_ready = (dev_bit != 0ull) && ((attr_mask.load(std::memory_order_acquire) & dev_bit) != 0ull);
+  if (!attr_ready) {
     if (!fitq_sp_stream_is_capturing(stream)) {
       (void)cudaFuncSetAttribute(k_fitq_sp8_imma_128x128_sm86<FTYPE, false>,
                                  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-      (void)cudaFuncSetAttribute(k_fitq_sp8_imma_128x128_sm86<FTYPE, false>,
-                                 cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                 static_cast<int>(smem_bytes));
+      const bool ok_ns = (cudaFuncSetAttribute(k_fitq_sp8_imma_128x128_sm86<FTYPE, false>,
+                                               cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                               static_cast<int>(smem_bytes)) == cudaSuccess);
       (void)cudaFuncSetAttribute(k_fitq_sp8_imma_128x128_sm86<FTYPE, true>,
                                  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-      (void)cudaFuncSetAttribute(k_fitq_sp8_imma_128x128_sm86<FTYPE, true>,
-                                 cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                 static_cast<int>(smem_bytes));
-      if (dev_bit != 0ull) attr_mask.fetch_or(dev_bit, std::memory_order_release);
+      const bool ok_sk = (cudaFuncSetAttribute(k_fitq_sp8_imma_128x128_sm86<FTYPE, true>,
+                                               cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                               static_cast<int>(smem_bytes)) == cudaSuccess);
+      if (!ok_ns || !ok_sk) (void)cudaGetLastError();
+      attr_ready = ok_ns && ok_sk;
+      if (attr_ready && dev_bit != 0ull) attr_mask.fetch_or(dev_bit, std::memory_order_release);
     }
+  }
+  if (smem_bytes > 48 * 1024 && !attr_ready) {
+    launch_fitq_sp8_imma_prefill_sm86_typed<FTYPE>(stream, d_w_sp, N, K, d_xq, M, out_segs, accumulate);
+    return;
   }
   const int n_tiles = (N + 127) / 128;
   const int m_tiles = (M + 127) / 128;
@@ -6797,10 +6817,15 @@ inline void prealloc_fitq_sp_imma4_scratch(int max_M, int max_K, cudaStream_t s 
   std::lock_guard<std::mutex> lk(reg.mu);
   const FitqSpStreamScratchKey key{dev, reinterpret_cast<uintptr_t>(s)};
   auto& entry = reg.map[key];
-  (void)alloc_volta_splitk_for_entry(entry, s, large_splitk);
+  const bool frozen = entry.pinned || entry.used_in_capture;
+  if (!entry.sk.d_ws || !entry.sk.d_cnt) {
+    (void)alloc_volta_splitk_for_entry(entry, s, large_splitk);
+  }
   if (alloc_imma4 && max_M > 0 && max_K >= 128 &&
       fitq_sp_imma4_env_mode() > 0 && current_device_cc_major() >= 8) {
-    (void)alloc_fitq_sp_imma4_for_entry(entry, max_M, max_K >> 7, s);
+    if (!frozen || !entry.im4.d_xq4) {
+      (void)alloc_fitq_sp_imma4_for_entry(entry, max_M, max_K >> 7, s);
+    }
   }
   entry.pinned = true;
 }
@@ -6878,17 +6903,30 @@ inline void launch_fitq_sp8_lm_argmax_typed(cudaStream_t stream, const uint8_t* 
   constexpr size_t smem_bytes = sizeof(ImmaSp8Smem128x64);
   static std::atomic<uint64_t> lm64_attr_mask{0};
   const uint64_t dev_bit = current_cuda_dev_bit();
-  if (dev_bit == 0ull || (lm64_attr_mask.load(std::memory_order_acquire) & dev_bit) == 0ull) {
-    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-    if (stream == nullptr || (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
-                              cap_st == cudaStreamCaptureStatusNone)) {
+  bool lm64_ready = (dev_bit != 0ull) && ((lm64_attr_mask.load(std::memory_order_acquire) & dev_bit) != 0ull);
+  if (!lm64_ready) {
+    if (!fitq_sp_stream_is_capturing(stream)) {
       (void)cudaFuncSetAttribute(k_fitq_sp8_lm_argmax_128x64_sm86<FTYPE>,
                                  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-      (void)cudaFuncSetAttribute(k_fitq_sp8_lm_argmax_128x64_sm86<FTYPE>,
-                                 cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                 static_cast<int>(smem_bytes));
-      if (dev_bit != 0ull) lm64_attr_mask.fetch_or(dev_bit, std::memory_order_release);
+      lm64_ready = (cudaFuncSetAttribute(k_fitq_sp8_lm_argmax_128x64_sm86<FTYPE>,
+                                         cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                         static_cast<int>(smem_bytes)) == cudaSuccess);
+      if (!lm64_ready) (void)cudaGetLastError();
+      if (lm64_ready && dev_bit != 0ull) lm64_attr_mask.fetch_or(dev_bit, std::memory_order_release);
     }
+  }
+  if (smem_bytes > 48 * 1024 && !lm64_ready) {
+    // >48 KiB dynamic SMEM cannot be opted-in mid-capture: fall back to <=16.6 KiB `MTILE=32` fused LM-Argmax!
+    const int n_tiles32 = (N + 63) / 64;
+    const int num_chunks32 = std::max(1, std::min(capped_chunks, n_tiles32));
+    const dim3 grid32(static_cast<unsigned>(num_chunks32), static_cast<unsigned>((M + 31) / 32));
+    k_fitq_sp8_lm_argmax_imma_sm86<FTYPE, 32><<<grid32, 128, sizeof(ImmaSp8Smem<32>), stream>>>(
+        d_w_sp, N, K, d_xq, M, num_chunks32, d_part_val, d_part_idx);
+    if (d_argmax) {
+      k_fitq_sp8_lm_argmax_stage2<<<static_cast<unsigned>(M), 256, 0, stream>>>(
+          d_part_val, d_part_idx, num_chunks32, d_argmax);
+    }
+    return;
   }
   const int n_tiles = (N + 127) / 128;
   const int num_chunks = std::max(1, std::min(capped_chunks, n_tiles));

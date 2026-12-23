@@ -3376,6 +3376,181 @@ int run_gpu_kcheck(int device) {
                     kern::gpu::fitq_sp_imma4_env_mode(), prop.major);
       }
 
+      // (a0) COLD First-Ever Un-Preallocated Capture Fallback + Preallocated IMMA4 Split-K (`N=512, K=2048, S>=2` on SM 14..108) + Graph Replay!
+      // Uses `FITQ_T5` BEFORE step (a) so `128x64` (>48 KiB SMEM) has ZERO prior calls in the process, verifying true first-capture fallback!
+      {
+        const uint32_t ftype_sk = static_cast<uint32_t>(vx::GgmlType::FITQ_T5);
+        const int N_sk = 512;   // base_ctas=16 -> selects S=2 across 14..108 SMs (RTX 3060 / 3090 / A100)!
+        const int K_sk = 2048;  // nb=16 -> exercises Split-K (`S>=2`) on both 64x128 and 64x256!
+        const int M_sk_max = 260;
+        const size_t rb_sk = vx::quant::row_bytes(ftype_sk, K_sk);
+        const auto ti_sk = vx::ggml_type_info(ftype_sk);
+        const int nb_sk = K_sk / 128;
+
+        std::vector<uint8_t> h_w_raw_sk(static_cast<size_t>(N_sk) * rb_sk);
+        for (uint8_t& b : h_w_raw_sk) b = static_cast<uint8_t>(fu8(frng));
+        for (int r = 0; r < N_sk; ++r) {
+          for (int b = 0; b < nb_sk; ++b) {
+            uint8_t* blk = h_w_raw_sk.data() + static_cast<size_t>(r) * rb_sk + static_cast<size_t>(b) * ti_sk->block_bytes;
+            const uint16_t h16 = vx::quant::fp32_to_fp16(0.008f + 0.012f * std::fabs(fnd(frng)));
+            blk[0] = static_cast<uint8_t>(h16 & 0xFFu);
+            blk[1] = static_cast<uint8_t>(h16 >> 8);
+          }
+        }
+        std::vector<uint8_t> h_w_sp_sk(h_w_raw_sk.size());
+        kern::fitq_sp::pack_fitq_matrix_sp(ftype_sk, h_w_raw_sk.data(), rb_sk, h_w_sp_sk.data(), N_sk, nb_sk);
+        std::vector<float> h_x_sk(static_cast<size_t>(M_sk_max) * K_sk);
+        for (float& v : h_x_sk) v = fnd(frng);
+
+        uint8_t* d_w_sk = nullptr;
+        float *d_x_sk = nullptr, *d_xr_sk = nullptr, *d_xs_sk = nullptr;
+        float *d_yref_sk = nullptr, *d_ygot_sk = nullptr, *d_yacc_sk = nullptr, *d_ygr_sk = nullptr, *d_yfb_sk = nullptr;
+        kern::gpu::FitqAct128* d_xq_sk = nullptr;
+        (void)cudaMalloc(&d_w_sk, h_w_sp_sk.size() + 64);
+        (void)cudaMemset(d_w_sk + h_w_sp_sk.size(), 0, 64);
+        (void)cudaMemcpy(d_w_sk, h_w_sp_sk.data(), h_w_sp_sk.size(), cudaMemcpyHostToDevice);
+        (void)cudaMalloc(&d_x_sk, h_x_sk.size() * sizeof(float));
+        (void)cudaMemcpy(d_x_sk, h_x_sk.data(), h_x_sk.size() * sizeof(float), cudaMemcpyHostToDevice);
+        (void)cudaMalloc(&d_xq_sk, static_cast<size_t>(M_sk_max) * nb_sk * sizeof(kern::gpu::FitqAct128));
+        (void)cudaMalloc(&d_xr_sk, static_cast<size_t>(M_sk_max) * K_sk * sizeof(float));
+        (void)cudaMalloc(&d_xs_sk, static_cast<size_t>(M_sk_max) * nb_sk * sizeof(float));
+        (void)cudaMalloc(&d_yref_sk, static_cast<size_t>(M_sk_max) * N_sk * sizeof(float));
+        (void)cudaMalloc(&d_ygot_sk, static_cast<size_t>(M_sk_max) * N_sk * sizeof(float));
+        (void)cudaMalloc(&d_yacc_sk, static_cast<size_t>(M_sk_max) * N_sk * sizeof(float));
+        (void)cudaMalloc(&d_ygr_sk, static_cast<size_t>(M_sk_max) * N_sk * sizeof(float));
+        (void)cudaMalloc(&d_yfb_sk, static_cast<size_t>(M_sk_max) * N_sk * sizeof(float));
+
+        cudaStream_t s_nb = nullptr, s_nocap = nullptr;
+        (void)cudaStreamCreateWithFlags(&s_nb, cudaStreamNonBlocking);
+        (void)cudaStreamCreateWithFlags(&s_nocap, cudaStreamNonBlocking);
+        kern::gpu::launch_quantize_fitq_act(s_nocap, d_x_sk, K_sk, M_sk_max, K_sk, d_xq_sk, d_xr_sk, d_xs_sk, nullptr, false);
+        (void)cudaStreamSynchronize(s_nocap);
+
+        // 1) TRUE COLD Un-Preallocated Capture + Instantiate + Double Replay BEFORE any eager FITQ-SP8 warmup!
+        bool cold_fb_all_ok = true;
+        double cold_fb_min_cos = 1.0;
+        for (int mt_sk : {140, 260}) {
+          const size_t y_elems = static_cast<size_t>(mt_sk) * N_sk;
+          kern::gpu::launch_dense_linear_cuda(s_nocap, ftype_sk, d_w_sk, rb_sk, N_sk, K_sk, d_x_sk, K_sk,
+                                              d_xq_sk, d_xr_sk, d_xs_sk, mt_sk, d_yref_sk, N_sk,
+                                              false, /*exact_fp32=*/true, /*allow_tc=*/false,
+                                              nullptr, false, nullptr, 0, /*fitq_sp=*/true, /*allow_imma4=*/false);
+          (void)cudaStreamSynchronize(s_nocap);
+          cudaGraph_t gr_fb = nullptr;
+          cudaGraphExec_t gre_fb = nullptr;
+          kern::gpu::FitqSpDispatchDiag d_fb{};
+          bool fb_ok = (cudaStreamBeginCapture(s_nocap, cudaStreamCaptureModeThreadLocal) == cudaSuccess);
+          if (fb_ok) {
+            kern::gpu::launch_dense_linear_cuda(s_nocap, ftype_sk, d_w_sk, rb_sk, N_sk, K_sk, d_x_sk, K_sk,
+                                                d_xq_sk, d_xr_sk, d_xs_sk, mt_sk, d_yfb_sk, N_sk,
+                                                false, /*exact_fp32=*/false, /*allow_tc=*/true,
+                                                nullptr, false, nullptr, 0, /*fitq_sp=*/true, /*allow_imma4=*/true);
+            d_fb = kern::gpu::fitq_sp_last_dispatch();
+            fb_ok = (cudaStreamEndCapture(s_nocap, &gr_fb) == cudaSuccess) && (gr_fb != nullptr) &&
+                    !d_fb.used_imma4 && (d_fb.tile_n == 64) && (d_fb.tile_m == 128) && (d_fb.split_k == 1);
+          }
+          if (fb_ok) fb_ok = (cudaGraphInstantiate(&gre_fb, gr_fb, nullptr, nullptr, 0) == cudaSuccess) && (gre_fb != nullptr);
+          if (fb_ok) {
+            (void)cudaMemsetAsync(d_yfb_sk, 0, y_elems * sizeof(float), s_nocap);
+            fb_ok = (cudaGraphLaunch(gre_fb, s_nocap) == cudaSuccess) &&
+                    (cudaGraphLaunch(gre_fb, s_nocap) == cudaSuccess) &&
+                    (cudaStreamSynchronize(s_nocap) == cudaSuccess);
+          }
+          if (gre_fb) (void)cudaGraphExecDestroy(gre_fb);
+          if (gr_fb) (void)cudaGraphDestroy(gr_fb);
+          (void)cudaGetLastError();
+          std::vector<float> h_r(y_elems), h_fb(y_elems);
+          (void)cudaMemcpy(h_r.data(), d_yref_sk, y_elems * sizeof(float), cudaMemcpyDeviceToHost);
+          (void)cudaMemcpy(h_fb.data(), d_yfb_sk, y_elems * sizeof(float), cudaMemcpyDeviceToHost);
+          const double c_fb = cosine_similarity(h_r, h_fb);
+          cold_fb_min_cos = std::min(cold_fb_min_cos, c_fb);
+          if (!fb_ok || c_fb < 0.999) cold_fb_all_ok = false;
+        }
+        if (!cold_fb_all_ok) ++failures;
+        std::printf(" [%s] FITQ-SP8 Cold Un-Preallocated Graph Capture+Replay (FITQ_T5, M=140/260 N=%d K=%d): min_cos=%.6f\n",
+                    cold_fb_all_ok ? "PASS" : "FAIL", N_sk, K_sk, cold_fb_min_cos);
+
+        // 2) Preallocated Non-Blocking Stream IMMA4 Split-K (`S>=2`) + Graph Capture + Double Replay!
+        if (sp_imma4_enabled) {
+          kern::gpu::prealloc_fitq_sp_imma4_scratch(M_sk_max, K_sk, s_nb, /*alloc_imma4=*/true, /*large_splitk=*/true);
+          for (int mt_sk : {140, 260}) {
+            const int exp_tm = (mt_sk >= 193) ? 256 : 128;
+            const size_t y_elems = static_cast<size_t>(mt_sk) * N_sk;
+            kern::gpu::launch_dense_linear_cuda(s_nb, ftype_sk, d_w_sk, rb_sk, N_sk, K_sk, d_x_sk, K_sk,
+                                                d_xq_sk, d_xr_sk, d_xs_sk, mt_sk, d_yref_sk, N_sk,
+                                                false, /*exact_fp32=*/true, /*allow_tc=*/false,
+                                                nullptr, false, nullptr, 0, /*fitq_sp=*/true, /*allow_imma4=*/false);
+            kern::gpu::launch_dense_linear_cuda(s_nb, ftype_sk, d_w_sk, rb_sk, N_sk, K_sk, d_x_sk, K_sk,
+                                                d_xq_sk, d_xr_sk, d_xs_sk, mt_sk, d_ygot_sk, N_sk,
+                                                false, /*exact_fp32=*/false, /*allow_tc=*/true,
+                                                nullptr, false, nullptr, 0, /*fitq_sp=*/true, /*allow_imma4=*/true);
+            const auto d_sk = kern::gpu::fitq_sp_last_dispatch();
+            std::vector<float> h_init_sk(y_elems, 0.25f);
+            (void)cudaMemcpyAsync(d_yacc_sk, h_init_sk.data(), y_elems * sizeof(float), cudaMemcpyHostToDevice, s_nb);
+            kern::gpu::launch_dense_linear_cuda(s_nb, ftype_sk, d_w_sk, rb_sk, N_sk, K_sk, d_x_sk, K_sk,
+                                                d_xq_sk, d_xr_sk, d_xs_sk, mt_sk, d_yacc_sk, N_sk,
+                                                true, /*exact_fp32=*/false, /*allow_tc=*/true,
+                                                nullptr, false, nullptr, 0, /*fitq_sp=*/true, /*allow_imma4=*/true);
+            const auto d_ska = kern::gpu::fitq_sp_last_dispatch();
+            (void)cudaStreamSynchronize(s_nb);
+
+            cudaGraph_t gr = nullptr;
+            cudaGraphExec_t gre = nullptr;
+            kern::gpu::FitqSpDispatchDiag d_gr{};
+            bool gr_ok = (cudaStreamBeginCapture(s_nb, cudaStreamCaptureModeThreadLocal) == cudaSuccess);
+            if (gr_ok) {
+              kern::gpu::launch_dense_linear_cuda(s_nb, ftype_sk, d_w_sk, rb_sk, N_sk, K_sk, d_x_sk, K_sk,
+                                                  d_xq_sk, d_xr_sk, d_xs_sk, mt_sk, d_ygr_sk, N_sk,
+                                                  false, /*exact_fp32=*/false, /*allow_tc=*/true,
+                                                  nullptr, false, nullptr, 0, /*fitq_sp=*/true, /*allow_imma4=*/true);
+              d_gr = kern::gpu::fitq_sp_last_dispatch();
+              gr_ok = (cudaStreamEndCapture(s_nb, &gr) == cudaSuccess) && (gr != nullptr);
+            }
+            if (gr_ok) gr_ok = (cudaGraphInstantiate(&gre, gr, nullptr, nullptr, 0) == cudaSuccess) && (gre != nullptr);
+            if (gr_ok) {
+              (void)cudaMemsetAsync(d_ygr_sk, 0, y_elems * sizeof(float), s_nb);
+              gr_ok = (cudaGraphLaunch(gre, s_nb) == cudaSuccess) && (cudaGraphLaunch(gre, s_nb) == cudaSuccess) &&
+                      (cudaStreamSynchronize(s_nb) == cudaSuccess);
+            }
+            if (gre) (void)cudaGraphExecDestroy(gre);
+            if (gr) (void)cudaGraphDestroy(gr);
+
+            std::vector<float> h_r(y_elems), h_g(y_elems), h_a(y_elems), h_gr(y_elems);
+            (void)cudaMemcpy(h_r.data(), d_yref_sk, y_elems * sizeof(float), cudaMemcpyDeviceToHost);
+            (void)cudaMemcpy(h_g.data(), d_ygot_sk, y_elems * sizeof(float), cudaMemcpyDeviceToHost);
+            (void)cudaMemcpy(h_a.data(), d_yacc_sk, y_elems * sizeof(float), cudaMemcpyDeviceToHost);
+            (void)cudaMemcpy(h_gr.data(), d_ygr_sk, y_elems * sizeof(float), cudaMemcpyDeviceToHost);
+            const double cos_sk = cosine_similarity(h_r, h_g);
+            double n_r = 0.0, n_g = 0.0, add_e = 0.0, gr_diff = 0.0;
+            for (size_t i = 0; i < y_elems; ++i) {
+              n_r += static_cast<double>(h_r[i]) * static_cast<double>(h_r[i]);
+              n_g += static_cast<double>(h_g[i]) * static_cast<double>(h_g[i]);
+              add_e = std::max(add_e, std::fabs(static_cast<double>(h_a[i]) - (static_cast<double>(h_g[i]) + 0.25)));
+              gr_diff = std::max(gr_diff, std::fabs(static_cast<double>(h_gr[i]) - static_cast<double>(h_g[i])));
+            }
+            const double nr_sk = (n_r > 0.0) ? std::sqrt(n_g / n_r) : 0.0;
+            const bool ok_sk = d_sk.used_imma4 && d_sk.tile_m == exp_tm && d_sk.split_k >= 2 &&
+                               d_ska.used_imma4 && d_ska.tile_m == exp_tm && d_ska.split_k >= 2 &&
+                               d_gr.used_imma4 && d_gr.tile_m == exp_tm && d_gr.split_k >= 2 &&
+                               gr_ok && (gr_diff == 0.0) &&
+                               (cos_sk > 0.980) && (nr_sk > 0.95 && nr_sk < 1.05) && (add_e < 1e-4);
+            if (!ok_sk) ++failures;
+            std::printf(" [%s] FITQ-SP8 IMMA4 Split-K+Graph 64x%d (FITQ_T5, M=%d N=%d K=%d S=%d): cos=%.5f add=%.1e gr_diff=%.1e\n",
+                        ok_sk ? "PASS" : "FAIL", exp_tm, mt_sk, N_sk, K_sk, d_sk.split_k,
+                        cos_sk, add_e, gr_diff);
+          }
+        }
+
+        kern::gpu::release_fitq_sp_scratch(s_nb);
+        kern::gpu::release_fitq_sp_scratch(s_nocap);
+        (void)cudaStreamDestroy(s_nb);
+        (void)cudaStreamDestroy(s_nocap);
+        (void)cudaFree(d_w_sk); (void)cudaFree(d_x_sk); (void)cudaFree(d_xq_sk);
+        (void)cudaFree(d_xr_sk); (void)cudaFree(d_xs_sk);
+        (void)cudaFree(d_yref_sk); (void)cudaFree(d_ygot_sk); (void)cudaFree(d_yacc_sk);
+        (void)cudaFree(d_ygr_sk); (void)cudaFree(d_yfb_sk);
+      }
+
       // (a) FITQ-SP8 IMMA across M = {4, 16, 32, 48, 140} + Fused LM-Argmax (M = {1, 4, 16, 64}) + GPU FITQ Row Dequant
       for (uint32_t ftype : {static_cast<uint32_t>(vx::GgmlType::FITQ_T2),
                              static_cast<uint32_t>(vx::GgmlType::FITQ_T3P5),
@@ -3576,148 +3751,6 @@ int run_gpu_kcheck(int device) {
         if (!ok_lm_all) ++failures;
         std::printf(" [%s] Fused FITQ-SP8 LM-Head+Argmax (%s, M=1/4/16/64): %d/%d exact argmax\n",
                     ok_lm_all ? "PASS" : "FAIL", std::string(vx::ggml_type_name(ftype)).c_str(), lm_match, lm_tot);
-      }
-
-      // (a1.5) FITQ-SP8 IMMA4 Split-K (`K=2048`, `nb=16`, `S>=2`) + Non-Blocking Stream CUDA Graph Capture & Replay!
-      if (sp_imma4_enabled) {
-        const uint32_t ftype_sk = static_cast<uint32_t>(vx::GgmlType::FITQ_T4);
-        const int N_sk = 256;
-        const int K_sk = 2048;  // nb=16 -> exercises Split-K (`S>=2`) on both 64x128 and 64x256!
-        const int M_sk_max = 260;
-        const size_t rb_sk = vx::quant::row_bytes(ftype_sk, K_sk);
-        const auto ti_sk = vx::ggml_type_info(ftype_sk);
-        const int nb_sk = K_sk / 128;
-
-        std::vector<uint8_t> h_w_raw_sk(static_cast<size_t>(N_sk) * rb_sk);
-        for (uint8_t& b : h_w_raw_sk) b = static_cast<uint8_t>(fu8(frng));
-        for (int r = 0; r < N_sk; ++r) {
-          for (int b = 0; b < nb_sk; ++b) {
-            uint8_t* blk = h_w_raw_sk.data() + static_cast<size_t>(r) * rb_sk + static_cast<size_t>(b) * ti_sk->block_bytes;
-            const uint16_t h16 = vx::quant::fp32_to_fp16(0.008f + 0.012f * std::fabs(fnd(frng)));
-            blk[0] = static_cast<uint8_t>(h16 & 0xFFu);
-            blk[1] = static_cast<uint8_t>(h16 >> 8);
-          }
-        }
-        std::vector<uint8_t> h_w_sp_sk(h_w_raw_sk.size());
-        kern::fitq_sp::pack_fitq_matrix_sp(ftype_sk, h_w_raw_sk.data(), rb_sk, h_w_sp_sk.data(), N_sk, nb_sk);
-        std::vector<float> h_x_sk(static_cast<size_t>(M_sk_max) * K_sk);
-        for (float& v : h_x_sk) v = fnd(frng);
-
-        uint8_t* d_w_sk = nullptr;
-        float *d_x_sk = nullptr, *d_xr_sk = nullptr, *d_xs_sk = nullptr;
-        float *d_yref_sk = nullptr, *d_ygot_sk = nullptr, *d_yacc_sk = nullptr, *d_ygr_sk = nullptr;
-        kern::gpu::FitqAct128* d_xq_sk = nullptr;
-        (void)cudaMalloc(&d_w_sk, h_w_sp_sk.size() + 64);
-        (void)cudaMemset(d_w_sk + h_w_sp_sk.size(), 0, 64);
-        (void)cudaMemcpy(d_w_sk, h_w_sp_sk.data(), h_w_sp_sk.size(), cudaMemcpyHostToDevice);
-        (void)cudaMalloc(&d_x_sk, h_x_sk.size() * sizeof(float));
-        (void)cudaMemcpy(d_x_sk, h_x_sk.data(), h_x_sk.size() * sizeof(float), cudaMemcpyHostToDevice);
-        (void)cudaMalloc(&d_xq_sk, static_cast<size_t>(M_sk_max) * nb_sk * sizeof(kern::gpu::FitqAct128));
-        (void)cudaMalloc(&d_xr_sk, static_cast<size_t>(M_sk_max) * K_sk * sizeof(float));
-        (void)cudaMalloc(&d_xs_sk, static_cast<size_t>(M_sk_max) * nb_sk * sizeof(float));
-        (void)cudaMalloc(&d_yref_sk, static_cast<size_t>(M_sk_max) * N_sk * sizeof(float));
-        (void)cudaMalloc(&d_ygot_sk, static_cast<size_t>(M_sk_max) * N_sk * sizeof(float));
-        (void)cudaMalloc(&d_yacc_sk, static_cast<size_t>(M_sk_max) * N_sk * sizeof(float));
-        (void)cudaMalloc(&d_ygr_sk, static_cast<size_t>(M_sk_max) * N_sk * sizeof(float));
-
-        cudaStream_t s_nb = nullptr, s_nocap = nullptr;
-        (void)cudaStreamCreateWithFlags(&s_nb, cudaStreamNonBlocking);
-        (void)cudaStreamCreateWithFlags(&s_nocap, cudaStreamNonBlocking);
-        kern::gpu::prealloc_fitq_sp_imma4_scratch(M_sk_max, K_sk, s_nb, /*alloc_imma4=*/true, /*large_splitk=*/true);
-        kern::gpu::launch_quantize_fitq_act(s_nb, d_x_sk, K_sk, M_sk_max, K_sk, d_xq_sk, d_xr_sk, d_xs_sk, nullptr, false);
-        (void)cudaStreamSynchronize(s_nb);
-
-        for (int mt_sk : {140, 260}) {
-          const int exp_tm = (mt_sk >= 193) ? 256 : 128;
-          const size_t y_elems = static_cast<size_t>(mt_sk) * N_sk;
-          kern::gpu::launch_dense_linear_cuda(s_nb, ftype_sk, d_w_sk, rb_sk, N_sk, K_sk, d_x_sk, K_sk,
-                                              d_xq_sk, d_xr_sk, d_xs_sk, mt_sk, d_yref_sk, N_sk,
-                                              false, /*exact_fp32=*/true, /*allow_tc=*/false,
-                                              nullptr, false, nullptr, 0, /*fitq_sp=*/true, /*allow_imma4=*/false);
-          kern::gpu::launch_dense_linear_cuda(s_nb, ftype_sk, d_w_sk, rb_sk, N_sk, K_sk, d_x_sk, K_sk,
-                                              d_xq_sk, d_xr_sk, d_xs_sk, mt_sk, d_ygot_sk, N_sk,
-                                              false, /*exact_fp32=*/false, /*allow_tc=*/true,
-                                              nullptr, false, nullptr, 0, /*fitq_sp=*/true, /*allow_imma4=*/true);
-          const auto d_sk = kern::gpu::fitq_sp_last_dispatch();
-          std::vector<float> h_init_sk(y_elems, 0.25f);
-          (void)cudaMemcpyAsync(d_yacc_sk, h_init_sk.data(), y_elems * sizeof(float), cudaMemcpyHostToDevice, s_nb);
-          kern::gpu::launch_dense_linear_cuda(s_nb, ftype_sk, d_w_sk, rb_sk, N_sk, K_sk, d_x_sk, K_sk,
-                                              d_xq_sk, d_xr_sk, d_xs_sk, mt_sk, d_yacc_sk, N_sk,
-                                              true, /*exact_fp32=*/false, /*allow_tc=*/true,
-                                              nullptr, false, nullptr, 0, /*fitq_sp=*/true, /*allow_imma4=*/true);
-          const auto d_ska = kern::gpu::fitq_sp_last_dispatch();
-          (void)cudaStreamSynchronize(s_nb);
-
-          // Direct CUDA Graph Capture + Double Replay on preallocated non-blocking stream `s_nb`
-          cudaGraph_t gr = nullptr;
-          cudaGraphExec_t gre = nullptr;
-          kern::gpu::FitqSpDispatchDiag d_gr{};
-          bool gr_ok = (cudaStreamBeginCapture(s_nb, cudaStreamCaptureModeThreadLocal) == cudaSuccess);
-          if (gr_ok) {
-            kern::gpu::launch_dense_linear_cuda(s_nb, ftype_sk, d_w_sk, rb_sk, N_sk, K_sk, d_x_sk, K_sk,
-                                                d_xq_sk, d_xr_sk, d_xs_sk, mt_sk, d_ygr_sk, N_sk,
-                                                false, /*exact_fp32=*/false, /*allow_tc=*/true,
-                                                nullptr, false, nullptr, 0, /*fitq_sp=*/true, /*allow_imma4=*/true);
-            d_gr = kern::gpu::fitq_sp_last_dispatch();
-            gr_ok = (cudaStreamEndCapture(s_nb, &gr) == cudaSuccess) && (gr != nullptr);
-          }
-          if (gr_ok) gr_ok = (cudaGraphInstantiate(&gre, gr, nullptr, nullptr, 0) == cudaSuccess) && (gre != nullptr);
-          if (gr_ok) {
-            (void)cudaMemsetAsync(d_ygr_sk, 0, y_elems * sizeof(float), s_nb);
-            gr_ok = (cudaGraphLaunch(gre, s_nb) == cudaSuccess) && (cudaGraphLaunch(gre, s_nb) == cudaSuccess) &&
-                    (cudaStreamSynchronize(s_nb) == cudaSuccess);
-          }
-          if (gre) (void)cudaGraphExecDestroy(gre);
-          if (gr) (void)cudaGraphDestroy(gr);
-
-          // Un-preallocated non-blocking stream capture MUST fall back cleanly without cudaMalloc error
-          cudaGraph_t gr_fb = nullptr;
-          kern::gpu::FitqSpDispatchDiag d_fb{};
-          bool fb_ok = (cudaStreamBeginCapture(s_nocap, cudaStreamCaptureModeThreadLocal) == cudaSuccess);
-          if (fb_ok) {
-            kern::gpu::launch_dense_linear_cuda(s_nocap, ftype_sk, d_w_sk, rb_sk, N_sk, K_sk, d_x_sk, K_sk,
-                                                d_xq_sk, d_xr_sk, d_xs_sk, mt_sk, d_ygr_sk, N_sk,
-                                                false, /*exact_fp32=*/false, /*allow_tc=*/true,
-                                                nullptr, false, nullptr, 0, /*fitq_sp=*/true, /*allow_imma4=*/true);
-            d_fb = kern::gpu::fitq_sp_last_dispatch();
-            fb_ok = (cudaStreamEndCapture(s_nocap, &gr_fb) == cudaSuccess) && (gr_fb != nullptr) &&
-                    !d_fb.used_imma4 && (d_fb.split_k == 1);
-          }
-          if (gr_fb) (void)cudaGraphDestroy(gr_fb);
-          (void)cudaGetLastError();
-
-          std::vector<float> h_r(y_elems), h_g(y_elems), h_a(y_elems), h_gr(y_elems);
-          (void)cudaMemcpy(h_r.data(), d_yref_sk, y_elems * sizeof(float), cudaMemcpyDeviceToHost);
-          (void)cudaMemcpy(h_g.data(), d_ygot_sk, y_elems * sizeof(float), cudaMemcpyDeviceToHost);
-          (void)cudaMemcpy(h_a.data(), d_yacc_sk, y_elems * sizeof(float), cudaMemcpyDeviceToHost);
-          (void)cudaMemcpy(h_gr.data(), d_ygr_sk, y_elems * sizeof(float), cudaMemcpyDeviceToHost);
-          const double cos_sk = cosine_similarity(h_r, h_g);
-          double n_r = 0.0, n_g = 0.0, add_e = 0.0, gr_diff = 0.0;
-          for (size_t i = 0; i < y_elems; ++i) {
-            n_r += static_cast<double>(h_r[i]) * static_cast<double>(h_r[i]);
-            n_g += static_cast<double>(h_g[i]) * static_cast<double>(h_g[i]);
-            add_e = std::max(add_e, std::fabs(static_cast<double>(h_a[i]) - (static_cast<double>(h_g[i]) + 0.25)));
-            gr_diff = std::max(gr_diff, std::fabs(static_cast<double>(h_gr[i]) - static_cast<double>(h_g[i])));
-          }
-          const double nr_sk = (n_r > 0.0) ? std::sqrt(n_g / n_r) : 0.0;
-          const bool ok_sk = d_sk.used_imma4 && d_sk.tile_m == exp_tm && d_sk.split_k >= 2 &&
-                             d_ska.used_imma4 && d_ska.tile_m == exp_tm && d_ska.split_k >= 2 &&
-                             d_gr.used_imma4 && d_gr.tile_m == exp_tm && d_gr.split_k >= 2 &&
-                             gr_ok && fb_ok && (gr_diff == 0.0) &&
-                             (cos_sk > 0.980) && (nr_sk > 0.95 && nr_sk < 1.05) && (add_e < 1e-4);
-          if (!ok_sk) ++failures;
-          std::printf(" [%s] FITQ-SP8 IMMA4 Split-K+Graph 64x%d (FITQ_T4, M=%d N=%d K=%d S=%d): cos=%.5f add=%.1e gr_diff=%.1e fb_cap=%d\n",
-                      ok_sk ? "PASS" : "FAIL", exp_tm, mt_sk, N_sk, K_sk, d_sk.split_k,
-                      cos_sk, add_e, gr_diff, fb_ok ? 1 : 0);
-        }
-
-        kern::gpu::release_fitq_sp_scratch(s_nb);
-        kern::gpu::release_fitq_sp_scratch(s_nocap);
-        (void)cudaStreamDestroy(s_nb);
-        (void)cudaStreamDestroy(s_nocap);
-        (void)cudaFree(d_w_sk); (void)cudaFree(d_x_sk); (void)cudaFree(d_xq_sk);
-        (void)cudaFree(d_xr_sk); (void)cudaFree(d_xs_sk);
-        (void)cudaFree(d_yref_sk); (void)cudaFree(d_ygot_sk); (void)cudaFree(d_yacc_sk); (void)cudaFree(d_ygr_sk);
       }
 
       // (a2) Real-silicon FITQ-SP8 INT8 vs INT4 Tensor Core TOP/s microbench on Gemma 4 31B FFN shapes!

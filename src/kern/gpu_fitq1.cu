@@ -8750,9 +8750,7 @@ inline bool fitq1_ensure_optin_smem(KernelFn fn, size_t need_smem, std::array<in
   if (need_smem > static_cast<size_t>(avail)) return false;
   int cur = configured[static_cast<size_t>(dev)];
   if (cur >= static_cast<int>(need_smem)) return true;
-  cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-  if (s != nullptr && cudaStreamIsCapturing(s, &cap_st) == cudaSuccess &&
-      cap_st != cudaStreamCaptureStatusNone) {
+  if (fitq1_stream_is_capturing(s)) {
     return false;
   }
   if (cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, avail) != cudaSuccess) {
@@ -8769,9 +8767,7 @@ inline void fitq1_ensure_carveout(KernelFn fn, int pct, std::array<uint8_t, 16>&
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return;
   if (done[static_cast<size_t>(dev)]) return;
-  cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-  if (s != nullptr && cudaStreamIsCapturing(s, &cap_st) == cudaSuccess &&
-      cap_st != cudaStreamCaptureStatusNone) {
+  if (fitq1_stream_is_capturing(s)) {
     return;
   }
   (void)cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, pct);
@@ -8804,10 +8800,15 @@ void prealloc_m5_fitq1_imma4_scratch(int max_R, int max_K, cudaStream_t s,
   std::lock_guard<std::mutex> lk(reg.mu);
   const Fitq1StreamScratchKey key{dev, reinterpret_cast<uintptr_t>(s)};
   auto& entry = reg.map[key];
-  (void)alloc_fitq1_splitk_for_entry(entry, s, large_splitk);
+  const bool frozen = entry.pinned || entry.used_in_capture;
+  if (!entry.sk.d_ws || !entry.sk.d_cnt) {
+    (void)alloc_fitq1_splitk_for_entry(entry, s, large_splitk);
+  }
   if (alloc_imma4 && max_R > 0 && max_K >= 128 &&
       fitq1_imma4_env_mode() > 0 && fitq1_device_cc_major() >= 8) {
-    (void)alloc_fitq1_imma4_for_entry(entry, max_R, max_K, s);
+    if (!frozen || !entry.im4.d_x_s4) {
+      (void)alloc_fitq1_imma4_for_entry(entry, max_R, max_K, s);
+    }
   }
   entry.pinned = true;
 }
@@ -11219,9 +11220,9 @@ int run_fitq1_synthetic_kcheck(int dev) {
         cudaFree(dst);
       }
 
-      // Split-Z (`gz >= 2`, K=2048) + Non-Blocking Stream CUDA Graph Capture & Replay verification!
+      // Split-Z (`gz >= 2`, M=1024, K=2048 -> base_ctas=16, triggers gz>=2 across 14..170 SMs!) + Non-Blocking Stream CUDA Graph Capture & Replay verification!
       {
-        constexpr int Ms = 512, Ks = 2048, Rs = 135;
+        constexpr int Ms = 1024, Ks = 2048, Rs = 135;
         const auto* cs4 = vx::fitq::code_spec(vx::fitq::CodeType::T4);
         std::vector<int8_t> hx_s(static_cast<size_t>(Rs) * Ks);
         std::vector<float> hxs_s(Rs, 0.02f);
@@ -11304,8 +11305,9 @@ int run_fitq1_synthetic_kcheck(int dev) {
         if (gre) (void)cudaGraphExecDestroy(gre);
         if (gr) (void)cudaGraphDestroy(gr);
 
-        // Un-preallocated non-blocking stream capture MUST fall back cleanly without cudaMalloc error
+        // Un-preallocated non-blocking stream capture MUST fall back cleanly, instantiate, replay & match INT8 output
         cudaGraph_t gr_fb = nullptr;
+        cudaGraphExec_t gre_fb = nullptr;
         bool fb_cap_ok = (cudaStreamBeginCapture(s_nocap, cudaStreamCaptureModeThreadLocal) == cudaSuccess);
         Fitq1DispatchDiag diag_fb{};
         if (fb_cap_ok) {
@@ -11316,8 +11318,36 @@ int run_fitq1_synthetic_kcheck(int dev) {
           fb_cap_ok = (cudaStreamEndCapture(s_nocap, &gr_fb) == cudaSuccess) && (gr_fb != nullptr) &&
                       !diag_fb.used_imma4 && (diag_fb.split_z == 1);
         }
+        if (fb_cap_ok) fb_cap_ok = (cudaGraphInstantiate(&gre_fb, gr_fb, nullptr, nullptr, 0) == cudaSuccess) && (gre_fb != nullptr);
+        std::vector<float> h_yfb(static_cast<size_t>(Rs) * Ms, 0.0f);
+        if (fb_cap_ok) {
+          VX_CK(cudaMemsetAsync(d_ygs, 0, static_cast<size_t>(Rs) * Ms * 4, s_nocap));
+          fb_cap_ok = (cudaGraphLaunch(gre_fb, s_nocap) == cudaSuccess) && (cudaStreamSynchronize(s_nocap) == cudaSuccess);
+          if (fb_cap_ok) VX_CK(cudaMemcpy(h_yfb.data(), d_ygs, h_yfb.size() * 4, cudaMemcpyDeviceToHost));
+        }
+        if (gre_fb) (void)cudaGraphExecDestroy(gre_fb);
         if (gr_fb) (void)cudaGraphDestroy(gr_fb);
         (void)cudaGetLastError();
+
+        // Re-run preallocated graph into d_ygs so h_ygs compares against preallocated IMMA4+Split-Z eager output
+        if (graph_ok) {
+          cudaGraph_t gr2 = nullptr;
+          cudaGraphExec_t gre2 = nullptr;
+          graph_ok = (cudaStreamBeginCapture(s_nb, cudaStreamCaptureModeThreadLocal) == cudaSuccess);
+          if (graph_ok) {
+            launch_m5_fitq1_packed_linear(kCodeT4, d_ws, d_srs, nullptr, 0.02f, cs4->c256, 1,
+                                          d_xis, d_xss, d_xus, nullptr, Rs, Ms, Ks, Ms, false, false, /*det=*/false,
+                                          d_ygs, nullptr, s_nb, /*allow_imma4=*/true);
+            graph_ok = (cudaStreamEndCapture(s_nb, &gr2) == cudaSuccess) && (gr2 != nullptr);
+          }
+          if (graph_ok) graph_ok = (cudaGraphInstantiate(&gre2, gr2, nullptr, nullptr, 0) == cudaSuccess) && (gre2 != nullptr);
+          if (graph_ok) {
+            VX_CK(cudaMemsetAsync(d_ygs, 0, static_cast<size_t>(Rs) * Ms * 4, s_nb));
+            graph_ok = (cudaGraphLaunch(gre2, s_nb) == cudaSuccess) && (cudaStreamSynchronize(s_nb) == cudaSuccess);
+          }
+          if (gre2) (void)cudaGraphExecDestroy(gre2);
+          if (gr2) (void)cudaGraphDestroy(gr2);
+        }
 
         std::vector<float> h_y8s(static_cast<size_t>(Rs) * Ms), h_y4s(static_cast<size_t>(Rs) * Ms),
             h_y4as(static_cast<size_t>(Rs) * Ms), h_ygs(static_cast<size_t>(Rs) * Ms);
@@ -11325,16 +11355,20 @@ int run_fitq1_synthetic_kcheck(int dev) {
         VX_CK(cudaMemcpy(h_y4s.data(), d_y4s, h_y4s.size() * 4, cudaMemcpyDeviceToHost));
         VX_CK(cudaMemcpy(h_y4as.data(), d_y4as, h_y4as.size() * 4, cudaMemcpyDeviceToHost));
         VX_CK(cudaMemcpy(h_ygs.data(), d_ygs, h_ygs.size() * 4, cudaMemcpyDeviceToHost));
-        double dot = 0.0, n8 = 0.0, n4 = 0.0, add_err = 0.0, gr_diff = 0.0;
+        double dot = 0.0, n8 = 0.0, n4 = 0.0, add_err = 0.0, gr_diff = 0.0, fb_dot = 0.0, nfb = 0.0;
         for (size_t i = 0; i < h_y8s.size(); ++i) {
           dot += static_cast<double>(h_y8s[i]) * static_cast<double>(h_y4s[i]);
           n8 += static_cast<double>(h_y8s[i]) * static_cast<double>(h_y8s[i]);
           n4 += static_cast<double>(h_y4s[i]) * static_cast<double>(h_y4s[i]);
+          fb_dot += static_cast<double>(h_y8s[i]) * static_cast<double>(h_yfb[i]);
+          nfb += static_cast<double>(h_yfb[i]) * static_cast<double>(h_yfb[i]);
           add_err = std::max(add_err, std::fabs(static_cast<double>(h_y4as[i]) - (static_cast<double>(h_y4s[i]) + 0.25)));
           gr_diff = std::max(gr_diff, std::fabs(static_cast<double>(h_ygs[i]) - static_cast<double>(h_y4s[i])));
         }
         const double cos_s = (n8 > 0.0 && n4 > 0.0) ? (dot / std::sqrt(n8 * n4)) : 0.0;
+        const double cos_fb = (n8 > 0.0 && nfb > 0.0) ? (fb_dot / std::sqrt(n8 * nfb)) : 0.0;
         const double nr_s = (n8 > 0.0) ? std::sqrt(n4 / n8) : 0.0;
+        fb_cap_ok = fb_cap_ok && (cos_fb > 0.999);
         const bool ok_sz = diag_sz.used_imma4 && diag_sz.split_z >= 2 && diag_sza.used_imma4 &&
                            diag_sza.split_z >= 2 && diag_gr.used_imma4 && diag_gr.split_z >= 2 &&
                            graph_ok && fb_cap_ok && (gr_diff == 0.0) &&

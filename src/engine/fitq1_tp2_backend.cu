@@ -2743,9 +2743,10 @@ class Fitq1Tp2Backend final : public EngineBackend {
     if (!use_p2p_) {
       // Rotating 4-slot Hardware DMA host buffers (`23.5/26.3 GB/s` full-duplex PCIe 4.0 x16, Graph-capturable!).
       // Try `min(max_batch_, 2048)` (1-pass M=2048 prefill, ~220 MiB pinned); gracefully halve on low-RAM hosts.
+      const int min_dma_rows = std::min(256, max_batch_);
       int try_rows = std::min(max_batch_, tp_exact_wire_f32_ ? 512 : 2048);
       bool alloc_ok = false;
-      while (try_rows >= 256 && !alloc_ok) {
+      while (try_rows >= min_dma_rows && !alloc_ok) {
         const size_t max_el = static_cast<size_t>(try_rows) * static_cast<size_t>(bulk_max_cols_);
         const size_t sc_cnt = std::max<size_t>(static_cast<size_t>(try_rows), (max_el + 127ULL) >> 7);
         const size_t sb = kern::tp2::tp2_align256(max_el * dma_elem_b) + kern::tp2::tp2_align256(sc_cnt * sizeof(float));
@@ -2774,9 +2775,10 @@ class Fitq1Tp2Backend final : public EngineBackend {
       if (!alloc_ok) vx::fail("Fitq1Tp2Backend: failed to allocate pinned Host-DMA ring buffers");
     } else {
       // Rotating 4-slot Direct Peer VRAM DMA buffers (`cudaMemcpyPeerAsync` + 1-thread VRAM flag, Graph-capturable!).
+      const int min_dma_rows = std::min(256, max_batch_);
       int try_rows = std::min(max_batch_, tp_exact_wire_f32_ ? 512 : ((avail_ws >= (2ull << 30)) ? 2048 : 1024));
       bool alloc_ok = false;
-      while (try_rows >= 256 && !alloc_ok) {
+      while (try_rows >= min_dma_rows && !alloc_ok) {
         const size_t max_el = static_cast<size_t>(try_rows) * static_cast<size_t>(bulk_max_cols_);
         const size_t sc_cnt = std::max<size_t>(static_cast<size_t>(try_rows), (max_el + 127ULL) >> 7);
         const size_t sb = kern::tp2::tp2_align256(max_el * dma_elem_b) + kern::tp2::tp2_align256(sc_cnt * sizeof(float));

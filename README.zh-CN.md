@@ -67,7 +67,7 @@ HuggingFace 上托管了面向 **Muse-Glimmer-1.5-30B**、**Gemma 4 12B / 31B**�
 | 模型家族 | 变体 | HuggingFace 仓库 | 量化档位与草稿模型 | 推荐 Ampere GPU |
 | :--- | :--- | :--- | :--- | :--- |
 | **Muse-Glimmer-1.5-30B** | 官方 `FITQ 1.0`（原版 · 4 档位） | [`4.5bpw`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-FITQ-4.5bpw) · [`5.5bpw`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-FITQ-5.5bpw) · [`3.5bpw`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-FITQ-3.5bpw) · [`16G-32k`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-FITQ-16G-32k) | `11.08 / 12.77 / 15.70 / 18.63 GiB` + `DFlash-2 VTQ_T4` `1.49 GB` | **1× / 2× RTX 3090 / 2× A6000 NVLink**（`1× 3090`：**`3,457` 预填充** · `2× 3090 TP=2`：**`3,866` / `1,607 E2E`** · `NVLink`：**`1,852 / 2,700`** @ `C=16`） |
-| **Muse-Glimmer-1.5-30B** | 官方 `FITQ 1.0`（无审查版 · 4 档位） | [`4.5bpw`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-Uncensored-FITQ-4.5bpw) · [`5.5bpw`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-Uncensored-FITQ-5.5bpw) · [`3.5bpw`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-Uncensored-FITQ-3.5bpw) · [`16G-32k`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-Uncensored-FITQ-16G-32k) | `16G-32k` `11.08` · `3.5bpw` `12.77` · `4.5bpw` `15.70` · `5.5bpw` `18.63 GiB` | **1× / 2× RTX 3090 24GB / 16GB / RTX 3060 12GB**（`fitq verify` 通过） |
+| **Muse-Glimmer-1.5-30B** | 官方 `FITQ 1.0`（无审查版 · 4 档位） | [`4.5bpw`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-Uncensored-FITQ-4.5bpw) · [`5.5bpw`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-Uncensored-FITQ-5.5bpw) · [`3.5bpw`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-Uncensored-FITQ-3.5bpw) · [`16G-32k`](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-Uncensored-FITQ-16G-32k) | `16G-32k` `11.08` · `3.5bpw` `12.77` · `4.5bpw` `15.70` · `5.5bpw` `18.63 GiB` + `DFlash-2 VTQ_T4` `1.49 GB` | **1× / 2× RTX 3090 24GB / 16GB / RTX 3060 12GB**（`fitq verify` 通过） |
 | **Gemma 4 12B** | 官方原版 | [`karwin7664/AX-Gemma-4-12B-it-FITQ`](https://huggingface.co/karwin7664/AX-Gemma-4-12B-it-FITQ) | `FITQ_T4` `5.73 GiB` · `FITQ_T5` `7.12 GiB` + `DFlash` `358 MiB` | **1× RTX 3060 12GB / 3090 24GB** 全显存 + DFlash（`lossless=yes`） |
 | **Gemma 4 12B** | 无审查版（Heretic） | [`karwin7664/AX-Gemma-4-12B-it-Uncensored-FITQ`](https://huggingface.co/karwin7664/AX-Gemma-4-12B-it-Uncensored-FITQ) | `FITQ_T4` `5.73 GiB` · `FITQ_T5` `7.12 GiB` + `DFlash` `358 MiB` | **1× RTX 3060 12GB / 3090 24GB** 全显存 + DFlash（`lossless=yes`） |
 | **Gemma 4 31B** | 官方原版 | [`karwin7664/AX-Gemma-4-31B-it-FITQ`](https://huggingface.co/karwin7664/AX-Gemma-4-31B-it-FITQ) | `FITQ_T3` `12.05 GiB` · `FITQ_T3P5_T4` `13.75 GiB` + `DFlash` `756 MiB` | **1× RTX 3090 24GB** 全显存（**`2,073`** 4K 预填充，**`389.5`** EN / **`364.8 tok/s`** KO，**`811.5 E2E`** @ `C=16`，`128K` FP4-KV） |
@@ -132,7 +132,13 @@ cmake --build build-cuda --parallel 8
 
 ### 2. 准备权重（`.fitq` 或 `.gguf`）
 
-- **方式 A — 官方 `FITQ 1.0`（`.fitq`）**：使用 [`Morrowmake/fitq`](https://github.com/Morrowmake/fitq) 或 [`wjsghk7664/fitq-Volta`](https://github.com/wjsghk7664/fitq-Volta)（`--single-node`）从 HuggingFace 量化导出至 `./models/muse_glimmer_fitq/model.fitq`。
+- **方式 A — 官方 `FITQ 1.0`（`.fitq`，推荐）**：直接从上方 HuggingFace 模型中心下载预量化包——所有 `Muse-Glimmer-1.5-30B-FITQ-*` 仓库（原版与无审查版）均同时包含 `model.fitq` 和 `muse_glimmer_1_5_30b_dflash2_vtq_t4.gguf`（`1.49 GB`）：
+
+```bash
+hf download karwin7664/Muse-Glimmer-1.5-30B-FITQ-4.5bpw --local-dir ./models/muse_glimmer_fitq
+```
+
+  *（如需自行从 HuggingFace safetensors 量化，可使用 [`Morrowmake/fitq`](https://github.com/Morrowmake/fitq) 或 [`wjsghk7664/fitq-Volta`](https://github.com/wjsghk7664/fitq-Volta) `--single-node`。）*
 - **方式 B — `FITQ-128`（`.gguf`）**：直接使用内置 GPU 转换脚本从 HuggingFace safetensors 转换：
 
 ```bash
@@ -148,10 +154,10 @@ python3 tools/fitq128/convert_hf_dflash_fitq.py \
 > 在 Windows PowerShell 中，请将 `./build-cuda/axd` 替换为 `.\build-cuda\axd.exe`，并将续行符 `\` 替换为 `` ` ``。
 
 ```bash
-# 1. Single prompt with Official FITQ 1.0 (.fitq) + DFlash-2 (100% lossless T=0.0)
+# 1. Single prompt with Official FITQ 1.0 (.fitq) + bundled DFlash-2 (100% lossless T=0.0)
 ./build-cuda/axd run \
   --model ./models/muse_glimmer_fitq/model.fitq \
-  --drafter ./models/muse_glimmer_1_5_30b_dflash2_fitq_t3p5.gguf \
+  --drafter ./models/muse_glimmer_fitq/muse_glimmer_1_5_30b_dflash2_vtq_t4.gguf \
   --prompt "Write an iterative binary search in Python with edge-case tests." \
   --ctx 8192 --max-tokens 256 --temp 0.0 --no-relax --device 0
 
@@ -172,7 +178,7 @@ python3 tools/fitq128/convert_hf_dflash_fitq.py \
 #    (Continuous Batching, Paged Radix KV, FP4-KV, LoRA, Multi-GPU)
 ./build-cuda/axd serve \
   --model ./models/muse_glimmer_fitq/model.fitq \
-  --drafter ./models/muse_glimmer_1_5_30b_dflash2_vtq_t4.gguf \
+  --drafter ./models/muse_glimmer_fitq/muse_glimmer_1_5_30b_dflash2_vtq_t4.gguf \
   --max-slots 16 --paged-kv-tokens 16384 --kv-mode int8 \
   --host 127.0.0.1 --port 8080 --ctx 8192 --no-relax --device 0
   # Optional: --kv-mode fp4 | --devices 0,1 | --lora adapter.gguf:0.8

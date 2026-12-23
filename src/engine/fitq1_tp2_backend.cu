@@ -2381,8 +2381,8 @@ class Fitq1Tp2Backend final : public EngineBackend {
     last_slots_swa_.clear();
     last_slots_glob_.clear();
     last_batch_recs_.clear();
-    vx::fail("Fitq1Tp2Backend::{}: TP=2 collective watchdog timeout (rank0={}, rank1={}); KV state discarded",
-             where, to0, to1);
+    vx::fail_kv_invalidated("Fitq1Tp2Backend::{}: TP=2 collective watchdog timeout (rank0={}, rank1={}); KV state discarded",
+                            where, to0, to1);
   }
 
   void sync_both_streams(const char* where = "sync_both_streams") {

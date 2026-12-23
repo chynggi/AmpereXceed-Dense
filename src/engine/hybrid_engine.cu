@@ -5976,6 +5976,11 @@ HybridDenseEngine::HybridDenseEngine(const fitq::Fitq1DenseWeights& weights,
   }
 }
 
+HybridDenseEngine::HybridDenseEngine(std::unique_ptr<EngineBackend> backend) {
+  if (!backend) vx::fail("HybridDenseEngine: null backend");
+  backend_ = std::move(backend);
+}
+
 HybridDenseEngine::~HybridDenseEngine() = default;
 
 void HybridDenseEngine::reset_kv() { backend_->reset_kv(); }

@@ -38,6 +38,7 @@
 #include <cuda_runtime.h>
 #include <chrono>
 #include <thread>
+#include "engine/engine_backend.h"
 #include "engine/tp2_executor.h"
 #include "spec/batch_scheduler.h"
 #include "spec/dflash_drafter.h"
@@ -3785,6 +3786,192 @@ void test_v080_tp2_topology_and_hyper_policies() {
                        pp1_eng.seq_len() == 8 && ref1_eng.seq_len() == 8,
                    "PipelineEngineBackend max_slots=1 prefill + decode_one + evaluate_tree/commit_tree_path matches 1-GPU ref");
       }
+    }
+
+    // 4e) ContinuousBatchScheduler KvInvalidatedError multi-slot consistency regression:
+    // When request B's prefill (or an embedding) hits a TP=2 collective watchdog timeout and wipes
+    // ALL KV slots on the backend, active decoding request A MUST ALSO fail cleanly (NEVER resume
+    // decoding from pos=0 with lost context!), while queued request Q is preserved and succeeds!
+    {
+      class FaultInjectingTp2Backend final : public axd::engine::EngineBackend {
+       public:
+        FaultInjectingTp2Backend() {
+          spec_.name = "fault-inject-mock";
+          spec_.n_layer = 1;
+          spec_.n_embd = 16;
+          spec_.n_vocab = 64;
+          plan_.opts.max_context = 256;
+          plan_.opts.max_slots = 2;
+          stats_.max_batch = 64;
+        }
+
+        bool fail_prefill_slot1_once = false;
+        bool fail_embedding_once = false;
+        bool decoded_with_zero_kv = false;
+        std::array<int, 2> kv_len = {0, 0};
+
+        void reset_kv() override { kv_len = {0, 0}; }
+        void truncate_kv(int n) override { kv_len[0] = std::min(kv_len[0], std::max(0, n)); }
+        bool can_reuse_kv_prefix(int p) const override { return p > 0 && p <= kv_len[0]; }
+        int seq_len() const override { return kv_len[0]; }
+        int max_slots() const override { return 2; }
+        void reset_slot_kv(int s) override { kv_len[static_cast<size_t>(s)] = 0; }
+        void truncate_slot_kv(int s, int n) override { kv_len[static_cast<size_t>(s)] = std::min(kv_len[static_cast<size_t>(s)], std::max(0, n)); }
+        bool can_reuse_slot_kv_prefix(int s, int p) const override { return p > 0 && p <= kv_len[static_cast<size_t>(s)]; }
+        int slot_seq_len(int s) const override { return kv_len[static_cast<size_t>(s)]; }
+        int max_logit_rows() const override { return 32; }
+        int device() const override { return 0; }
+        bool uses_int8_kv() const override { return true; }
+        bool uses_paged_kv() const override { return true; }
+        bool supports_batched_prefill() const override { return true; }
+        int prepare_slot_prefix(int s, std::span<const int32_t>, bool) override {
+          kv_len[static_cast<size_t>(s)] = 0;
+          return 0;
+        }
+        void extract_embedding(std::span<const int32_t>, float* out_embd, bool, bool) override {
+          if (fail_embedding_once) {
+            fail_embedding_once = false;
+            reset_kv();
+            vx::fail_kv_invalidated("simulated TP=2 embedding watchdog timeout");
+          }
+          std::fill_n(out_embd, spec_.n_embd, 0.25f);
+        }
+        const axd::model::DenseModelSpec& spec() const override { return spec_; }
+        const axd::plan::SplitPlan& split_plan() const override { return plan_; }
+        const axd::engine::EngineStats& stats() const override { return stats_; }
+        int32_t prefill(std::span<const int32_t> t, float*, std::span<const axd::engine::MultimodalEmbedSpan>, bool) override {
+          return prefill_slot(0, t, nullptr, {}, false);
+        }
+        int32_t prefill_slot(int s, std::span<const int32_t> t, float*, std::span<const axd::engine::MultimodalEmbedSpan>, bool) override {
+          if (s == 1 && fail_prefill_slot1_once) {
+            fail_prefill_slot1_once = false;
+            reset_kv();
+            vx::fail_kv_invalidated("simulated TP=2 prefill watchdog timeout");
+          }
+          kv_len[static_cast<size_t>(s)] += static_cast<int>(t.size());
+          return static_cast<int32_t>((t.back() + 1) % 30 + 1);
+        }
+        int32_t decode_one(int32_t tok, float*, bool) override {
+          if (kv_len[0] == 0) decoded_with_zero_kv = true;
+          kv_len[0] += 1;
+          return static_cast<int32_t>((tok + 1) % 30 + 1);
+        }
+        void evaluate_tree(const axd::engine::TreeWindow&, int32_t*, float*, axd::engine::Top20Row*, bool) override {}
+        void evaluate_batch(std::span<const axd::engine::BatchSeqWindow> ws, int32_t* am, bool) override {
+          int off = 0;
+          for (const auto& w : ws) {
+            if (kv_len[static_cast<size_t>(w.slot_id)] == 0) decoded_with_zero_kv = true;
+            for (size_t j = 0; j < w.tokens.size(); ++j) {
+              am[off++] = static_cast<int32_t>((w.tokens[j] + 1) % 30 + 1);
+            }
+          }
+        }
+        void commit_batch_paths(std::span<const axd::engine::BatchSlotCommit> cs) override {
+          for (const auto& c : cs) {
+            kv_len[static_cast<size_t>(c.slot_id)] += static_cast<int>(c.accepted_nodes.size());
+          }
+        }
+        void copy_logit_row(int, float*) override {}
+        axd::engine::RowLogprobsResult query_gpu_row_top_logprobs(int, int32_t, int) override { return {}; }
+        void query_gpu_tree_probs(int, float, float, const axd::engine::GpuLogitQuery&, axd::engine::GpuRowProbStats&, const uint64_t* const*, int) override {}
+        void query_gpu_tree_probs_offset(int, int, float, float, const axd::engine::GpuLogitQuery&, axd::engine::GpuRowProbStats&, const uint64_t* const*, int) override {}
+        void query_gpu_row_tok_probs(int, float, float, float, double, const int32_t*, int, float*, const uint64_t*, int) override {}
+        int32_t sample_gpu_residual_row(int, float, float, float, double, const axd::engine::GpuSparseSub&, double, const uint64_t*, int) override { return 1; }
+        void commit_tree_path(std::span<const int32_t>) override {}
+        void prefetch_layer0_dma() override {}
+        void configure_target_taps(std::span<const int32_t>, axd::engine::PrefillTapCallback, int) override {}
+        const uint16_t* tap_buffer_bf16() const override { return nullptr; }
+        int tap_concat_dim() const override { return 0; }
+        axd::engine::SharedHeadView shared_output_head() const override { return {}; }
+        void dequant_token_embedding(int32_t, float*, float) const override {}
+
+       private:
+        axd::model::DenseModelSpec spec_{};
+        axd::plan::SplitPlan plan_{};
+        axd::engine::EngineStats stats_{};
+      };
+
+      auto mock_ptr = std::make_unique<FaultInjectingTp2Backend>();
+      auto* mock = mock_ptr.get();
+      axd::engine::HybridDenseEngine mock_eng(std::move(mock_ptr));
+      axd::spec::ContinuousBatchScheduler sched(mock_eng, nullptr, nullptr, /*prefill_chunk_size=*/64);
+
+      // Scenario A: A decoding in Slot 0 + B prefill in Slot 1 throws KvInvalidatedError + Q queued in pending_jobs_
+      mock->fail_prefill_slot1_once = true;
+      std::shared_ptr<axd::spec::BatchJobHandle> hB, hQ;
+      int a_toks_seen = 0;
+      axd::spec::BatchRequest reqA;
+      reqA.prompt_tokens = {1, 2, 3, 4};
+      reqA.max_new_tokens = 20;
+      reqA.cfg.window_size = 1;
+      reqA.cfg.temperature = 0.0f;
+      reqA.on_token = [&](int32_t, const axd::spec::TokenLogprobInfo*) -> bool {
+        if (++a_toks_seen == 1) {
+          axd::spec::BatchRequest reqB;
+          reqB.prompt_tokens = {10, 11, 12, 13};
+          reqB.max_new_tokens = 4;
+          reqB.cfg.window_size = 1;
+          reqB.cfg.temperature = 0.0f;
+          axd::spec::BatchRequest reqQ;
+          reqQ.prompt_tokens = {20, 21, 22, 23};
+          reqQ.max_new_tokens = 3;
+          reqQ.cfg.window_size = 1;
+          reqQ.cfg.temperature = 0.0f;
+          hB = sched.submit(std::move(reqB));
+          hQ = sched.submit(std::move(reqQ));
+        }
+        return true;
+      };
+      auto hA = sched.submit(std::move(reqA));
+      const auto resA = hA->wait();
+      const auto resB = hB->wait();
+      const auto resQ = hQ->wait();
+      AXD_EXPECT(!resB.error.empty() && !resA.error.empty() && resA.spec.tokens.size() < 20 &&
+                     !mock->decoded_with_zero_kv && resQ.error.empty() && resQ.spec.tokens.size() == 3,
+                 "KvInvalidatedError on B prefill fails active decoding A cleanly (no pos=0 decode) while queued Q succeeds");
+
+      // Scenario B: A2 decoding in Slot 1 + Embedding E on idle Slot 0 throws KvInvalidatedError + queued Q2 succeeds
+      mock->fail_embedding_once = true;
+      std::shared_ptr<axd::spec::EmbeddingJobHandle> hE;
+      std::shared_ptr<axd::spec::BatchJobHandle> hQ2;
+      int a2_toks_seen = 0;
+      axd::spec::BatchRequest reqD;
+      reqD.prompt_tokens = {3, 4, 5};
+      reqD.max_new_tokens = 1;  // Finishes immediately on Slot 0 so Slot 0 becomes Idle while A2 decodes on Slot 1!
+      reqD.cfg.window_size = 1;
+      reqD.cfg.temperature = 0.0f;
+      axd::spec::BatchRequest reqA2;
+      reqA2.prompt_tokens = {6, 7, 8, 9};
+      reqA2.max_new_tokens = 20;
+      reqA2.cfg.window_size = 1;
+      reqA2.cfg.temperature = 0.0f;
+      reqA2.on_token = [&](int32_t, const axd::spec::TokenLogprobInfo*) -> bool {
+        if (++a2_toks_seen == 1) {
+          axd::spec::EmbeddingRequest er;
+          er.tokens = {1, 2, 3};
+          hE = sched.submit_embedding(std::move(er));
+          axd::spec::BatchRequest reqQ2;
+          reqQ2.prompt_tokens = {15, 16, 17};
+          reqQ2.max_new_tokens = 3;
+          reqQ2.cfg.window_size = 1;
+          reqQ2.cfg.temperature = 0.0f;
+          hQ2 = sched.submit(std::move(reqQ2));
+        }
+        return true;
+      };
+      std::vector<axd::spec::BatchRequest> batch2;
+      batch2.push_back(std::move(reqD));
+      batch2.push_back(std::move(reqA2));
+      auto hs2 = sched.submit_batch(std::move(batch2));
+      const auto resD = hs2[0]->wait();
+      const auto resA2 = hs2[1]->wait();
+      const auto resE = hE->wait();
+      const auto resQ2 = hQ2->wait();
+      AXD_EXPECT(resD.error.empty() && !resE.error.empty() && !resA2.error.empty() &&
+                     resA2.spec.tokens.size() < 20 && !mock->decoded_with_zero_kv &&
+                     resQ2.error.empty() && resQ2.spec.tokens.size() == 3,
+                 "KvInvalidatedError on embedding fails active decoding A2 on slot 1 cleanly while queued Q2 succeeds");
+      sched.stop();
     }
   }
 #endif

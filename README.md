@@ -14,6 +14,16 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT" /></a>
 </p>
 
+
+<!-- XCEED_V1_CONVERGENCE_START -->
+> [!NOTE]
+> **v1.0.0 Ecosystem Convergence (`AmpereXceed-Dense` · `axd` (+ unified `vx` alias))** — Synced from `CUDAXceed v1.0.0` SSOT for NVIDIA Ampere (`sm_80` A100 & `sm_86` RTX 3060/3080/3090).
+> - Lean standalone export from **CUDAXceed v1.0.0 SSOT** (`175` total files, **zero MoE dead weight**, standalone `CMakeLists.txt` v1.0.0 + unified GitHub Actions CI + `audit_ptxas_spills.py` zero-spill gate).
+> - Preserves all Ampere strengths (**Native INT4 TC prefill**, **82-SM Split-K**, `fitq1_tp2_backend.cu` 3-tier Host-DMA + `DP=2 DFlash-2` + UVA-D2D graphs, auto `max_batch`, WDDM commit guard, unified `vx::KvInvalidatedError`).
+> - Absorbs cross-repo Dense v1.0.0 upgrades (**TP=2/TP=4 Extreme Collectives**, **Split-K Flash-Decoding**, **Pipeline Parallelism `pp_engine.cu`**, `kv_page_pool`, `gguf_writer`, `lora_adapter`, **Hyper-W3** policies, RAII `ScopedStreamCapture`, and unified 3-language WebUI).
+> - Verified on Linux GCC 13.3 `-Werror` (**4/4 CTest PASS**, 0 warnings). Pre-release low-VRAM & high-VRAM Vast.ai physical benchmarks are scheduled before tagging `v1.0.0`.
+<!-- XCEED_V1_CONVERGENCE_END -->
+
 **AmpereXceed-Dense (`axd`)** is a native C++20/CUDA inference engine for **NVIDIA Ampere** (`sm_86` RTX 30-Series / A4000–A6000 & `sm_80` A100 / CMP 170HX).
 
 It runs **Official `FITQ 1.0` (`.fitq`)**, **`FITQ-128` / `VTQ-128` (`.gguf`)**, and **all 30 GGML GGUF formats (28 standard + `MXFP4` + `GGML_NVFP4`)** natively on host and GPU:

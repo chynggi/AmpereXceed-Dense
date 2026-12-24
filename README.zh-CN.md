@@ -14,6 +14,16 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="许可证：MIT" /></a>
 </p>
 
+
+<!-- XCEED_V1_CONVERGENCE_START -->
+> [!NOTE]
+> **v1.0.0 生态统一收敛（`AmpereXceed-Dense` · `axd` (+ unified `vx` alias)）** — 面向 NVIDIA Ampere（`sm_80` A100 与 `sm_86` RTX 3060/3080/3090） 由 `CUDAXceed v1.0.0` SSOT 同步生成。
+> - 由 **CUDAXceed v1.0.0 SSOT** 精简独立导出（共 `175` 个文件，**零 MoE 冗余**，独立 `CMakeLists.txt` v1.0.0 + 统一 GitHub Actions CI + `audit_ptxas_spills.py` 零溢出检查）。
+> - 完整保留 Ampere 核心优势（**原生 INT4 TC 预填充**、**82-SM Split-K**、`fitq1_tp2_backend.cu` 三级 Host-DMA + `DP=2 DFlash-2`、自动 `max_batch`、WDDM 内存保护与统一 `vx::KvInvalidatedError`）。
+> - 合入全生态 Dense v1.0.0 升级（**TP=2/TP=4 Extreme Collectives**、**Split-K Flash-Decoding**、**Pipeline Parallelism `pp_engine.cu`**、`kv_page_pool`、`gguf_writer`、`lora_adapter`、**Hyper-W3** 策略与统一三语 WebUI）。
+> - 已通过 Linux GCC 13.3 `-Werror` **4/4 CTest PASS**（0 警告）；正式打标发布 `v1.0.0` 前将完成低显存/高显存 Vast.ai 实机基准测试。
+<!-- XCEED_V1_CONVERGENCE_END -->
+
 **AmpereXceed-Dense (`axd`)** 是一款专为 **NVIDIA Ampere**（`sm_86` RTX 30 系列 / A4000–A6000 与 `sm_80` A100 / CMP 170HX）打造的原生 C++20/CUDA 推理引擎。
 
 它在主机端与 GPU 端原生运行 **官方 `FITQ 1.0` (`.fitq`)**、**`FITQ-128` / `VTQ-128` (`.gguf`)** 以及 **全部 30 种 GGML GGUF 格式（28 种标准格式 + `MXFP4` + `GGML_NVFP4`）**：

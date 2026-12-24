@@ -14,6 +14,16 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT" /></a>
 </p>
 
+
+<!-- XCEED_V1_CONVERGENCE_START -->
+> [!NOTE]
+> **v1.0.0 생태계 통합 수렴 (`AmpereXceed-Dense` · `axd` (+ unified `vx` alias))** — NVIDIA Ampere (`sm_80` A100 및 `sm_86` RTX 3060/3080/3090) 전용으로 `CUDAXceed v1.0.0` SSOT에서 동기화되었습니다.
+> - **CUDAXceed v1.0.0 SSOT**에서 MoE 데드웨이트 없이 경량 독립 추출(`175` 파일, 독립 `CMakeLists.txt` v1.0.0 + 통합 GitHub Actions CI + `audit_ptxas_spills.py` zero-spill 게이트)했습니다.
+> - 기존 Ampere 강점(**네이티브 INT4 TC 프리필**, **82-SM Split-K**, `fitq1_tp2_backend.cu` 3-tier Host-DMA + `DP=2 DFlash-2` + UVA-D2D 그래프, 자동 `max_batch`, WDDM 커밋 가드, 통합 `vx::KvInvalidatedError`)을 100% 보존했습니다.
+> - 생태계 통합 Dense v1.0.0 업그레이드(**TP=2/TP=4 Extreme Collectives**, **Split-K Flash-Decoding**, **Pipeline Parallelism `pp_engine.cu`**, `kv_page_pool`, `gguf_writer`, `lora_adapter`, **Hyper-W3** 정책, RAII `ScopedStreamCapture`, 통합 3개국어 WebUI)를 반영했습니다.
+> - Linux GCC 13.3 `-Werror` **4/4 CTest PASS**(경고 0건)를 통과했으며, 정식 `v1.0.0` 태그·배포 전 저용량/고용량 Vast.ai 실측 벤치마크를 진행할 예정입니다.
+<!-- XCEED_V1_CONVERGENCE_END -->
+
 **AmpereXceed-Dense (`axd`)**는 **NVIDIA Ampere** (`sm_86` RTX 30시리즈 / A4000–A6000 및 `sm_80` A100 / CMP 170HX) 전용 네이티브 C++20/CUDA 추론 엔진입니다.
 
 **공식 `FITQ 1.0` (`.fitq`)**, **`FITQ-128` / `VTQ-128` (`.gguf`)**, **GGML 30종 전체 포맷(표준 28종 + `MXFP4` + `GGML_NVFP4`)**을 호스트/GPU 네이티브로 지원합니다:

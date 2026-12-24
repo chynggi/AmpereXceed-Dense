@@ -28,12 +28,21 @@
 
 #include "core/error.h"
 #include "core/ggml_types.h"
+#include "gpu/device_ctx.cuh"
 #include "kern/arch_policy.cuh"
 #include "kern/cublas_loader.h"
 #include "kern/fitq_sp.cuh"
+#include "arch/ada/ada_nvfp4_e4m3_sm89.cuh"
+#include "arch/ada/adapair_s8_imma_sm89.cuh"
 #include "kern/gpu_ggml_dequant_sm86.cuh"
+#include "kern/gpu_mxfp8_gemm_sm120.cuh"
+#include "kern/gpu_nvfp4_sm120.cuh"
+#include "kern/gpu_nvfp4_w4a4_sm120.cuh"
+#include "kern/gpu_vtq_sm120.cuh"
+#include "kern/vtq_splitk_policy.h"
 #include "kern/gpu_vtq_sm70.cuh"
 #include "quant/fitq.h"
+#include "quant/nvfp4.h"
 #include "quant/vtq.h"
 
 namespace axd::kern::gpu {
@@ -44,13 +53,15 @@ struct OutSeg4 {
   float* y[4] = {nullptr, nullptr, nullptr, nullptr};
   int end_row[4] = {0, 0, 0, 0};
   int ldy[4] = {0, 0, 0, 0};
+  float scale[4] = {1.0f, 1.0f, 1.0f, 1.0f};
   int nseg = 1;
 
-  static OutSeg4 single(float* d_y, int N, int ldy_val) {
+  static OutSeg4 single(float* d_y, int N, int ldy_val, float s_val = 1.0f) {
     OutSeg4 s;
     s.y[0] = d_y;
     s.end_row[0] = N;
     s.ldy[0] = ldy_val;
+    s.scale[0] = s_val;
     s.nseg = 1;
     return s;
   }
@@ -66,6 +77,13 @@ struct OutSeg4 {
       return y[2] + static_cast<size_t>(tok) * ldy[2] + (g_row - end_row[1]);
     }
     return y[3] + static_cast<size_t>(tok) * ldy[3] + (g_row - end_row[2]);
+  }
+
+  __host__ __device__ __forceinline__ float scale_at(int g_row) const {
+    if (nseg <= 1 || g_row < end_row[0]) return scale[0];
+    if (g_row < end_row[1]) return scale[1];
+    if (g_row < end_row[2]) return scale[2];
+    return scale[3];
   }
 };
 
@@ -170,7 +188,8 @@ __device__ __forceinline__ void store_rot128_outputs(
     float* __restrict__ x_sum_fp32,
     __half* __restrict__ x_rot_f16,
     bool vtq_r64 = false,
-    FitqAct128* __restrict__ xq_mapped = nullptr) {
+    FitqAct128* __restrict__ xq_mapped = nullptr,
+    bool vtq_adapair = false) {
   if (vtq_r64) {
     vx::quant::vtq::rot128_2x64_in_reg(v0, v1, v2, v3, lane);
   } else {
@@ -204,18 +223,28 @@ __device__ __forceinline__ void store_rot128_outputs(
     const int q3 = max(-127, min(127, __float2int_rn(v3 * inv_s)));
     if (vtq_r64) {
       if (xq) {
-        auto* dst = reinterpret_cast<vtq_gpu::VtqAct128*>(xq) + static_cast<size_t>(r) * nb + b;
-        const int q_dst = (lane >> 2) & 3;
-        const int w_dst = ((lane >> 4) << 2) | (lane & 3);
-        dst->qs[q_dst][w_dst] = pack_s8x4(q0, q1, q2, q3);
-        int32_t s_slice = q0 + q1 + q2 + q3;
-        s_slice += __shfl_xor_sync(0xFFFFFFFFu, s_slice, 1);
-        s_slice += __shfl_xor_sync(0xFFFFFFFFu, s_slice, 2);
-        s_slice += __shfl_xor_sync(0xFFFFFFFFu, s_slice, 16);
-        if ((lane & 19) == 0) dst->sum_q[q_dst] = static_cast<int16_t>(s_slice);
-        if (lane == 0) {
-          dst->scale = scale;
-          dst->pad = 0u;
+        if (vtq_adapair) {
+          auto* dst = reinterpret_cast<vx::arch::ada::AdapairAct128*>(xq) + static_cast<size_t>(r) * nb + b;
+          const int ks = vx::arch::ada::adapair_act_kstep(lane);
+          const int ui = vx::arch::ada::adapair_act_u32_idx(lane);
+          dst->qs[ks][ui] = pack_s8x4(q0, q1, q2, q3);
+          if (lane == 0) {
+            dst->scale = scale;
+          }
+        } else {
+          auto* dst = reinterpret_cast<vtq_gpu::VtqAct128*>(xq) + static_cast<size_t>(r) * nb + b;
+          const int q_dst = (lane >> 2) & 3;
+          const int w_dst = ((lane >> 4) << 2) | (lane & 3);
+          dst->qs[q_dst][w_dst] = pack_s8x4(q0, q1, q2, q3);
+          int32_t s_slice = q0 + q1 + q2 + q3;
+          s_slice += __shfl_xor_sync(0xFFFFFFFFu, s_slice, 1);
+          s_slice += __shfl_xor_sync(0xFFFFFFFFu, s_slice, 2);
+          s_slice += __shfl_xor_sync(0xFFFFFFFFu, s_slice, 16);
+          if ((lane & 19) == 0) dst->sum_q[q_dst] = static_cast<int16_t>(s_slice);
+          if (lane == 0) {
+            dst->scale = scale;
+            dst->pad = 0u;
+          }
         }
       }
     } else {
@@ -250,7 +279,8 @@ static __global__ void __launch_bounds__(256, 4) k_quantize_fitq_act128(
     float* __restrict__ x_rot_fp32,
     float* __restrict__ x_sum_fp32,
     __half* __restrict__ x_rot_f16,
-    bool vtq_r64 = false) {
+    bool vtq_r64 = false,
+    bool vtq_adapair = false) {
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
   const int lane = tid & 31;
@@ -260,7 +290,7 @@ static __global__ void __launch_bounds__(256, 4) k_quantize_fitq_act128(
     const int r = idx / nb;
     const int b = idx - r * nb;
     const float* src = x + static_cast<size_t>(r) * ldx + b * 128 + lane * 4;
-    store_rot128_outputs(src[0], src[1], src[2], src[3], r, b, nb, lane, xq, x_rot_fp32, x_sum_fp32, x_rot_f16, vtq_r64);
+    store_rot128_outputs(src[0], src[1], src[2], src[3], r, b, nb, lane, xq, x_rot_fp32, x_sum_fp32, x_rot_f16, vtq_r64, nullptr, vtq_adapair);
   }
 }
 
@@ -279,7 +309,8 @@ static __global__ void __launch_bounds__(256) k_rmsnorm_and_rot128(
     FitqAct128* __restrict__ xq_mapped_opt = nullptr,
     uint32_t* __restrict__ done_cnt_dev = nullptr,
     volatile uint32_t* __restrict__ ready_flag_mapped = nullptr,
-    uint32_t ready_tag = 0) {
+    uint32_t ready_tag = 0,
+    bool vtq_adapair = false) {
   __shared__ float warp_sums[8];
   __shared__ float s_bcast;
   const int m = static_cast<int>(blockIdx.x);
@@ -354,7 +385,7 @@ static __global__ void __launch_bounds__(256) k_rmsnorm_and_rot128(
       }
       v0 = v[0]; v1 = v[1]; v2 = v[2]; v3 = v[3];
     }
-    store_rot128_outputs(v0, v1, v2, v3, m, b, nb, lane, xq, x_rot_fp32, x_sum_fp32, x_rot_f16, vtq_r64, xq_mapped_opt);
+    store_rot128_outputs(v0, v1, v2, v3, m, b, nb, lane, xq, x_rot_fp32, x_sum_fp32, x_rot_f16, vtq_r64, xq_mapped_opt, vtq_adapair);
   }
 
   if (ready_flag_mapped != nullptr) {
@@ -387,7 +418,8 @@ static __global__ void __launch_bounds__(256) k_postnorm_res_and_rmsnorm_rot128(
     float* __restrict__ x_sum_fp32,
     __half* __restrict__ x_rot_f16,
     bool vtq_r64 = false,
-    const float* __restrict__ sub2 = nullptr, int lds2 = 0) {
+    const float* __restrict__ sub2 = nullptr, int lds2 = 0,
+    bool vtq_adapair = false) {
   __shared__ float warp_sums[8];
   __shared__ float s_bcast;
   const int m = static_cast<int>(blockIdx.x);
@@ -501,7 +533,7 @@ static __global__ void __launch_bounds__(256) k_postnorm_res_and_rmsnorm_rot128(
     }
     if (ym && ((ldy & 3) == 0)) *reinterpret_cast<float4*>(ym + base) = make_float4(v0, v1, v2, v3);
     else if (ym) { ym[base] = v0; ym[base + 1] = v1; ym[base + 2] = v2; ym[base + 3] = v3; }
-    store_rot128_outputs(v0, v1, v2, v3, m, b, nb, lane, xq, x_rot_fp32, x_sum_fp32, x_rot_f16, vtq_r64);
+    store_rot128_outputs(v0, v1, v2, v3, m, b, nb, lane, xq, x_rot_fp32, x_sum_fp32, x_rot_f16, vtq_r64, nullptr, vtq_adapair);
   }
 }
 
@@ -516,12 +548,14 @@ inline void launch_postnorm_res_and_fitq_act(
     float* d_y_opt, int ldy,
     FitqAct128* d_xq, float* d_x_rot_fp32, float* d_x_sum_fp32,
     __half* d_x_rot_f16, bool vtq_r64 = false,
-    const float* d_sub2 = nullptr, int lds2 = 0) {
+    const float* d_sub2 = nullptr, int lds2 = 0,
+    bool allow_adapair = true) {
   if (M <= 0 || D <= 0) return;
+  const bool use_ada = allow_adapair && vtq_r64 && vx::arch::ada::device_uses_adapair_s8(-1, stream);
   k_postnorm_res_and_rmsnorm_rot128<<<M, 256, 0, stream>>>(
       d_res, ldr, d_sub, lds, d_post_w, post_eps, d_layer_scalar,
       d_next_w, next_eps, D, add_unit_offset, d_y_opt, ldy,
-      d_xq, d_x_rot_fp32, d_x_sum_fp32, d_x_rot_f16, vtq_r64, d_sub2, lds2);
+      d_xq, d_x_rot_fp32, d_x_sum_fp32, d_x_rot_f16, vtq_r64, d_sub2, lds2, use_ada);
 }
 
 // Fused GeGLU / SwiGLU + In-Register BS=128/2x64 FWHT Rotation + FP16 / INT8 Activation Prep (`n_slice % 128 == 0`):
@@ -534,7 +568,8 @@ static __global__ void __launch_bounds__(256, 4) k_glu_activate_and_rot128(
     float* __restrict__ x_rot_fp32,
     float* __restrict__ x_sum_fp32,
     __half* __restrict__ x_rot_f16,
-    bool vtq_r64 = false) {
+    bool vtq_r64 = false,
+    bool vtq_adapair = false) {
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
   const int lane = tid & 31;
@@ -561,7 +596,7 @@ static __global__ void __launch_bounds__(256, 4) k_glu_activate_and_rot128(
     if (h_out_opt) {
       *reinterpret_cast<float4*>(h_out_opt + off) = make_float4(v0, v1, v2, v3);
     }
-    store_rot128_outputs(v0, v1, v2, v3, r, b, nb, lane, xq, x_rot_fp32, x_sum_fp32, x_rot_f16, vtq_r64);
+    store_rot128_outputs(v0, v1, v2, v3, r, b, nb, lane, xq, x_rot_fp32, x_sum_fp32, x_rot_f16, vtq_r64, nullptr, vtq_adapair);
   }
 }
 
@@ -575,7 +610,8 @@ static __global__ void __launch_bounds__(256, 4) k_sigmoid_gate_and_rot128(
     float* __restrict__ x_sum_fp32,
     __half* __restrict__ x_rot_f16,
     bool vtq_r64 = false,
-    int ld_gate = 0) {
+    int ld_gate = 0,
+    bool vtq_adapair = false) {
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
   const int lane = tid & 31;
@@ -596,7 +632,7 @@ static __global__ void __launch_bounds__(256, 4) k_sigmoid_gate_and_rot128(
     if (write_attn_out) {
       *reinterpret_cast<float4*>(attn_out + off) = make_float4(v0, v1, v2, v3);
     }
-    store_rot128_outputs(v0, v1, v2, v3, r, b, nb, lane, xq, x_rot_fp32, x_sum_fp32, x_rot_f16, vtq_r64);
+    store_rot128_outputs(v0, v1, v2, v3, r, b, nb, lane, xq, x_rot_fp32, x_sum_fp32, x_rot_f16, vtq_r64, nullptr, vtq_adapair);
   }
 }
 
@@ -613,7 +649,8 @@ static __global__ void __launch_bounds__(256, 4) k_flash_spec_combine_and_rot128
     float* __restrict__ x_rot_fp32,
     float* __restrict__ x_sum_fp32,
     __half* __restrict__ x_rot_f16,
-    bool vtq_r64 = false) {
+    bool vtq_r64 = false,
+    bool vtq_adapair = false) {
   static_assert(HEAD_DIM == 128 || HEAD_DIM == 256 || HEAD_DIM == 512,
                 "k_flash_spec_combine_and_rot128 requires HEAD_DIM in {128, 256, 512}");
   constexpr int kBlksPerHead = HEAD_DIM >> 7;
@@ -669,7 +706,7 @@ static __global__ void __launch_bounds__(256, 4) k_flash_spec_combine_and_rot128
       v2 *= 1.0f / (1.0f + expf(-gv.z));
       v3 *= 1.0f / (1.0f + expf(-gv.w));
     }
-    store_rot128_outputs(v0, v1, v2, v3, r, b, nb, lane, xq, x_rot_fp32, x_sum_fp32, x_rot_f16, vtq_r64);
+    store_rot128_outputs(v0, v1, v2, v3, r, b, nb, lane, xq, x_rot_fp32, x_sum_fp32, x_rot_f16, vtq_r64, nullptr, vtq_adapair);
   }
 }
 
@@ -679,22 +716,22 @@ inline void launch_flash_spec_combine_and_fitq_act(
     int M, int n_head, int head_dim, int n_splits,
     const float* d_gate, int ld_gate,
     FitqAct128* d_xq, float* d_x_rot_fp32, float* d_x_sum_fp32,
-    __half* d_x_rot_f16, bool vtq_r64 = false) {
+    __half* d_x_rot_f16, bool vtq_r64 = false, bool vtq_adapair = false) {
   if (M <= 0 || n_head <= 0 || n_splits <= 0) return;
   const int total_blks = M * ((n_head * head_dim) >> 7);
   const int grid = std::min(4096, (total_blks + 7) / 8);
   if (head_dim == 128) {
     k_flash_spec_combine_and_rot128<128><<<grid, 256, 0, stream>>>(
         d_part_o, d_part_m, d_part_l, M, n_head, n_splits, d_gate, ld_gate,
-        d_xq, d_x_rot_fp32, d_x_sum_fp32, d_x_rot_f16, vtq_r64);
+        d_xq, d_x_rot_fp32, d_x_sum_fp32, d_x_rot_f16, vtq_r64, vtq_adapair);
   } else if (head_dim == 256) {
     k_flash_spec_combine_and_rot128<256><<<grid, 256, 0, stream>>>(
         d_part_o, d_part_m, d_part_l, M, n_head, n_splits, d_gate, ld_gate,
-        d_xq, d_x_rot_fp32, d_x_sum_fp32, d_x_rot_f16, vtq_r64);
+        d_xq, d_x_rot_fp32, d_x_sum_fp32, d_x_rot_f16, vtq_r64, vtq_adapair);
   } else if (head_dim == 512) {
     k_flash_spec_combine_and_rot128<512><<<grid, 256, 0, stream>>>(
         d_part_o, d_part_m, d_part_l, M, n_head, n_splits, d_gate, ld_gate,
-        d_xq, d_x_rot_fp32, d_x_sum_fp32, d_x_rot_f16, vtq_r64);
+        d_xq, d_x_rot_fp32, d_x_sum_fp32, d_x_rot_f16, vtq_r64, vtq_adapair);
   }
 }
 
@@ -1439,6 +1476,10 @@ struct VoltaSplitKScratch {
   static constexpr size_t kBaseWsElems = static_cast<size_t>(kMaxSplits) * kMaxToks * kMaxRows;  // 8.0 MiB
   static constexpr size_t kHighBatchWsElems = static_cast<size_t>(4) * 128 * 8192;                // 16.0 MiB
   static constexpr size_t kPrefillWsElems = static_cast<size_t>(4) * 512 * 6656;                  // 52.0 MiB (covers N=5376/6656 @ M=512, S=4 on 24GB+!)
+  int max_toks = kMaxToks;
+  int max_splits = kMaxSplits;
+  int max_rows = kMaxRows;
+  int max_tiles = kMaxTiles;
   float* d_ws = nullptr;
   unsigned int* d_cnt = nullptr;
   size_t ws_elems = 0;
@@ -6042,11 +6083,13 @@ inline void launch_quantize_fitq_act(cudaStream_t stream, const float* d_x, int 
                                      float* d_x_rot = nullptr,
                                      float* d_x_sum = nullptr,
                                      __half* d_x_rot_f16 = nullptr,
-                                     bool vtq_r64 = false) {
+                                     bool vtq_r64 = false,
+                                     bool allow_adapair = true) {
   const int total_blks = M * (K / 128);
   const int grid = std::min(1024, (total_blks + 7) / 8);
+  const bool use_ada = allow_adapair && vtq_r64 && vx::arch::ada::device_uses_adapair_s8(-1, stream);
   if (grid > 0) {
-    k_quantize_fitq_act128<<<grid, 256, 0, stream>>>(d_x, ldx, M, K, d_xq, d_x_rot, d_x_sum, d_x_rot_f16, vtq_r64);
+    k_quantize_fitq_act128<<<grid, 256, 0, stream>>>(d_x, ldx, M, K, d_xq, d_x_rot, d_x_sum, d_x_rot_f16, vtq_r64, use_ada);
   }
 }
 
@@ -6064,12 +6107,14 @@ inline void launch_rmsnorm_and_fitq_act(cudaStream_t stream,
                                         FitqAct128* d_xq_mapped_opt = nullptr,
                                         uint32_t* d_done_cnt = nullptr,
                                         volatile uint32_t* d_ready_flag_mapped = nullptr,
-                                        uint32_t ready_tag = 0) {
+                                        uint32_t ready_tag = 0,
+                                        bool allow_adapair = true) {
   if (M <= 0 || D <= 0) return;
+  const bool use_ada = allow_adapair && vtq_r64 && vx::arch::ada::device_uses_adapair_s8(-1, stream);
   k_rmsnorm_and_rot128<<<static_cast<unsigned>(M), 256, 0, stream>>>(
       d_x, ldx, d_w, D, eps, add_unit_offset, d_y_opt, ldy, d_y_mapped_opt, ldm,
       d_xq, d_x_rot, d_x_sum, d_x_rot_f16, vtq_r64,
-      d_xq_mapped_opt, d_done_cnt, d_ready_flag_mapped, ready_tag);
+      d_xq_mapped_opt, d_done_cnt, d_ready_flag_mapped, ready_tag, use_ada);
 }
 
 inline void launch_glu_and_fitq_act(cudaStream_t stream,
@@ -6080,12 +6125,14 @@ inline void launch_glu_and_fitq_act(cudaStream_t stream,
                                     float* d_x_rot,
                                     float* d_x_sum,
                                     __half* d_x_rot_f16,
-                                    bool vtq_r64 = false) {
+                                    bool vtq_r64 = false,
+                                    bool allow_adapair = true) {
   const int total_blks = M * (n_slice / 128);
   const int grid = std::min(1024, (total_blks + 7) / 8);
+  const bool use_ada = allow_adapair && vtq_r64 && vx::arch::ada::device_uses_adapair_s8(-1, stream);
   if (grid > 0) {
     k_glu_activate_and_rot128<<<grid, 256, 0, stream>>>(
-        d_gate, d_up, M, n_slice, is_geglu, d_h_opt, d_xq, d_x_rot, d_x_sum, d_x_rot_f16, vtq_r64);
+        d_gate, d_up, M, n_slice, is_geglu, d_h_opt, d_xq, d_x_rot, d_x_sum, d_x_rot_f16, vtq_r64, use_ada);
   }
 }
 
@@ -6097,12 +6144,14 @@ inline void launch_sigmoid_gate_and_fitq_act(cudaStream_t stream,
                                              float* d_x_sum,
                                              __half* d_x_rot_f16,
                                              bool vtq_r64 = false,
-                                             int ld_gate = 0) {
+                                             int ld_gate = 0,
+                                             bool allow_adapair = true) {
   const int total_blks = M * (q_dim / 128);
   const int grid = std::min(1024, (total_blks + 7) / 8);
+  const bool use_ada = allow_adapair && vtq_r64 && vx::arch::ada::device_uses_adapair_s8(-1, stream);
   if (grid > 0) {
     k_sigmoid_gate_and_rot128<<<grid, 256, 0, stream>>>(
-        d_attn_out, d_gate, M, q_dim, write_attn_out, d_xq, d_x_rot, d_x_sum, d_x_rot_f16, vtq_r64, ld_gate);
+        d_attn_out, d_gate, M, q_dim, write_attn_out, d_xq, d_x_rot, d_x_sum, d_x_rot_f16, vtq_r64, ld_gate, use_ada);
   }
 }
 
@@ -6847,6 +6896,11 @@ inline void release_fitq_sp_scratch(cudaStream_t s = nullptr) {
   if (entry.sk.d_ws) (void)cudaFree(entry.sk.d_ws);
   if (entry.sk.d_cnt) (void)cudaFree(entry.sk.d_cnt);
 }
+
+inline void release_volta_splitk_scratch(int /*dev*/, cudaStream_t s = nullptr) {
+  release_fitq_sp_scratch(s);
+}
+
 
 template <int FTYPE>
 inline void launch_fitq_sp8_lm_argmax_typed(cudaStream_t stream, const uint8_t* d_w_sp, int N, int K,
@@ -7735,8 +7789,27 @@ inline void dispatch_vtq_linear_typed(cudaStream_t stream, const uint8_t* d_w, i
                                       int M, const OutSeg4& out_segs, bool accumulate,
                                       bool exact_fp32, bool allow_tc, bool force_wmma_fp16,
                                       void* d_w_unpack_scratch = nullptr, size_t unpack_scratch_bytes = 0,
-                                      bool is_qp = false) {
+                                      bool is_qp = false, bool allow_adapair = true) {
   if (N <= 0 || M <= 0) return;
+  if (allow_adapair && is_qp && !force_wmma_fp16 && vx::arch::ada::device_uses_adapair_s8(-1, stream)) {
+    if ((exact_fp32 || d_xq == nullptr || (!allow_tc && M > 1)) && d_x_rot != nullptr) {
+      const int grid = (N + 7) / 8;
+      vx::arch::ada::k_adapair_exact_fp32_gemv<VTYPE, OutSeg4><<<grid, 256, 0, stream>>>(
+          d_w, N, K, d_x_rot, M, out_segs, accumulate);
+      return;
+    }
+    if (d_xq != nullptr) {
+      if (M >= 128 && d_w_unpack_scratch != nullptr) {
+        drain_prefill_overlap_if_pending(stream, d_w_unpack_scratch);
+      }
+      const auto sc = get_volta_splitk_scratch(stream);
+      vx::arch::ada::launch_adapair_s8_linear_sm89<VTYPE, OutSeg4>(
+          stream, d_w, N, K, reinterpret_cast<const vx::arch::ada::AdapairAct128*>(d_xq), M,
+          out_segs, accumulate, sc.d_ws, sc.d_cnt, sc.max_splits, sc.max_rows, sc.ws_elems,
+          d_w_unpack_scratch, unpack_scratch_bytes, sc.max_tiles);
+      return;
+    }
+  }
   fitq_sp_last_dispatch_ref() = FitqSpDispatchDiag{};
   if (exact_fp32) {
     const int grid = (N + 7) / 8;
@@ -7875,6 +7948,509 @@ inline bool launch_generic_cublas_prefill(
   return true;
 }
 
+inline bool device_supports_sm120a_fp4(cudaStream_t stream = nullptr) {
+  return (current_device_cc_major() >= 12) && vx::gpu::compiled_binary_has_sm120a_fp4(stream);
+}
+
+inline int bxd_w4a4_mode() {
+  static const int mode = []() {
+    const char* e = std::getenv("BXD_W4A4_MODE");
+    if (!e || e[0] == '\0') return 1;
+    return std::atoi(e);
+  }();
+  return mode;
+}
+
+inline bool bxd_mxfp8_native_gemm() {
+  static const bool on = []() {
+    const char* e = std::getenv("BXD_MXFP8_NATIVE");
+    if (!e || e[0] == '\0') return true;
+    return std::atoi(e) != 0;
+  }();
+  return on;
+}
+
+inline void prefetch_nvfp4_strip0_cuda(cudaStream_t stream, const uint8_t* d_w, int N_total, int K,
+                                       int max_strip_rows, void* d_scratch, size_t scratch_bytes, bool is_sp) {
+  if (!d_w || !d_scratch || N_total <= 0 || K <= 0 || (K & 63) != 0) return;
+  if (device_supports_sm120a_fp4(stream) && bxd_w4a4_mode() != 0 && is_sp && (K & 127) == 0 && (N_total & 7) == 0) return;
+  cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(stream, &cap_st) != cudaSuccess || cap_st != cudaStreamCaptureStatusNone) return;
+  VoltaPrefillOverlapPool* ov = get_volta_prefill_overlap();
+  if (!ov) return;
+  const int half_rows = static_cast<int>((scratch_bytes / 2) / (static_cast<size_t>(K) * sizeof(__half))) & ~127;
+  if (half_rows < 1024) return;
+  const int n_strip = std::min({N_total, max_strip_rows > 0 ? max_strip_rows : N_total, half_rows});
+  if (n_strip <= 0) return;
+  (void)cudaEventRecord(ov->ev_start, stream);
+  (void)cudaStreamWaitEvent(ov->unpack_stream, ov->ev_start, 0);
+  const int nb = K >> 6;
+  const int total_tiles = ((n_strip + 7) >> 3) * nb;
+  const int up_grid = std::min(512, (total_tiles + 7) / 8);
+  nvfp4_gpu::k_unpack_nvfp4_strip_f16_sm120<<<up_grid, 256, 0, ov->unpack_stream>>>(
+      d_w, N_total, 0, n_strip, K, static_cast<__half*>(d_scratch), is_sp);
+  (void)cudaEventRecord(ov->ev_up[0], ov->unpack_stream);
+  ov->pf_w = d_w;
+  ov->pf_scratch = d_scratch;
+  ov->pf_rows = n_strip;
+  ov->pf_K = K;
+  ov->pf_vtype = vx::quant::nvfp4::kTypeNVFP4;
+}
+
+inline bool launch_nvfp4_prefill_sm120(cudaStream_t stream, const uint8_t* d_w, int N_total, int K,
+                                       const __half* d_x_f16, int M,
+                                       const OutSeg4& out_segs, bool accumulate,
+                                       void* d_scratch, size_t scratch_bytes, bool is_sp) {
+  const int max_rows = static_cast<int>(scratch_bytes / (static_cast<size_t>(K) * sizeof(__half))) & ~127;
+  const int half_rows = static_cast<int>((scratch_bytes / 2) / (static_cast<size_t>(K) * sizeof(__half))) & ~127;
+  if (max_rows < 128 || !d_x_f16) return false;
+  // Require 8-row alignment per segment for cuBLAS `gemm_f16_tn_f32`:
+  for (int s = 0; s < out_segs.nseg; ++s) {
+    const int seg_start = (s == 0) ? 0 : out_segs.end_row[s - 1];
+    const int seg_rows = out_segs.end_row[s] - seg_start;
+    if (out_segs.y[s] && seg_rows > 0 && ((seg_rows & 7) != 0 || (out_segs.ldy[s] & 7) != 0)) return false;
+  }
+  __half* d_w_f16 = static_cast<__half*>(d_scratch);
+  const int nb = K >> 6;
+  const float beta = accumulate ? 1.0f : 0.0f;
+
+  struct StripJob { int seg_start; int r0; int n_strip; float* seg_y; int seg_ldy; float alpha; };
+  StripJob jobs[64];
+  int n_jobs = 0;
+  bool can_overlap = (half_rows >= 1024);
+  if (can_overlap) {
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap_st) != cudaSuccess || cap_st != cudaStreamCaptureStatusNone) {
+      can_overlap = false;
+    }
+  }
+  if (can_overlap) {
+    for (int s = 0; s < out_segs.nseg && n_jobs < 64; ++s) {
+      const int seg_start = (s == 0) ? 0 : out_segs.end_row[s - 1];
+      const int seg_rows = out_segs.end_row[s] - seg_start;
+      float* seg_y = out_segs.y[s];
+      const int seg_ldy = out_segs.ldy[s];
+      if (!seg_y || seg_rows <= 0) continue;
+      for (int r0 = 0; r0 < seg_rows && n_jobs < 64; r0 += half_rows) {
+        jobs[n_jobs++] = StripJob{seg_start, r0, std::min(half_rows, seg_rows - r0), seg_y, seg_ldy, out_segs.scale[s]};
+      }
+    }
+  }
+
+  VoltaPrefillOverlapPool* ov_raw = can_overlap ? get_volta_prefill_overlap() : nullptr;
+  const bool pf_hit = (ov_raw != nullptr && n_jobs >= 1 && n_jobs < 64 &&
+                       ov_raw->pf_w == d_w && ov_raw->pf_scratch == d_scratch &&
+                       ov_raw->pf_K == K && ov_raw->pf_vtype == vx::quant::nvfp4::kTypeNVFP4 &&
+                       jobs[0].seg_start == 0 && jobs[0].r0 == 0 && ov_raw->pf_rows == jobs[0].n_strip);
+  if (ov_raw != nullptr && ov_raw->pf_w != nullptr && !pf_hit) {
+    if (ov_raw->pf_scratch == d_scratch) {
+      (void)cudaStreamWaitEvent(stream, ov_raw->ev_up[0], 0);
+    }
+    ov_raw->pf_w = nullptr;
+  }
+  VoltaPrefillOverlapPool* ov = (ov_raw && (n_jobs >= 2 || pf_hit) && n_jobs < 64) ? ov_raw : nullptr;
+  if (ov) {
+    __half* buf[2] = {d_w_f16, d_w_f16 + static_cast<size_t>(half_rows) * K};
+    if (pf_hit) {
+      ov->pf_w = nullptr;
+    } else {
+      (void)cudaEventRecord(ov->ev_start, stream);
+      (void)cudaStreamWaitEvent(ov->unpack_stream, ov->ev_start, 0);
+    }
+    for (int i = 0; i < n_jobs; ++i) {
+      const auto& jb = jobs[i];
+      const int pp = i & 1;
+      if (!(i == 0 && pf_hit)) {
+        if (i >= 2) (void)cudaStreamWaitEvent(ov->unpack_stream, ov->ev_gm[pp], 0);
+        const int total_tiles = ((jb.n_strip + 7) >> 3) * nb;
+        const int up_grid = std::min(512, (total_tiles + 7) / 8);
+        nvfp4_gpu::k_unpack_nvfp4_strip_f16_sm120<<<up_grid, 256, 0, ov->unpack_stream>>>(
+            d_w, N_total, jb.seg_start + jb.r0, jb.n_strip, K, buf[pp], is_sp);
+        (void)cudaEventRecord(ov->ev_up[pp], ov->unpack_stream);
+      }
+      (void)cudaStreamWaitEvent(stream, ov->ev_up[pp], 0);
+      const bool cb = dynamic_cublas().gemm_f16_tn_f32(stream, jb.n_strip, M, K, jb.alpha, buf[pp], K, d_x_f16, K, beta,
+                                                       jb.seg_y + jb.r0, jb.seg_ldy);
+      (void)cudaEventRecord(ov->ev_gm[pp], stream);
+      if (!cb) return false;
+    }
+    return true;
+  }
+
+  for (int s = 0; s < out_segs.nseg; ++s) {
+    const int seg_start = (s == 0) ? 0 : out_segs.end_row[s - 1];
+    const int seg_rows = out_segs.end_row[s] - seg_start;
+    float* seg_y = out_segs.y[s];
+    const int seg_ldy = out_segs.ldy[s];
+    if (!seg_y || seg_rows <= 0) continue;
+    for (int r0 = 0; r0 < seg_rows; r0 += max_rows) {
+      const int n_strip = std::min(max_rows, seg_rows - r0);
+      const int total_tiles = ((n_strip + 7) >> 3) * nb;
+      const int up_grid = std::min(2048, (total_tiles + 7) / 8);
+      nvfp4_gpu::k_unpack_nvfp4_strip_f16_sm120<<<up_grid, 256, 0, stream>>>(
+          d_w, N_total, seg_start + r0, n_strip, K, d_w_f16, is_sp);
+      if (!dynamic_cublas().gemm_f16_tn_f32(stream, n_strip, M, K, out_segs.scale[s], d_w_f16, K, d_x_f16, K, beta,
+                                            seg_y + r0, seg_ldy)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+inline void dispatch_nvfp4_linear_sm120(cudaStream_t stream, const uint8_t* d_w, int N, int K,
+                                        const float* d_x, int ldx, const __half* d_x_f16,
+                                        int M, const OutSeg4& out_segs, bool accumulate,
+                                        bool exact_fp32, bool allow_tc,
+                                        void* d_w_unpack_scratch, size_t unpack_scratch_bytes,
+                                        bool is_sp, bool prefer_two_term = false,
+                                        bool pre_quant_nvfp4 = false,
+                                        bool force_wmma_fp16 = false) {
+  if (N <= 0 || M <= 0) return;
+  if (exact_fp32 || !allow_tc || (K & 63) != 0) {
+    const int grid = (N + 7) / 8;
+    nvfp4_gpu::k_nvfp4_exact_fp32_gemv<OutSeg4><<<grid, 256, 0, stream>>>(
+        d_w, N, K, d_x, ldx, M, out_segs, accumulate, is_sp);
+    return;
+  }
+  const int cc_maj = current_device_cc_major();
+  const int w4a4_mode = bxd_w4a4_mode();
+  if (!force_wmma_fp16 && device_supports_sm120a_fp4(stream) && w4a4_mode != 0 && is_sp && M > 32 && (K & 127) == 0 && (N & 7) == 0 &&
+      d_w_unpack_scratch != nullptr) {
+    drain_prefill_overlap_if_pending(stream, d_w_unpack_scratch);
+    const bool two_term = (w4a4_mode == 3) || (w4a4_mode == 1 && prefer_two_term);
+    if (nvfp4_w4a4::launch_nvfp4_w4a4_gemm_sm120(
+            stream, d_w, N, K, d_x_f16, d_x, ldx, M, out_segs, accumulate,
+            d_w_unpack_scratch, unpack_scratch_bytes, two_term, pre_quant_nvfp4)) {
+      return;
+    }
+  }
+#if defined(CX_ARCH_PACK_ADA)
+  if (!force_wmma_fp16 && !device_supports_sm120a_fp4(stream) && (K & 127) == 0 && d_w_unpack_scratch != nullptr) {
+    const auto ada_tel = vx::arch::ada::query_ada_telemetry(-1, stream);
+    const auto& ada_env = vx::arch::ada::cached_ada_env_config();
+    const int fp8_min_m = vx::arch::ada::plan_nvfp4_fp8_min_m(ada_tel, ada_env);
+    if (M >= fp8_min_m && ada_tel.is_ada_exact() && ada_tel.compiled_has_fp8) {
+      drain_prefill_overlap_if_pending(stream, d_w_unpack_scratch);
+      if (vx::arch::ada::launch_ada_nvfp4_fp8_gemm(
+              stream, d_w, N, K, d_x_f16, d_x, ldx, M, out_segs, accumulate,
+              d_w_unpack_scratch, unpack_scratch_bytes, is_sp)) {
+        return;
+      }
+    }
+  }
+#endif
+  if (d_x_f16 == nullptr) {
+    const int grid = (N + 7) / 8;
+    nvfp4_gpu::k_nvfp4_exact_fp32_gemv<OutSeg4><<<grid, 256, 0, stream>>>(
+        d_w, N, K, d_x, ldx, M, out_segs, accumulate, is_sp);
+    return;
+  }
+  const int cublas_min_m = is_sp ? 65 : 33;
+  if (M >= cublas_min_m && d_w_unpack_scratch != nullptr &&
+      unpack_scratch_bytes >= static_cast<size_t>(K) * sizeof(__half) * 128) {
+    if (launch_nvfp4_prefill_sm120(stream, d_w, N, K, d_x_f16, M, out_segs, accumulate,
+                                   d_w_unpack_scratch, unpack_scratch_bytes, is_sp)) {
+      return;
+    }
+  }
+  if (is_sp && (M == 1 || cc_maj >= 8)) {
+    const int dev = vx::gpu::current_device_ordinal();
+    static vx::gpu::PerDeviceOnce nvfp4_attrs_done;
+    if (nvfp4_attrs_done.needs_init(dev, stream)) {
+      (void)cudaFuncSetAttribute(nvfp4_gpu::k_nvfp4_sp_m1_sm120<OutSeg4, false, true>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, 0);
+      (void)cudaFuncSetAttribute(nvfp4_gpu::k_nvfp4_sp_m1_sm120<OutSeg4, true, true>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, 0);
+      (void)cudaFuncSetAttribute(nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 1, false, true>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      (void)cudaFuncSetAttribute(nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 1, true, true>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      (void)cudaFuncSetAttribute(nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 1, false, false>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      (void)cudaFuncSetAttribute(nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 1, true, false>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      (void)cudaFuncSetAttribute(nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 2, false, true>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      (void)cudaFuncSetAttribute(nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 2, true, true>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      (void)cudaFuncSetAttribute(nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 2, false, false>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      (void)cudaFuncSetAttribute(nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 2, true, false>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      (void)cudaFuncSetAttribute(nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 4, false, true>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      (void)cudaFuncSetAttribute(nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 4, true, true>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      (void)cudaFuncSetAttribute(nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 4, false, false>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      (void)cudaFuncSetAttribute(nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 4, true, false>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      nvfp4_attrs_done.mark_done(dev);
+    }
+    const int sms = current_device_sms();
+    const int n_tiles_64 = (N + 63) / 64;
+    const int n_tiles_32 = (N + 31) / 32;
+    const int nb = K >> 6;
+    const int nb_split = (nb >= 16) ? ((nb + 7) >> 3) : ((nb + 3) >> 2);
+    int S = 1;
+    int sc_max_toks = VoltaSplitKScratch::kMaxToks;
+    float* d_ws = nullptr;
+    unsigned int* d_cnt = nullptr;
+    const int target_ctas_tc = (cc_maj >= 8)
+                                   ? ((sms >= 100) ? ((K >= 16384) ? (5 * sms) : (4 * sms))
+                                                   : ((K >= 16384) ? (8 * sms) : (6 * sms)))
+                                   : (2 * sms);
+    const int max_s_tc = (sms >= 100) ? 8 : 16;
+    if (nb_split >= 2 && n_tiles_64 < target_ctas_tc) {
+      const auto sc = get_volta_splitk_scratch(stream);
+      if (sc.d_ws && sc.d_cnt && N <= sc.max_rows) {
+        S = std::min({sc.max_splits, max_s_tc, nb_split,
+                      std::max(1, (target_ctas_tc + n_tiles_64 / 2) / std::max(1, n_tiles_64))});
+        sc_max_toks = sc.max_toks;
+        d_ws = sc.d_ws;
+        d_cnt = sc.d_cnt;
+      }
+    }
+    const bool aligned8 = ((N & 7) == 0);
+    for (int m0 = 0; m0 < M; m0 += 32) {
+      const int mn = std::min(32, M - m0);
+      const __half* x_sub = d_x_f16 + static_cast<size_t>(m0) * K;
+      OutSeg4 sub_segs = out_segs;
+      for (int sg = 0; sg < sub_segs.nseg; ++sg) {
+        if (sub_segs.y[sg]) sub_segs.y[sg] += static_cast<size_t>(m0) * sub_segs.ldy[sg];
+      }
+      if (mn == 1) {
+#if defined(CX_ARCH_PACK_ADA)
+        const auto& ada_env = vx::arch::ada::cached_ada_env_config();
+        const auto ada_tel = vx::arch::ada::query_ada_telemetry(dev, stream);
+        // Live sm_89 A/B proved 32-row/CTA (`k_nvfp4_sp_m1_sm120`) + `target_ctas_per_sm=6` (`105.0 tok/s` on
+        // Gemma-4-12B, 98.5% roofline) beats 16-row/CTA (`96.0 tok/s`) via 2x activation reuse; keep 16r opt-in via env.
+        const bool use_ada_m1_16r = (ada_env.enable_ada_pack != vx::arch::ada::AdaTriState::Off) &&
+                                    (ada_env.enable_nvfp4_m1_2st == vx::arch::ada::AdaTriState::On) &&
+                                    ada_tel.is_ada_exact();
+        if (use_ada_m1_16r) {
+          int S1 = 1;
+          const int n_tiles_16 = (N + 15) / 16;
+          const int max_s_m1 = 8;
+          if (nb_split >= 2 && n_tiles_16 < 6 * sms) {
+            const auto sc = get_volta_splitk_scratch(stream);
+            if (sc.d_ws && sc.d_cnt && N <= sc.max_rows && n_tiles_16 <= sc.max_tiles) {
+              S1 = vx::arch::ada::plan_adaptive_split_k(
+                  N, K, 1, 16, 1, 64, ada_tel,
+                  std::min({sc.max_splits, max_s_m1, nb_split}), 6);
+              d_ws = sc.d_ws;
+              d_cnt = sc.d_cnt;
+            }
+          }
+          vx::arch::ada::launch_ada_nvfp4_sp_m1_16r_sm89<OutSeg4>(
+              stream, d_w, N, K, x_sub, sub_segs, accumulate, S1, d_ws, d_cnt);
+          continue;
+        }
+#endif
+        int S1 = 1;
+        const int target_ctas_m1 = (sms >= 100)
+                                       ? ((K >= 16384) ? (4 * sms) : (3 * sms))
+                                       : ((K >= 16384) ? (6 * sms) : (4 * sms));
+        const int max_s_m1 = (sms >= 100) ? 8 : 8;
+        if (nb_split >= 2 && n_tiles_32 < target_ctas_m1) {
+          const auto sc = get_volta_splitk_scratch(stream);
+          if (sc.d_ws && sc.d_cnt && N <= sc.max_rows && n_tiles_32 <= sc.max_tiles) {
+#if defined(CX_ARCH_PACK_ADA)
+            if (ada_env.enable_ada_pack != vx::arch::ada::AdaTriState::Off && ada_tel.is_ada_exact()) {
+              S1 = vx::arch::ada::plan_adaptive_split_k(
+                  N, K, 1, 32, 1, 64, ada_tel,
+                  std::min({sc.max_splits, max_s_m1, nb_split}), 6);
+            } else {
+              S1 = std::min({sc.max_splits, max_s_m1, nb_split,
+                             std::max(1, (target_ctas_m1 + n_tiles_32 / 2) / std::max(1, n_tiles_32))});
+            }
+#else
+            S1 = std::min({sc.max_splits, max_s_m1, nb_split,
+                           std::max(1, (target_ctas_m1 + n_tiles_32 / 2) / std::max(1, n_tiles_32))});
+#endif
+            d_ws = sc.d_ws;
+            d_cnt = sc.d_cnt;
+          }
+        }
+        if (S1 <= 1) {
+          if (aligned8) {
+            nvfp4_gpu::k_nvfp4_sp_m1_sm120<OutSeg4, false, true><<<n_tiles_32, 128, 0, stream>>>(
+                d_w, N, K, x_sub, sub_segs, accumulate, 1, nullptr, nullptr);
+          } else {
+            nvfp4_gpu::k_nvfp4_sp_m1_sm120<OutSeg4, false, false><<<n_tiles_32, 128, 0, stream>>>(
+                d_w, N, K, x_sub, sub_segs, accumulate, 1, nullptr, nullptr);
+          }
+        } else {
+          const dim3 grid(static_cast<unsigned>(n_tiles_32), static_cast<unsigned>(S1));
+          if (aligned8) {
+            nvfp4_gpu::k_nvfp4_sp_m1_sm120<OutSeg4, true, true><<<grid, 128, 0, stream>>>(
+                d_w, N, K, x_sub, sub_segs, accumulate, S1, d_ws, d_cnt);
+          } else {
+            nvfp4_gpu::k_nvfp4_sp_m1_sm120<OutSeg4, true, false><<<grid, 128, 0, stream>>>(
+                d_w, N, K, x_sub, sub_segs, accumulate, S1, d_ws, d_cnt);
+          }
+        }
+      } else if (mn <= 8) {
+        if (S <= 1) {
+          if (aligned8) {
+            nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 1, false, true><<<n_tiles_64, 128, 0, stream>>>(
+                d_w, N, K, x_sub, mn, sub_segs, accumulate, 1, nullptr, nullptr);
+          } else {
+            nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 1, false, false><<<n_tiles_64, 128, 0, stream>>>(
+                d_w, N, K, x_sub, mn, sub_segs, accumulate, 1, nullptr, nullptr);
+          }
+        } else {
+          const dim3 grid(static_cast<unsigned>(n_tiles_64), static_cast<unsigned>(S));
+          if (aligned8) {
+            nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 1, true, true><<<grid, 128, 0, stream>>>(
+                d_w, N, K, x_sub, mn, sub_segs, accumulate, S, d_ws, d_cnt);
+          } else {
+            nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 1, true, false><<<grid, 128, 0, stream>>>(
+                d_w, N, K, x_sub, mn, sub_segs, accumulate, S, d_ws, d_cnt);
+          }
+        }
+      } else if (mn <= 16) {
+        if (S <= 1) {
+          if (aligned8) {
+            nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 2, false, true><<<n_tiles_64, 128, 0, stream>>>(
+                d_w, N, K, x_sub, mn, sub_segs, accumulate, 1, nullptr, nullptr);
+          } else {
+            nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 2, false, false><<<n_tiles_64, 128, 0, stream>>>(
+                d_w, N, K, x_sub, mn, sub_segs, accumulate, 1, nullptr, nullptr);
+          }
+        } else {
+          const dim3 grid(static_cast<unsigned>(n_tiles_64), static_cast<unsigned>(S));
+          if (aligned8) {
+            nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 2, true, true><<<grid, 128, 0, stream>>>(
+                d_w, N, K, x_sub, mn, sub_segs, accumulate, S, d_ws, d_cnt);
+          } else {
+            nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 2, true, false><<<grid, 128, 0, stream>>>(
+                d_w, N, K, x_sub, mn, sub_segs, accumulate, S, d_ws, d_cnt);
+          }
+        }
+      } else {
+        const int S4 = (sc_max_toks >= 32) ? S : 1;
+        if (S4 <= 1) {
+          if (aligned8) {
+            nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 4, false, true><<<n_tiles_64, 128, 0, stream>>>(
+                d_w, N, K, x_sub, mn, sub_segs, accumulate, 1, nullptr, nullptr);
+          } else {
+            nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 4, false, false><<<n_tiles_64, 128, 0, stream>>>(
+                d_w, N, K, x_sub, mn, sub_segs, accumulate, 1, nullptr, nullptr);
+          }
+        } else {
+          const dim3 grid(static_cast<unsigned>(n_tiles_64), static_cast<unsigned>(S4));
+          if (aligned8) {
+            nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 4, true, true><<<grid, 128, 0, stream>>>(
+                d_w, N, K, x_sub, mn, sub_segs, accumulate, S4, d_ws, d_cnt);
+          } else {
+            nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 4, true, false><<<grid, 128, 0, stream>>>(
+                d_w, N, K, x_sub, mn, sub_segs, accumulate, S4, d_ws, d_cnt);
+          }
+        }
+      }
+    }
+    return;
+  }
+  if (d_w_unpack_scratch != nullptr && unpack_scratch_bytes >= static_cast<size_t>(K) * sizeof(__half) * 128) {
+    if (launch_nvfp4_prefill_sm120(stream, d_w, N, K, d_x_f16, M, out_segs, accumulate,
+                                   d_w_unpack_scratch, unpack_scratch_bytes, is_sp)) {
+      return;
+    }
+  }
+  const int grid = (N + 7) / 8;
+  nvfp4_gpu::k_nvfp4_exact_fp32_gemv<OutSeg4><<<grid, 256, 0, stream>>>(
+      d_w, N, K, d_x, ldx, M, out_segs, accumulate, is_sp);
+}
+
+inline void dispatch_mxfp_linear_sm120(cudaStream_t stream, uint32_t type, const uint8_t* d_w, size_t rb, int N, int K,
+                                       const float* d_x, int ldx, const __half* d_x_f16,
+                                       int M, const OutSeg4& out_segs, bool accumulate,
+                                       bool exact_fp32, bool allow_tc,
+                                       void* d_w_unpack_scratch, size_t unpack_scratch_bytes,
+                                       bool force_wmma_fp16 = false) {
+  if (N <= 0 || M <= 0) return;
+  const bool is_fp8 = (type == static_cast<uint32_t>(vx::GgmlType::MXFP8));
+  if (is_fp8 && !exact_fp32 && allow_tc && !force_wmma_fp16 && M >= 32 && (K & 127) == 0 &&
+      device_supports_sm120a_fp4(stream) && bxd_mxfp8_native_gemm() &&
+      d_w_unpack_scratch != nullptr &&
+      ((reinterpret_cast<uintptr_t>(d_w) & 3u) == 0u) && ((rb & 3u) == 0u)) {
+    drain_prefill_overlap_if_pending(stream, d_w_unpack_scratch);
+    if (mxfp8_gpu::launch_native_mxfp8_gemm_sm120(
+            stream, d_w, rb, N, K, d_x_f16, d_x, ldx, M, out_segs, accumulate,
+            d_w_unpack_scratch, unpack_scratch_bytes)) {
+      return;
+    }
+  }
+#if defined(CX_ARCH_PACK_ADA)
+  if (is_fp8 && !exact_fp32 && allow_tc && !force_wmma_fp16 && M >= 16 && (K & 127) == 0 &&
+      !device_supports_sm120a_fp4(stream) && d_w_unpack_scratch != nullptr) {
+    const auto ada_tel = vx::arch::ada::query_ada_telemetry(-1, stream);
+    if (ada_tel.is_ada_exact() && ada_tel.compiled_has_fp8) {
+      drain_prefill_overlap_if_pending(stream, d_w_unpack_scratch);
+      if (vx::arch::ada::launch_ada_mxfp8_fp8_gemm(
+              stream, d_w, rb, N, K, d_x_f16, d_x, ldx, M, out_segs, accumulate,
+              d_w_unpack_scratch, unpack_scratch_bytes)) {
+        return;
+      }
+    }
+  }
+#endif
+  if (!exact_fp32 && allow_tc && M >= 16 && d_x_f16 != nullptr && d_w_unpack_scratch != nullptr &&
+      unpack_scratch_bytes >= static_cast<size_t>(K) * sizeof(__half) * 128 && (K & 31) == 0) {
+    bool segs_aligned = true;
+    for (int s = 0; s < out_segs.nseg; ++s) {
+      const int seg_start = (s == 0) ? 0 : out_segs.end_row[s - 1];
+      const int seg_rows = out_segs.end_row[s] - seg_start;
+      if (out_segs.y[s] && seg_rows > 0 && ((seg_rows & 7) != 0 || (out_segs.ldy[s] & 7) != 0)) {
+        segs_aligned = false;
+        break;
+      }
+    }
+    if (segs_aligned) {
+      const int max_rows = static_cast<int>(unpack_scratch_bytes / (static_cast<size_t>(K) * sizeof(__half))) & ~127;
+      if (max_rows >= 128) {
+        drain_prefill_overlap_if_pending(stream, d_w_unpack_scratch);
+        __half* d_w_f16 = static_cast<__half*>(d_w_unpack_scratch);
+        const float beta = accumulate ? 1.0f : 0.0f;
+        const int nb = K >> 5;
+        const int pairs_per_row = (nb + 1) >> 1;
+        bool all_ok = true;
+        for (int s = 0; s < out_segs.nseg && all_ok; ++s) {
+          const int seg_start = (s == 0) ? 0 : out_segs.end_row[s - 1];
+          const int seg_rows = out_segs.end_row[s] - seg_start;
+          float* seg_y = out_segs.y[s];
+          const int seg_ldy = out_segs.ldy[s];
+          if (!seg_y || seg_rows <= 0) continue;
+          for (int r0 = 0; r0 < seg_rows; r0 += max_rows) {
+            const int n_strip = std::min(max_rows, seg_rows - r0);
+            const int up_grid = std::min(2048, (n_strip * pairs_per_row + 7) / 8);
+            const uint8_t* w_sub = d_w + static_cast<size_t>(seg_start + r0) * rb;
+            if (is_fp8) {
+              nvfp4_gpu::k_unpack_mxfp8_strip_f16_sm120<<<up_grid, 256, 0, stream>>>(w_sub, rb, n_strip, K, d_w_f16);
+            } else {
+              nvfp4_gpu::k_unpack_mxfp4_strip_f16_sm120<<<up_grid, 256, 0, stream>>>(w_sub, rb, n_strip, K, d_w_f16);
+            }
+            if (!dynamic_cublas().gemm_f16_tn_f32(stream, n_strip, M, K, out_segs.scale[s], d_w_f16, K, d_x_f16, K, beta,
+                                                  seg_y + r0, seg_ldy)) {
+              all_ok = false;
+              break;
+            }
+          }
+        }
+        if (all_ok) return;
+      }
+    }
+  }
+  const int grid = (N + 7) / 8;
+  if (is_fp8) {
+    nvfp4_gpu::k_mxfp8_gemv_sm120<OutSeg4><<<grid, 256, 0, stream>>>(d_w, rb, N, K, d_x, ldx, M, out_segs, accumulate);
+  } else {
+    nvfp4_gpu::k_mxfp4_gemv_sm120<OutSeg4><<<grid, 256, 0, stream>>>(d_w, rb, N, K, d_x, ldx, M, out_segs, accumulate);
+  }
+}
+
 inline void launch_dense_linear_segs_cuda(cudaStream_t stream, uint32_t type,
                                           const uint8_t* d_w, size_t rb, int N, int K,
                                           const float* d_x, int ldx,
@@ -7883,8 +8459,23 @@ inline void launch_dense_linear_segs_cuda(cudaStream_t stream, uint32_t type,
                                           bool accumulate = false, bool exact_fp32 = false, bool allow_tc = true,
                                           const __half* d_x_rot_f16 = nullptr, bool force_wmma_fp16 = false,
                                           void* d_w_unpack_scratch = nullptr, size_t unpack_scratch_bytes = 0,
-                                          bool fitq_sp = false, bool allow_imma4 = false) {
+                                          bool fitq_sp = false, bool prefer_two_term = false,
+                                          bool pre_quant_nvfp4 = false, bool allow_adapair = true,
+                                          bool allow_imma4 = false) {
   if (N <= 0 || M <= 0) return;
+  if (type == static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4) &&
+      (fitq_sp || d_x_rot_f16 != nullptr || pre_quant_nvfp4)) {
+    dispatch_nvfp4_linear_sm120(stream, d_w, N, K, d_x, ldx, d_x_rot_f16, M, out_segs, accumulate,
+                                exact_fp32, allow_tc, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp,
+                                prefer_two_term, pre_quant_nvfp4, force_wmma_fp16);
+    return;
+  }
+  if (type == static_cast<uint32_t>(vx::GgmlType::MXFP8) ||
+      (type == static_cast<uint32_t>(vx::GgmlType::MXFP4) && d_x_rot_f16 != nullptr)) {
+    dispatch_mxfp_linear_sm120(stream, type, d_w, rb, N, K, d_x, ldx, d_x_rot_f16, M, out_segs, accumulate,
+                               exact_fp32, allow_tc, d_w_unpack_scratch, unpack_scratch_bytes, force_wmma_fp16);
+    return;
+  }
   if (vx::quant::fitq::is_fitq(static_cast<int>(type))) {
     switch (type) {
       case vx::quant::fitq::kFITQ_T2:
@@ -7919,27 +8510,27 @@ inline void launch_dense_linear_segs_cuda(cudaStream_t stream, uint32_t type,
     switch (type) {
       case vx::quant::vtq::kVTQ_T2:
         dispatch_vtq_linear_typed<vx::quant::vtq::kVTQ_T2>(
-            stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp);
+            stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp, allow_adapair);
         return;
       case vx::quant::vtq::kVTQ_T2P5:
         dispatch_vtq_linear_typed<vx::quant::vtq::kVTQ_T2P5>(
-            stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp);
+            stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp, allow_adapair);
         return;
       case vx::quant::vtq::kVTQ_T3:
         dispatch_vtq_linear_typed<vx::quant::vtq::kVTQ_T3>(
-            stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp);
+            stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp, allow_adapair);
         return;
       case vx::quant::vtq::kVTQ_T3P5:
         dispatch_vtq_linear_typed<vx::quant::vtq::kVTQ_T3P5>(
-            stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp);
+            stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp, allow_adapair);
         return;
       case vx::quant::vtq::kVTQ_T4:
         dispatch_vtq_linear_typed<vx::quant::vtq::kVTQ_T4>(
-            stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp);
+            stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp, allow_adapair);
         return;
       case vx::quant::vtq::kVTQ_T5:
         dispatch_vtq_linear_typed<vx::quant::vtq::kVTQ_T5>(
-            stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp);
+            stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp, allow_adapair);
         return;
       default:
         break;
@@ -7974,11 +8565,112 @@ inline void launch_dense_linear_cuda(cudaStream_t stream, uint32_t type,
                                      bool accumulate = false, bool exact_fp32 = false, bool allow_tc = true,
                                      const __half* d_x_rot_f16 = nullptr, bool force_wmma_fp16 = false,
                                      void* d_w_unpack_scratch = nullptr, size_t unpack_scratch_bytes = 0,
-                                     bool fitq_sp = false, bool allow_imma4 = false) {
+                                     bool fitq_sp = false, bool allow_adapair = true,
+                                     float out_scale = 1.0f, bool allow_imma4 = false) {
   launch_dense_linear_segs_cuda(stream, type, d_w, rb, N, K, d_x, ldx, d_xq, d_x_rot, d_x_sum,
-                                M, OutSeg4::single(d_y, N, ldy), accumulate, exact_fp32, allow_tc,
+                                M, OutSeg4::single(d_y, N, ldy, out_scale), accumulate, exact_fp32, allow_tc,
                                 d_x_rot_f16, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp,
-                                allow_imma4);
+                                false, false, allow_adapair, allow_imma4);
+}
+
+
+// Wave 3B (Pillar 2): Zero-Spill FITQ DirectPush LL16 Epilogue (`world in {2, 3, 4}`).
+// Publishes payload words with `st.relaxed.sys.global.u32` then sequence with `st.release.sys.global.u32`.
+__device__ __forceinline__ void fitq_ll16_st_rel(uint4* p, uint4 v) {
+  uint32_t* u = reinterpret_cast<uint32_t*>(p);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+  asm volatile("st.relaxed.sys.global.u32 [%0], %1;" ::"l"(u + 0), "r"(v.x) : "memory");
+  asm volatile("st.relaxed.sys.global.u32 [%0], %1;" ::"l"(u + 1), "r"(v.y) : "memory");
+  asm volatile("st.relaxed.sys.global.u32 [%0], %1;" ::"l"(u + 2), "r"(v.z) : "memory");
+  asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(u + 3), "r"(v.w) : "memory");
+#else
+  asm volatile("st.volatile.global.u32 [%0], %1;" ::"l"(u + 0), "r"(v.x) : "memory");
+  asm volatile("st.volatile.global.u32 [%0], %1;" ::"l"(u + 1), "r"(v.y) : "memory");
+  asm volatile("st.volatile.global.u32 [%0], %1;" ::"l"(u + 2), "r"(v.z) : "memory");
+  __threadfence_system();
+  asm volatile("st.volatile.global.u32 [%0], %1;" ::"l"(u + 3), "r"(v.w) : "memory");
+#endif
+}
+
+template <bool USE_F16, int N_PEERS>
+static __global__ void __launch_bounds__(128) k_fitq_direct_push_ll16_epilogue(
+    const float* __restrict__ d_proj,
+    int D, int C,
+    uint4* peer0, uint4* peer1, uint4* peer2,
+    const uint32_t* __restrict__ d_epoch_ptr,
+    int sync_id) {
+  constexpr int kPktsPerBlk = USE_F16 ? 22 : 43;
+  const int m = static_cast<int>(blockIdx.y);
+  const int cta_id = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int nb = D >> 7;
+  const int b0 = (cta_id * nb) / C;
+  const int b1 = ((cta_id + 1) * nb) / C;
+  const int n_blk = b1 - b0;
+  if (n_blk <= 0) return;
+
+  const int col0 = b0 << 7;
+  const uint32_t seq = (((*d_epoch_ptr) & 0x3FFFFFu) << 10) | static_cast<uint32_t>((sync_id + 1) & 0x3FF);
+  const size_t pkt_base = (static_cast<size_t>(m) * static_cast<size_t>(nb) + static_cast<size_t>(b0)) * kPktsPerBlk;
+  const float* src = d_proj + static_cast<size_t>(m) * D + col0;
+  uint4* peers[3] = {peer0, peer1, peer2};
+  const int n_pkts = n_blk * kPktsPerBlk;
+
+  if constexpr (USE_F16) {
+    for (int p = tid; p < n_pkts; p += 128) {
+      const int bl_loc = p / kPktsPerBlk;
+      const int p_blk = p - bl_loc * kPktsPerBlk;
+      const int loc = p_blk * 6;
+      const float* sb = src + (bl_loc << 7);
+      auto sat = [](float v) { return fminf(fmaxf(v, -65504.0f), 65504.0f); };
+      const __half2 h01 = __floats2half2_rn(sat(sb[loc]), sat((loc + 1 < 128) ? sb[loc + 1] : 0.0f));
+      const __half2 h23 = __floats2half2_rn(sat((loc + 2 < 128) ? sb[loc + 2] : 0.0f),
+                                            sat((loc + 3 < 128) ? sb[loc + 3] : 0.0f));
+      const __half2 h45 = __floats2half2_rn(sat((loc + 4 < 128) ? sb[loc + 4] : 0.0f),
+                                            sat((loc + 5 < 128) ? sb[loc + 5] : 0.0f));
+      const uint4 pkt = make_uint4(*reinterpret_cast<const uint32_t*>(&h01),
+                                   *reinterpret_cast<const uint32_t*>(&h23),
+                                   *reinterpret_cast<const uint32_t*>(&h45), seq);
+#pragma unroll
+      for (int k = 0; k < N_PEERS; ++k) {
+        fitq_ll16_st_rel(peers[k] + pkt_base + p, pkt);
+      }
+    }
+  } else {
+    for (int p = tid; p < n_pkts; p += 128) {
+      const int bl_loc = p / kPktsPerBlk;
+      const int p_blk = p - bl_loc * kPktsPerBlk;
+      const int loc = p_blk * 3;
+      const float* sb = src + (bl_loc << 7);
+      const uint4 pkt = make_uint4(__float_as_uint(sb[loc]),
+                                   __float_as_uint((loc + 1 < 128) ? sb[loc + 1] : 0.0f),
+                                   __float_as_uint((loc + 2 < 128) ? sb[loc + 2] : 0.0f), seq);
+#pragma unroll
+      for (int k = 0; k < N_PEERS; ++k) {
+        fitq_ll16_st_rel(peers[k] + pkt_base + p, pkt);
+      }
+    }
+  }
+}
+
+inline void launch_fitq_direct_push_ll16_epilogue(
+    cudaStream_t stream, bool use_f16, int world,
+    const float* d_proj, int M, int D, int cta_per_row,
+    uint4* peer0, uint4* peer1, uint4* peer2,
+    const uint32_t* d_epoch_ptr, int sync_id) {
+  if (M <= 0 || D <= 0 || world < 2 || world > 4) return;
+  const int C = (cta_per_row < 1) ? 1 : ((cta_per_row > 16) ? 16 : cta_per_row);
+  const dim3 grid(static_cast<unsigned>(C), static_cast<unsigned>(M));
+  if (world == 2) {
+    if (use_f16) k_fitq_direct_push_ll16_epilogue<true, 1><<<grid, 128, 0, stream>>>(d_proj, D, C, peer0, peer1, peer2, d_epoch_ptr, sync_id);
+    else k_fitq_direct_push_ll16_epilogue<false, 1><<<grid, 128, 0, stream>>>(d_proj, D, C, peer0, peer1, peer2, d_epoch_ptr, sync_id);
+  } else if (world == 3) {
+    if (use_f16) k_fitq_direct_push_ll16_epilogue<true, 2><<<grid, 128, 0, stream>>>(d_proj, D, C, peer0, peer1, peer2, d_epoch_ptr, sync_id);
+    else k_fitq_direct_push_ll16_epilogue<false, 2><<<grid, 128, 0, stream>>>(d_proj, D, C, peer0, peer1, peer2, d_epoch_ptr, sync_id);
+  } else {
+    if (use_f16) k_fitq_direct_push_ll16_epilogue<true, 3><<<grid, 128, 0, stream>>>(d_proj, D, C, peer0, peer1, peer2, d_epoch_ptr, sync_id);
+    else k_fitq_direct_push_ll16_epilogue<false, 3><<<grid, 128, 0, stream>>>(d_proj, D, C, peer0, peer1, peer2, d_epoch_ptr, sync_id);
+  }
 }
 
 }  // namespace axd::kern::gpu

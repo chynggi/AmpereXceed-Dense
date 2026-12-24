@@ -12,7 +12,7 @@
 
 #include <cstdint>
 
-namespace vx::mistral5::fitq1 {
+namespace vx::dense_fitq1 {
 
 // Matches vx::fitq::CodeType enum values (1..7) without requiring host-only fitq_file.h in CUDA headers.
 enum CodeId : uint8_t {
@@ -271,4 +271,4 @@ void launch_m5_fitq1_moe_down(int ng_max, int cells_max, int K, int M,
 // Synthetic Ampere GPU verification for all FITQ 1.0 kernels (returns 0 on pass).
 int run_fitq1_synthetic_kcheck(int dev);
 
-}  // namespace vx::mistral5::fitq1
+}  // namespace vx::dense_fitq1

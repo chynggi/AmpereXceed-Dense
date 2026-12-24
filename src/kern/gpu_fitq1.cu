@@ -32,7 +32,7 @@
 #define VX_CK_ALLOC(call) VX_CK(call)
 #endif
 
-namespace vx::mistral5::fitq1 {
+namespace vx::dense_fitq1 {
 namespace {
 
 __device__ constexpr uint32_t kSyAvK[4] = {0x229C08B7u, 0x1721C301u, 0x1CBE79B1u, 0xEF93FDEDu};
@@ -787,35 +787,35 @@ template <int CODE>
 struct Fitq1S4Traits;
 
 template <> struct Fitq1S4Traits<kCodeT2> {
-  static constexpr float kStep = 16.0f;
-  static constexpr bool kHasBiasRem = true;
-  static constexpr float kBiasOverStep = (135.5f - static_cast<float>(CodeTraits<kCodeT2>::c256) / 256.0f) / 16.0f;
+  [[maybe_unused]] static constexpr float kStep = 16.0f;
+  [[maybe_unused]] static constexpr bool kHasBiasRem = true;
+  [[maybe_unused]] static constexpr float kBiasOverStep = (135.5f - static_cast<float>(CodeTraits<kCodeT2>::c256) / 256.0f) / 16.0f;
 };
 template <> struct Fitq1S4Traits<kCodeT2P5> {
-  static constexpr float kStep = 16.0f;
-  static constexpr bool kHasBiasRem = true;
-  static constexpr float kBiasOverStep = (135.5f - static_cast<float>(CodeTraits<kCodeT2P5>::c256) / 256.0f) / 16.0f;
+  [[maybe_unused]] static constexpr float kStep = 16.0f;
+  [[maybe_unused]] static constexpr bool kHasBiasRem = true;
+  [[maybe_unused]] static constexpr float kBiasOverStep = (135.5f - static_cast<float>(CodeTraits<kCodeT2P5>::c256) / 256.0f) / 16.0f;
 };
 template <> struct Fitq1S4Traits<kCodeT3> {
-  static constexpr float kStep = 16.0f;
-  static constexpr bool kHasBiasRem = true;
-  static constexpr float kBiasOverStep = (135.5f - static_cast<float>(CodeTraits<kCodeT3>::c256) / 256.0f) / 16.0f;
+  [[maybe_unused]] static constexpr float kStep = 16.0f;
+  [[maybe_unused]] static constexpr bool kHasBiasRem = true;
+  [[maybe_unused]] static constexpr float kBiasOverStep = (135.5f - static_cast<float>(CodeTraits<kCodeT3>::c256) / 256.0f) / 16.0f;
 };
 template <> struct Fitq1S4Traits<kCodeT3P5> {
-  static constexpr float kStep = 3.0f;
-  static constexpr bool kHasBiasRem = false;
+  [[maybe_unused]] static constexpr float kStep = 3.0f;
+  [[maybe_unused]] static constexpr bool kHasBiasRem = false;
 };
 template <> struct Fitq1S4Traits<kCodeT4> {
-  static constexpr float kStep = 4.0f;
-  static constexpr bool kHasBiasRem = false;
+  [[maybe_unused]] static constexpr float kStep = 4.0f;
+  [[maybe_unused]] static constexpr bool kHasBiasRem = false;
 };
 template <> struct Fitq1S4Traits<kCodeT5> {
-  static constexpr float kStep = 16.0f;
-  static constexpr bool kHasBiasRem = false;
+  [[maybe_unused]] static constexpr float kStep = 16.0f;
+  [[maybe_unused]] static constexpr bool kHasBiasRem = false;
 };
 template <> struct Fitq1S4Traits<kCodeT6> {
-  static constexpr float kStep = 16.0f;
-  static constexpr bool kHasBiasRem = false;
+  [[maybe_unused]] static constexpr float kStep = 16.0f;
+  [[maybe_unused]] static constexpr bool kHasBiasRem = false;
 };
 
 __device__ __forceinline__ uint32_t fitq1_pack8_i8_to_s4(uint32_t w0, uint32_t w1, float inv, int32_t& sum_acc) {
@@ -4734,7 +4734,7 @@ __global__ void __launch_bounds__(256, 4) m5_fitq1_plain8_imma_tiled_kernel(
 
 // 2-stage cp.async.cg.16B + ldmatrix + L2-swizzled 128x128x64 Ampere INT8 Tensor Core GEMM for Plain8 prefill.
 // 32/32 bank-conflict-free swizzle (k16 ^ ((row >> 1) & 3)), 32 MMAs per K=64 stage, 100% DMA-compute overlap!
-__device__ __forceinline__ void fitq1_cp_async_cg_16(void* smem_ptr, const void* gmem_ptr, int src_bytes) {
+[[maybe_unused]] __device__ __forceinline__ void fitq1_cp_async_cg_16(void* smem_ptr, const void* gmem_ptr, int src_bytes) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(saddr), "l"(gmem_ptr), "r"(src_bytes));
@@ -4744,7 +4744,7 @@ __device__ __forceinline__ void fitq1_cp_async_cg_16(void* smem_ptr, const void*
 #endif
 }
 
-__device__ __forceinline__ void fitq1_cp_async_ca_16(void* smem_ptr, const void* gmem_ptr, int src_bytes) {
+[[maybe_unused]] __device__ __forceinline__ void fitq1_cp_async_ca_16(void* smem_ptr, const void* gmem_ptr, int src_bytes) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
   asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n" :: "r"(saddr), "l"(gmem_ptr), "r"(src_bytes));
@@ -4754,7 +4754,7 @@ __device__ __forceinline__ void fitq1_cp_async_ca_16(void* smem_ptr, const void*
 #endif
 }
 
-__device__ __forceinline__ void fitq1_ldmatrix_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3,
+[[maybe_unused]] __device__ __forceinline__ void fitq1_ldmatrix_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3,
                                                   const void* smem_ptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
@@ -4765,7 +4765,7 @@ __device__ __forceinline__ void fitq1_ldmatrix_x4(uint32_t& r0, uint32_t& r1, ui
 #endif
 }
 
-__device__ __forceinline__ void fitq1_ldmatrix_x2(uint32_t& r0, uint32_t& r1, const void* smem_ptr) {
+[[maybe_unused]] __device__ __forceinline__ void fitq1_ldmatrix_x2(uint32_t& r0, uint32_t& r1, const void* smem_ptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
   asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n" : "=r"(r0), "=r"(r1) : "r"(saddr));
@@ -9506,7 +9506,6 @@ void launch_m5_fitq1_packed_linear(uint8_t code, const uint32_t* streams, const 
                                    bool allow_imma4) {
   if (R <= 0 || M <= 0 || K <= 0) return;
   const bool need_rot_out = (rot_out > 1);
-  const int sms = fitq1_device_sm_count();
   const bool use_imma = !exact_mode && !det_mode && (R >= 2) && ((K & 31) == 0);
   const bool align16_x = (reinterpret_cast<uintptr_t>(x_i8) & 15u) == 0u;
   const bool align16_w = (reinterpret_cast<uintptr_t>(streams) & 15u) == 0u;
@@ -10409,7 +10408,7 @@ int run_fitq1_synthetic_kcheck(int dev) {
     };
     std::vector<DevExpBuf> eb(static_cast<size_t>(ne));
     std::vector<Fitq1ExpertDesc> g_up(static_cast<size_t>(ne)), g_dn(static_cast<size_t>(ne));
-    std::vector<fitq1_cpu::HostExpertDesc> c_exp(static_cast<size_t>(ne));
+    std::vector<dense_fitq1_cpu::HostExpertDesc> c_exp(static_cast<size_t>(ne));
     for (int e = 0; e < ne; ++e) {
       const auto* us = vx::fitq::code_spec(static_cast<vx::fitq::CodeType>(ucodes[e]));
       const auto* ds = vx::fitq::code_spec(static_cast<vx::fitq::CodeType>(dcodes[e]));
@@ -10518,7 +10517,7 @@ int run_fitq1_synthetic_kcheck(int dev) {
       VX_CK(cudaMemcpy(h_gpu.data(), d_zout, h_gpu.size() * 4, cudaMemcpyDeviceToHost));
 
       std::vector<float> h_cpu(static_cast<size_t>(rt * D_m), 0.0f);
-      fitq1_cpu::BatchJob cj{};
+      dense_fitq1_cpu::BatchJob cj{};
       cj.experts = c_exp.data();
       cj.n_experts = ne;
       cj.starts = st_v.data();
@@ -10533,8 +10532,8 @@ int run_fitq1_synthetic_kcheck(int dev) {
       cj.exp_ff = F_m;
       cj.clamp_c = clamp_m;
       cj.z_out = h_cpu.data();
-      const auto isa = fitq1_cpu::select_cpu_isa();
-      fitq1_cpu::run_batch_sync(cj, isa, 4);
+      const auto isa = dense_fitq1_cpu::select_cpu_isa();
+      dense_fitq1_cpu::run_batch_sync(cj, isa, 4);
 
       double max_gc = 0.0;
       for (size_t i = 0; i < h_gpu.size(); ++i) {
@@ -10554,7 +10553,7 @@ int run_fitq1_synthetic_kcheck(int dev) {
       std::vector<float> h_ccell(static_cast<size_t>(nc * D_m), 0.0f);
       cj.z_out = nullptr;
       cj.cell_out = h_ccell.data();
-      fitq1_cpu::run_batch_sync(cj, isa, 4);
+      dense_fitq1_cpu::run_batch_sync(cj, isa, 4);
       size_t cell_bdiff = 0;
       for (size_t i = 0; i < h_gcell.size(); ++i) {
         uint32_t ba = 0, bb = 0;
@@ -10619,7 +10618,7 @@ int run_fitq1_synthetic_kcheck(int dev) {
           }
 
           if (!c_les.empty()) {
-            std::vector<fitq1_cpu::HostExpertDesc> sc_ex;
+            std::vector<dense_fitq1_cpu::HostExpertDesc> sc_ex;
             std::vector<int32_t> sc_st{0}, sc_cr;
             std::vector<float> sc_cw;
             const int c_off = off;
@@ -10636,7 +10635,7 @@ int run_fitq1_synthetic_kcheck(int dev) {
               sc_st.push_back(static_cast<int32_t>(sc_cr.size()));
             }
             std::vector<float> h_scell(sc_cr.size() * static_cast<size_t>(D_m), 0.0f);
-            fitq1_cpu::BatchJob scj = cj;
+            dense_fitq1_cpu::BatchJob scj = cj;
             scj.experts = sc_ex.data();
             scj.n_experts = static_cast<int>(sc_ex.size());
             scj.starts = sc_st.data();
@@ -10645,7 +10644,7 @@ int run_fitq1_synthetic_kcheck(int dev) {
             scj.n_cells = static_cast<int>(sc_cr.size());
             scj.z_out = nullptr;
             scj.cell_out = h_scell.data();
-            fitq1_cpu::run_batch_sync(scj, isa, 4);
+            dense_fitq1_cpu::run_batch_sync(scj, isa, 4);
             VX_CK(cudaMemcpy(d_gcell + static_cast<size_t>(c_off) * D_m, h_scell.data(),
                              h_scell.size() * sizeof(float), cudaMemcpyHostToDevice));
           }
@@ -10680,7 +10679,7 @@ int run_fitq1_synthetic_kcheck(int dev) {
       const bool ok_gc = (max_gc < 2e-3) && (cell_bdiff == 0) && (split_bdiff == 0);
       if (!ok_gc) ++fails;
       std::printf("  fitq1 GPU-vs-CPU(%s) MoE R=%3d: max_diff=%.3e cell_bit_diffs=%zu split0_bit_diffs=%zu [%s]\n",
-                  fitq1_cpu::cpu_isa_name(isa), rt, max_gc, cell_bdiff, split_bdiff, ok_gc ? "PASS" : "FAIL");
+                  dense_fitq1_cpu::cpu_isa_name(isa), rt, max_gc, cell_bdiff, split_bdiff, ok_gc ? "PASS" : "FAIL");
     }
 
     cudaFree(d_xm); cudaFree(d_xrotm); cudaFree(d_xi8m); cudaFree(d_xsm); cudaFree(d_xsumm);
@@ -11501,4 +11500,4 @@ int run_fitq1_synthetic_kcheck(int dev) {
   return fails;
 }
 
-}  // namespace vx::mistral5::fitq1
+}  // namespace vx::dense_fitq1

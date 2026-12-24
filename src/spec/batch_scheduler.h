@@ -28,7 +28,9 @@
 #include <vector>
 
 #include "engine/hybrid_engine.h"
+#include "spec/batch_cohort_policy.h"
 #include "spec/dflash_drafter.h"
+#include "spec/dflash_policy.h"
 #include "spec/json_grammar.h"
 #include "spec/speculative.h"
 
@@ -179,6 +181,11 @@ class ContinuousBatchScheduler {
   // Live observability snapshots for `GET /slots` and `GET /metrics`.
   std::vector<SlotSnapshot> snapshot_slots() const;
   SchedulerMetrics snapshot_metrics() const;
+  const std::vector<int>& vram_graph_buckets() const noexcept { return vram_graph_buckets_; }
+
+  // Fatal worker error propagation so `/health` immediately reports 503 after an unrecoverable worker crash.
+  bool has_fatal_error() const;
+  std::string fatal_error() const;
 
   // Stops the worker thread cleanly (called automatically by destructor).
   void stop();
@@ -249,6 +256,9 @@ class ContinuousBatchScheduler {
   int prefill_chunk_size_ = engine::kPrefillChunkSize;
   int max_slots_ = 1;
   bool use_dflash_batched_ = false;
+  dflash2::AdaptiveDraftKController adaptive_k_{};
+  bool mixed_k_cohorts_enabled_ = true;
+  std::vector<int> vram_graph_buckets_;
 
   // Worker-owned per-slot state & persistent prefix history
   std::vector<ActiveSlot> slots_;
@@ -277,6 +287,11 @@ class ContinuousBatchScheduler {
   std::deque<PendingEmbedding> pending_embeddings_;
   uint64_t next_req_id_ = 1;
   bool stop_ = false;
+  std::atomic<bool> fatal_failed_{false};
+  std::string fatal_error_msg_;
+  std::shared_ptr<BatchJobHandle> active_fast_handle_;
+  std::shared_ptr<EmbeddingJobHandle> active_emb_handle_;
+  std::mutex join_mu_;
 
   // Snapshot telemetry protected by snap_mu_
   mutable std::mutex snap_mu_;

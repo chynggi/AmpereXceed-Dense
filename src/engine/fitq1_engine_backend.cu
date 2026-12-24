@@ -19,6 +19,7 @@
 
 #include "core/error.h"
 #include "fitq/fitq_dense_model.h"
+#include "gpu/device_ctx.cuh"
 #include "kern/cpu_fitq1_avx2.h"
 #include "kern/cpu_fitq_avx2.h"
 #include "kern/gpu_dense_ops.cuh"
@@ -830,8 +831,8 @@ class Fitq1EngineBackend final : public EngineBackend {
     }
     if (any_cpu_slice) {
       const int req_t = (cfg_.cpu_threads > 0) ? cfg_.cpu_threads : 0;
-      cpu_pool_ = std::make_unique<vx::mistral5::fitq1_cpu::Fitq1DenseFfnCpuPool>(
-          req_t, plan_.hw.active_numa_nodes, vx::mistral5::fitq1_cpu::select_cpu_isa());
+      cpu_pool_ = std::make_unique<vx::dense_fitq1_cpu::Fitq1DenseFfnCpuPool>(
+          req_t, plan_.hw.active_numa_nodes, vx::dense_fitq1_cpu::select_cpu_isa());
     }
 
     if (stage_.is_last) {
@@ -961,7 +962,7 @@ class Fitq1EngineBackend final : public EngineBackend {
     }();
     uint64_t unpack_u8_budget = 0;
     if (!disable_unpack_u8 && !cfg_.exact_fp32_fitq && cpu_pool_ &&
-        cpu_pool_->isa() == vx::mistral5::fitq1_cpu::CpuIsa::Avx2) {
+        cpu_pool_->isa() == vx::dense_fitq1_cpu::CpuIsa::Avx2) {
       const auto hm = vx::platform::memory_info();
       uint64_t avail_ram = (hm.available > 0) ? hm.available : plan_.hw.host_ram_avail_bytes;
       if (hm.commit_limit > 0) avail_ram = std::min(avail_ram, hm.commit_avail);
@@ -1011,6 +1012,7 @@ class Fitq1EngineBackend final : public EngineBackend {
           std::vector<float> inv_l;
           model::compute_rope_inv_freq(ls, ls.rope_llama3_orig_ctx + 1, inv_l, rt.rope_mscale_long);
           rt.d_rope_inv_freq_long = upload_fp32_vec(inv_l);
+          has_long_rope_ = true;
         } else {
           rt.rope_mscale_long = rt.rope_mscale_short;
         }
@@ -1234,15 +1236,15 @@ class Fitq1EngineBackend final : public EngineBackend {
             rt.off_u8_gate = 0;
             rt.off_u8_up = u8_mat_bytes;
             rt.off_u8_dn = u8_mat_bytes * 2u;
-            vx::mistral5::fitq1_cpu::unpack_packed_to_u8_mt(
+            vx::dense_fitq1_cpu::unpack_packed_to_u8_mt(
                 rt.gate_code, reinterpret_cast<const uint32_t*>(rt.h_cpu_slab + rt.cpu_lo.off_gate_streams),
                 rt.n_cpu, spec_.n_embd, rt.h_cpu_u8_slab + rt.off_u8_gate,
                 cpu_pool_->isa(), unpack_threads);
-            vx::mistral5::fitq1_cpu::unpack_packed_to_u8_mt(
+            vx::dense_fitq1_cpu::unpack_packed_to_u8_mt(
                 rt.up_code, reinterpret_cast<const uint32_t*>(rt.h_cpu_slab + rt.cpu_lo.off_up_streams),
                 rt.n_cpu, spec_.n_embd, rt.h_cpu_u8_slab + rt.off_u8_up,
                 cpu_pool_->isa(), unpack_threads);
-            vx::mistral5::fitq1_cpu::unpack_packed_to_u8_mt(
+            vx::dense_fitq1_cpu::unpack_packed_to_u8_mt(
                 rt.dn_code, reinterpret_cast<const uint32_t*>(rt.h_cpu_slab + rt.cpu_lo.off_dn_streams),
                 spec_.n_embd, rt.n_cpu, rt.h_cpu_u8_slab + rt.off_u8_dn,
                 cpu_pool_->isa(), unpack_threads);
@@ -1388,7 +1390,7 @@ class Fitq1EngineBackend final : public EngineBackend {
     AXD_F1_CK(cudaMalloc(&d_act_i8_, mb * max_k_dim * sizeof(int8_t)));
     AXD_F1_CK(cudaMalloc(&d_act_scale_, mb * sizeof(float)));
     AXD_F1_CK(cudaMalloc(&d_act_sum_, mb * sizeof(int32_t)));
-    vx::mistral5::fitq1::prealloc_m5_fitq1_imma4_scratch(
+    vx::dense_fitq1::prealloc_m5_fitq1_imma4_scratch(
         max_batch_, max_k_dim, compute_stream_,
         /*alloc_imma4=*/(cfg_.allow_imma && !cfg_.exact_fp32_fitq), /*large_splitk=*/true);
     AXD_F1_CK(cudaMalloc(&d_ffn_in_i8_, mb * spec_.n_embd * sizeof(int8_t)));
@@ -1470,24 +1472,24 @@ class Fitq1EngineBackend final : public EngineBackend {
     AXD_F1_CK(cudaMallocHost(&h_slots_glob_pin_, slot_buf_cap * sizeof(int32_t)));
     AXD_F1_CK(cudaMallocHost(&h_tree_mask_pin_, bcap * sizeof(uint32_t)));
     AXD_F1_CK(cudaMallocHost(&h_step_meta_pin_, sizeof(Fitq1StepMeta)));
-    if (max_slots_ > 1 || !stage_.is_first || !stage_.is_last) {
-      AXD_F1_CK(cudaMalloc(&d_batch_seqs_swa_, static_cast<size_t>(kMaxBatchSlots) * sizeof(kern::gpu::BatchSeqDesc)));
-      AXD_F1_CK(cudaMalloc(&d_batch_seqs_glob_, static_cast<size_t>(kMaxBatchSlots) * sizeof(kern::gpu::BatchSeqDesc)));
-      AXD_F1_CK(cudaMalloc(&d_tok_seq_id_, bcap * sizeof(int32_t)));
-      AXD_F1_CK(cudaMalloc(&d_batch_commit_src_swa_, bcap * sizeof(int32_t)));
-      AXD_F1_CK(cudaMalloc(&d_batch_commit_dst_swa_, bcap * sizeof(int32_t)));
-      AXD_F1_CK(cudaMalloc(&d_batch_commit_src_glob_, bcap * sizeof(int32_t)));
-      AXD_F1_CK(cudaMalloc(&d_batch_commit_dst_glob_, bcap * sizeof(int32_t)));
-      AXD_F1_CK(cudaMalloc(&d_gather_rows_, static_cast<size_t>(kMaxBatchSlots) * sizeof(int32_t)));
-      AXD_F1_CK(cudaMallocHost(&h_batch_seqs_swa_pin_, static_cast<size_t>(kMaxBatchSlots) * sizeof(kern::gpu::BatchSeqDesc)));
-      AXD_F1_CK(cudaMallocHost(&h_batch_seqs_glob_pin_, static_cast<size_t>(kMaxBatchSlots) * sizeof(kern::gpu::BatchSeqDesc)));
-      AXD_F1_CK(cudaMallocHost(&h_tok_seq_id_pin_, bcap * sizeof(int32_t)));
-      AXD_F1_CK(cudaMallocHost(&h_batch_commit_src_swa_pin_, bcap * sizeof(int32_t)));
-      AXD_F1_CK(cudaMallocHost(&h_batch_commit_dst_swa_pin_, bcap * sizeof(int32_t)));
-      AXD_F1_CK(cudaMallocHost(&h_batch_commit_src_glob_pin_, bcap * sizeof(int32_t)));
-      AXD_F1_CK(cudaMallocHost(&h_batch_commit_dst_glob_pin_, bcap * sizeof(int32_t)));
-      AXD_F1_CK(cudaMallocHost(&h_gather_rows_pin_, static_cast<size_t>(kMaxBatchSlots) * sizeof(int32_t)));
-    }
+    // Always allocate lightweight batch-descriptor buffers so PipelineEngineBackend::decode_one /
+    // evaluate_tree and single-slot evaluate_batch work safely even when max_slots_ == 1.
+    AXD_F1_CK(cudaMalloc(&d_batch_seqs_swa_, static_cast<size_t>(kMaxBatchSlots) * sizeof(kern::gpu::BatchSeqDesc)));
+    AXD_F1_CK(cudaMalloc(&d_batch_seqs_glob_, static_cast<size_t>(kMaxBatchSlots) * sizeof(kern::gpu::BatchSeqDesc)));
+    AXD_F1_CK(cudaMalloc(&d_tok_seq_id_, bcap * sizeof(int32_t)));
+    AXD_F1_CK(cudaMalloc(&d_batch_commit_src_swa_, bcap * sizeof(int32_t)));
+    AXD_F1_CK(cudaMalloc(&d_batch_commit_dst_swa_, bcap * sizeof(int32_t)));
+    AXD_F1_CK(cudaMalloc(&d_batch_commit_src_glob_, bcap * sizeof(int32_t)));
+    AXD_F1_CK(cudaMalloc(&d_batch_commit_dst_glob_, bcap * sizeof(int32_t)));
+    AXD_F1_CK(cudaMalloc(&d_gather_rows_, static_cast<size_t>(kMaxBatchSlots) * sizeof(int32_t)));
+    AXD_F1_CK(cudaMallocHost(&h_batch_seqs_swa_pin_, static_cast<size_t>(kMaxBatchSlots) * sizeof(kern::gpu::BatchSeqDesc)));
+    AXD_F1_CK(cudaMallocHost(&h_batch_seqs_glob_pin_, static_cast<size_t>(kMaxBatchSlots) * sizeof(kern::gpu::BatchSeqDesc)));
+    AXD_F1_CK(cudaMallocHost(&h_tok_seq_id_pin_, bcap * sizeof(int32_t)));
+    AXD_F1_CK(cudaMallocHost(&h_batch_commit_src_swa_pin_, bcap * sizeof(int32_t)));
+    AXD_F1_CK(cudaMallocHost(&h_batch_commit_dst_swa_pin_, bcap * sizeof(int32_t)));
+    AXD_F1_CK(cudaMallocHost(&h_batch_commit_src_glob_pin_, bcap * sizeof(int32_t)));
+    AXD_F1_CK(cudaMallocHost(&h_batch_commit_dst_glob_pin_, bcap * sizeof(int32_t)));
+    AXD_F1_CK(cudaMallocHost(&h_gather_rows_pin_, static_cast<size_t>(kMaxBatchSlots) * sizeof(int32_t)));
 
     if (const char* cg = std::getenv("VXD_DISABLE_CUDA_GRAPH"); cg && cg[0] == '1') {
       cuda_graph_disabled_ = true;
@@ -1653,7 +1655,7 @@ class Fitq1EngineBackend final : public EngineBackend {
     cev(pf_ev0_);
     cev(pf_ev1_);
     if (compute_stream_) {
-      vx::mistral5::fitq1::release_m5_fitq1_scratch(compute_stream_);
+      vx::dense_fitq1::release_m5_fitq1_scratch(compute_stream_);
     }
     cst(compute_stream_);
     cst(dma_stream_);
@@ -1677,7 +1679,9 @@ class Fitq1EngineBackend final : public EngineBackend {
   int max_slots() const override { return max_slots_; }
   int max_logit_rows() const override { return logit_row_cap_; }
   int max_batch_tokens() const override { return max_batch_; }
-  bool supports_batched_prefill() const override { return max_slots_ > 1; }
+  bool supports_batched_prefill() const override {
+    return max_slots_ > 1 && stage_.is_first && stage_.is_last && !kv_fp4_ && !has_long_rope_;
+  }
 
   void reset_slot_kv(int slot_id) override {
     validate_slot(slot_id);
@@ -1936,6 +1940,7 @@ class Fitq1EngineBackend final : public EngineBackend {
 
   SharedHeadView shared_output_head() const override {
     SharedHeadView v;
+    v.device = cfg_.device;
     v.d_weight = head_.is_plain8 ? head_.d_u8 : reinterpret_cast<const uint8_t*>(head_.d_streams);
     v.n_vocab = spec_.n_vocab;
     v.n_embd = spec_.n_embd;
@@ -2118,7 +2123,7 @@ class Fitq1EngineBackend final : public EngineBackend {
                                 chunk_start_pos + sub, n_sub);
         }
       }
-      if (is_last) {
+      if (is_last && stage_.is_last) {
         AXD_F1_CK(cudaMemcpyAsync(&next_tok, d_argmax_, sizeof(int32_t),
                                   cudaMemcpyDeviceToHost, compute_stream_));
         if (last_logits_out) {
@@ -2140,17 +2145,6 @@ class Fitq1EngineBackend final : public EngineBackend {
                     int32_t* argmax_out,
                     bool keep_device_logits) override {
     if (slices.empty()) return 0;
-    if (slices.size() == 1 || max_slots_ <= 1) {
-      int n_fin = 0;
-      for (size_t i = 0; i < slices.size(); ++i) {
-        const auto& sl = slices[i];
-        const int32_t tok = prefill_slot(sl.slot_id, sl.tokens, nullptr, {},
-                                         keep_device_logits && sl.compute_logits);
-        if (argmax_out) argmax_out[i] = sl.compute_logits ? tok : 0;
-        if (sl.compute_logits) ++n_fin;
-      }
-      return n_fin;
-    }
 
     AXD_F1_CK(cudaSetDevice(cfg_.device));
     const int n_seqs = static_cast<int>(slices.size());
@@ -2182,11 +2176,50 @@ class Fitq1EngineBackend final : public EngineBackend {
       max_prefix_len = std::max(max_prefix_len, cur_seq);
       if (sl.compute_logits) ++n_finished;
     }
-    if (total_m > max_batch_) {
-      vx::fail("Fitq1EngineBackend::prefill_batch: total tokens {} exceeds max_batch {}", total_m, max_batch_);
-    }
     if (stage_.is_last && keep_device_logits && n_finished > logit_row_cap_) {
       vx::fail("Fitq1EngineBackend::prefill_batch: n_finished {} > logit_row_cap {}", n_finished, logit_row_cap_);
+    }
+
+    if (slices.size() == 1 || !supports_batched_prefill()) {
+      if (argmax_out) {
+        for (int s = 0; s < n_seqs; ++s) argmax_out[s] = 0;
+      }
+      if (!keep_device_logits || n_finished == 0 || !stage_.is_last) {
+        for (int s = 0; s < n_seqs; ++s) {
+          const auto& sl = slices[static_cast<size_t>(s)];
+          const int32_t tok = prefill_slot(sl.slot_id, sl.tokens, nullptr, {}, false);
+          if (argmax_out && sl.compute_logits) argmax_out[s] = tok;
+        }
+        return n_finished;
+      }
+      std::vector<int> fin_indices;
+      fin_indices.reserve(static_cast<size_t>(n_finished));
+      for (int s = 0; s < n_seqs; ++s) {
+        if (slices[static_cast<size_t>(s)].compute_logits) {
+          fin_indices.push_back(s);
+        } else {
+          (void)prefill_slot(slices[static_cast<size_t>(s)].slot_id,
+                             slices[static_cast<size_t>(s)].tokens, nullptr, {}, false);
+        }
+      }
+      const size_t row_bytes = static_cast<size_t>(spec_.n_vocab) * sizeof(float);
+      for (int k = n_finished - 1; k >= 0; --k) {
+        const int s = fin_indices[static_cast<size_t>(k)];
+        const auto& sl = slices[static_cast<size_t>(s)];
+        const int32_t tok = prefill_slot(sl.slot_id, sl.tokens, nullptr, {}, true);
+        if (argmax_out) argmax_out[s] = tok;
+        if (k > 0) {
+          AXD_F1_CK(cudaMemcpyAsync(
+              d_logits_ + static_cast<size_t>(k) * static_cast<size_t>(spec_.n_vocab),
+              d_logits_, row_bytes, cudaMemcpyDeviceToDevice, compute_stream_));
+          AXD_F1_CK(cudaStreamSynchronize(compute_stream_));
+        }
+      }
+      return n_finished;
+    }
+
+    if (total_m > max_batch_) {
+      vx::fail("Fitq1EngineBackend::prefill_batch: total tokens {} exceeds max_batch {}", total_m, max_batch_);
     }
 
     const auto t0 = std::chrono::steady_clock::now();
@@ -2705,6 +2738,32 @@ class Fitq1EngineBackend final : public EngineBackend {
     return out_tok;
   }
 
+  bool supports_gpu_dense_residual(int draft_device) const override {
+    return stage_.is_last && (cfg_.device == draft_device);
+  }
+
+  int32_t sample_gpu_dense_residual_row(int row, const float* d_draft_row,
+                                        float draft_mult, float draft_softcap,
+                                        float draft_row_max, double draft_row_Z,
+                                        float temperature, float min_p,
+                                        float target_row_max, double target_row_Z,
+                                        double u_rand,
+                                        const uint64_t* row_mask, int mask_words) override {
+    AXD_F1_CK(cudaSetDevice(cfg_.device));
+    if (row < 0 || row >= logit_row_cap_) {
+      vx::fail("Fitq1EngineBackend::sample_gpu_dense_residual_row: invalid row={} (cap={})", row, logit_row_cap_);
+    }
+    const float eff_mult = last_logits_scaled_ ? 1.0f : spec_.output_multiplier;
+    const float eff_cap = last_logits_scaled_ ? 0.0f : spec_.final_logit_softcap;
+    int32_t out_tok = 0;
+    AXD_F1_CK(kern::gpu::gpu_sample_dense_residual_row(
+        compute_stream_, gpu_sampler_, d_logits_, row, spec_.n_vocab,
+        eff_mult, eff_cap, d_draft_row, draft_mult, draft_softcap,
+        temperature, min_p, target_row_max, target_row_Z, draft_row_max, draft_row_Z,
+        u_rand, out_tok, row_mask, mask_words));
+    return out_tok;
+  }
+
   void commit_tree_path(std::span<const int32_t> accepted_nodes) override {
     if (accepted_nodes.empty()) return;
     if (use_paged_kv_) {
@@ -2979,7 +3038,7 @@ class Fitq1EngineBackend final : public EngineBackend {
 
   void commit_batch_paths(std::span<const BatchSlotCommit> commits) override {
     if (commits.empty()) return;
-    if (stage_.is_first && stage_.is_last && max_slots_ == 1 && commits.size() == 1 && commits[0].slot_id == 0) {
+    if (stage_.is_first && stage_.is_last && max_slots_ == 1 && commits.size() == 1 && commits[0].slot_id == 0 && last_batch_recs_.empty()) {
       commit_tree_path(commits[0].accepted_nodes);
       return;
     }
@@ -3096,6 +3155,7 @@ class Fitq1EngineBackend final : public EngineBackend {
             d_batch_commit_src_glob_, d_batch_commit_dst_glob_, n_glob);
       }
     }
+    last_batch_recs_.clear();
     stats_.decode_tokens += total_accepted;
   }
 
@@ -3160,10 +3220,10 @@ class Fitq1EngineBackend final : public EngineBackend {
   void rotate_input(const float* d_in, const uint32_t* d_sign_in, int R, int K, int rot_in,
                     int8_t* dst_i8, float* dst_scale, int32_t* dst_sum, float* dst_f32) {
     if (cfg_.exact_fp32_fitq) {
-      vx::mistral5::fitq1::launch_m5_fitq1_rot_f32(
+      vx::dense_fitq1::launch_m5_fitq1_rot_f32(
           d_in, d_sign_in, R, K, rot_in, false, 0.0f, dst_f32, compute_stream_);
     } else {
-      vx::mistral5::fitq1::launch_m5_fitq1_rot_a8(
+      vx::dense_fitq1::launch_m5_fitq1_rot_a8(
           d_in, d_sign_in, R, K, rot_in, false, 0.0f,
           dst_i8, dst_scale, dst_sum, dst_f32, compute_stream_);
     }
@@ -3206,13 +3266,13 @@ class Fitq1EngineBackend final : public EngineBackend {
       return;
     }
     if (w.is_plain8) {
-      vx::mistral5::fitq1::launch_m5_fitq1_plain8_linear(
+      vx::dense_fitq1::launch_m5_fitq1_plain8_linear(
           w.d_u8, w.d_s_row, w.d_out_signs, w.rot_out,
           x_i8, x_scale, x_sum, x_rot_f32,
           R, w.nrows, w.ncols, ld_y, add_to_y, cfg_.exact_fp32_fitq, false,
           y_out, y_tmp_opt, compute_stream_);
     } else {
-      vx::mistral5::fitq1::launch_m5_fitq1_packed_linear(
+      vx::dense_fitq1::launch_m5_fitq1_packed_linear(
           w.code, w.d_streams, w.d_s_row, w.d_out_signs, w.unit, w.c256, w.rot_out,
           x_i8, x_scale, x_sum, x_rot_f32,
           R, w.nrows, w.ncols, ld_y, add_to_y, cfg_.exact_fp32_fitq, false,
@@ -3221,7 +3281,7 @@ class Fitq1EngineBackend final : public EngineBackend {
   }
 
   static bool imma4_attn_prefill_enabled() {
-    return vx::mistral5::fitq1::fitq1_imma4_mode_active() >= 2;
+    return vx::dense_fitq1::fitq1_imma4_mode_active() >= 2;
   }
 
   void run_gpu_ffn_dev_mats(const model::LayerSpec& ls, const Fitq1LayerRuntime& rt, int M,
@@ -3247,7 +3307,7 @@ class Fitq1EngineBackend final : public EngineBackend {
           ((rt.ffn_down_mat.rot_in == 512 && (n_ff & 511) == 0) ||
            (rt.ffn_down_mat.rot_in == 256 && (n_ff & 255) == 0)) &&
           rt.lora[static_cast<size_t>(model::LoraTarget::FfnDown)].empty()) {
-        vx::mistral5::fitq1::launch_m5_fitq1_glu_rot_a8(
+        vx::dense_fitq1::launch_m5_fitq1_glu_rot_a8(
             d_gate_buf_, d_up_buf_, rt.ffn_down_mat.d_sign_in, M, n_ff, rt.ffn_down_mat.rot_in,
             spec_.act == model::ActKind::GeGLU,
             d_act_i8_, d_act_scale_, d_act_sum_, d_up_buf_, compute_stream_);
@@ -3319,11 +3379,11 @@ class Fitq1EngineBackend final : public EngineBackend {
       const auto* g_st = reinterpret_cast<const uint32_t*>(d_slab + lo.off_gate_streams);
       const auto* g_sr = reinterpret_cast<const uint16_t*>(d_slab + lo.off_gate_srow);
       const auto* g_os = rt.gate_has_osigns ? reinterpret_cast<const uint32_t*>(d_slab + lo.off_gate_osigns) : nullptr;
-      vx::mistral5::fitq1::Fitq1OutSeg4 segs{};
+      vx::dense_fitq1::Fitq1OutSeg4 segs{};
       segs.y[0] = d_gate_buf_; segs.end_row[0] = n_slice;     segs.ldy[0] = n_slice;
       segs.y[1] = d_up_buf_;   segs.end_row[1] = 2 * n_slice; segs.ldy[1] = n_slice;
       segs.nseg = 2;
-      vx::mistral5::fitq1::launch_m5_fitq1_packed_linear_segs(
+      vx::dense_fitq1::launch_m5_fitq1_packed_linear_segs(
           rt.gate_code, g_st, g_sr, g_os, rt.gate_unit, rt.gate_c256, rt.gate_rot_out,
           d_in_i8, d_in_scale, d_in_sum, d_in_f32,
           M, 2 * n_slice, spec_.n_embd, segs, /*add_to_y=*/false, cfg_.exact_fp32_fitq, false,
@@ -3335,7 +3395,7 @@ class Fitq1EngineBackend final : public EngineBackend {
         const auto* g_st = reinterpret_cast<const uint32_t*>(d_slab + lo.off_gate_streams);
         const auto* g_sr = reinterpret_cast<const uint16_t*>(d_slab + lo.off_gate_srow);
         const auto* g_os = rt.gate_has_osigns ? reinterpret_cast<const uint32_t*>(d_slab + lo.off_gate_osigns) : nullptr;
-        vx::mistral5::fitq1::launch_m5_fitq1_packed_linear(
+        vx::dense_fitq1::launch_m5_fitq1_packed_linear(
             rt.gate_code, g_st, g_sr, g_os, rt.gate_unit, rt.gate_c256, rt.gate_rot_out,
             d_in_i8, d_in_scale, d_in_sum, d_in_f32,
             M, n_slice, spec_.n_embd, n_slice, /*add_to_y=*/false, cfg_.exact_fp32_fitq, false,
@@ -3355,7 +3415,7 @@ class Fitq1EngineBackend final : public EngineBackend {
         up_sm = d_act_sum_;
         up_f32 = d_rot_f32_tmp_;
       }
-      vx::mistral5::fitq1::launch_m5_fitq1_packed_linear(
+      vx::dense_fitq1::launch_m5_fitq1_packed_linear(
           rt.up_code, u_st, u_sr, u_os, rt.up_unit, rt.up_c256, rt.up_rot_out,
           up_i8, up_sc, up_sm, up_f32,
           M, n_slice, spec_.n_embd, n_slice, /*add_to_y=*/false, cfg_.exact_fp32_fitq, false,
@@ -3375,7 +3435,7 @@ class Fitq1EngineBackend final : public EngineBackend {
     if (ls.has_ffn_gate && !rt.has_ffn_dn_lora && !cfg_.exact_fp32_fitq &&
         ((rt.dn_rot_in == 512 && (n_slice & 511) == 0) ||
          (rt.dn_rot_in == 256 && (n_slice & 255) == 0))) {
-      vx::mistral5::fitq1::launch_m5_fitq1_glu_rot_a8(
+      vx::dense_fitq1::launch_m5_fitq1_glu_rot_a8(
           d_gate_buf_, d_up_buf_, d_si, M, n_slice, rt.dn_rot_in, spec_.act == model::ActKind::GeGLU,
           d_act_i8_, d_act_scale_, d_act_sum_, d_up_buf_, compute_stream_);
     } else {
@@ -3394,7 +3454,7 @@ class Fitq1EngineBackend final : public EngineBackend {
                    d_act_i8_, d_act_scale_, d_act_sum_, d_up_buf_);
     }
 
-    vx::mistral5::fitq1::launch_m5_fitq1_packed_linear(
+    vx::dense_fitq1::launch_m5_fitq1_packed_linear(
         rt.dn_code, d_st, rt.d_dn_s_row,
         apply_dn_rot_out ? rt.d_dn_out_signs : nullptr,
         rt.dn_unit, rt.dn_c256,
@@ -3432,7 +3492,7 @@ class Fitq1EngineBackend final : public EngineBackend {
                          bool need_host_logits, bool want_top20, bool keep_device_logits) {
     bool fused_norm_rot = false;
     if (!head_.is_exact && !cfg_.exact_fp32_fitq && spec_.norm_kind == model::NormKind::RMSNorm && !d_output_norm_bias_) {
-      fused_norm_rot = vx::mistral5::fitq1::launch_m5_fitq1_rmsnorm_rot_a8(
+      fused_norm_rot = vx::dense_fitq1::launch_m5_fitq1_rmsnorm_rot_a8(
           d_final_in, d_output_norm_, spec_.rms_eps, spec_.norm_add_unit_offset,
           head_.d_sign_in, logit_rows, spec_.n_embd, head_.rot_in,
           d_act_i8_, d_act_scale_, d_act_sum_, nullptr, compute_stream_);
@@ -3454,7 +3514,7 @@ class Fitq1EngineBackend final : public EngineBackend {
           spec_.output_multiplier > 0.0f) {
         if (logit_rows >= 2 && !cfg_.exact_fp32_fitq && (spec_.n_embd & 31) == 0 &&
             logit_rows <= kMaxBatchTokens) {
-          const bool ok = vx::mistral5::fitq1::launch_m5_fitq1_plain8_imma_lm_argmax(
+          const bool ok = vx::dense_fitq1::launch_m5_fitq1_plain8_imma_lm_argmax(
               head_.d_u8, head_.d_s_row,
               d_act_i8_, d_act_scale_, d_act_sum_,
               logit_rows, spec_.n_vocab, 0, spec_.n_embd,
@@ -3462,7 +3522,7 @@ class Fitq1EngineBackend final : public EngineBackend {
           if (ok) return;
         }
         if (logit_rows <= 4 && (spec_.n_embd & 15) == 0) {
-          const bool ok = vx::mistral5::fitq1::launch_m5_fitq1_plain8_lm_argmax(
+          const bool ok = vx::dense_fitq1::launch_m5_fitq1_plain8_lm_argmax(
               head_.d_u8, head_.d_s_row,
               d_act_i8_, d_act_scale_, d_act_sum_,
               cfg_.exact_fp32_fitq ? d_rot_f32_tmp_ : nullptr,
@@ -3534,7 +3594,7 @@ class Fitq1EngineBackend final : public EngineBackend {
       } else {
         const bool fused_attn_nr =
             !rt.has_qkv_lora && !cfg_.exact_fp32_fitq && spec_.norm_kind == model::NormKind::RMSNorm && !rt.d_attn_norm_bias &&
-            vx::mistral5::fitq1::launch_m5_fitq1_rmsnorm_rot_a8(
+            vx::dense_fitq1::launch_m5_fitq1_rmsnorm_rot_a8(
                 d_xt, rt.d_attn_norm, spec_.rms_eps, spec_.norm_add_unit_offset,
                 shared_in->d_sign_in, M, spec_.n_embd, shared_in->rot_in,
                 d_act_i8_, d_act_scale_, d_act_sum_, nullptr, compute_stream_);
@@ -3550,7 +3610,7 @@ class Fitq1EngineBackend final : public EngineBackend {
     }
 
     if (rt.wqkvg.valid) {
-      vx::mistral5::fitq1::Fitq1OutSeg4 segs{};
+      vx::dense_fitq1::Fitq1OutSeg4 segs{};
       segs.nseg = rt.qkvg_nseg;
       for (int i = 0; i < rt.qkvg_nseg; ++i) {
         const uint8_t kind = rt.qkvg_seg_kind[i];
@@ -3561,7 +3621,7 @@ class Fitq1EngineBackend final : public EngineBackend {
         segs.ldy[i] = rt.qkvg_ldy[i];
       }
       const bool attn_imma4 = allow_attn_imma4 && (M >= 65);
-      vx::mistral5::fitq1::launch_m5_fitq1_packed_linear_segs(
+      vx::dense_fitq1::launch_m5_fitq1_packed_linear_segs(
           rt.wqkvg.code, rt.wqkvg.d_streams, rt.wqkvg.d_s_row, rt.wqkvg.d_out_signs,
           rt.wqkvg.unit, rt.wqkvg.c256, rt.wqkvg.rot_out,
           d_act_i8_, d_act_scale_, d_act_sum_,
@@ -3778,13 +3838,13 @@ class Fitq1EngineBackend final : public EngineBackend {
     // 3) Optional Sigmoid Attention Gate (+ Fused Split-KV Combine!) + `o_proj` + Optional `bo` + Post-Attn RMSNorm & Residual Add
     bool fused_gate_rot = false;
     if (can_fuse_comb_sg && defer_comb.n_splits > 1) {
-      fused_gate_rot = vx::mistral5::fitq1::launch_m5_fitq1_flash_combine_rot_a8(
+      fused_gate_rot = vx::dense_fitq1::launch_m5_fitq1_flash_combine_rot_a8(
           defer_comb.part_o, defer_comb.part_m, defer_comb.part_l, defer_comb.n_splits,
           ls.n_head, ls.head_dim, ls.has_attn_gate ? d_attn_gate_ : nullptr, rt.wo.d_sign_in,
           M, ls.q_dim(), rt.wo.rot_in,
           d_act_i8_, d_act_scale_, d_act_sum_, compute_stream_);
     } else if (!rt.has_o_lora && ls.has_attn_gate && !rt.wo.is_exact && !cfg_.exact_fp32_fitq) {
-      fused_gate_rot = vx::mistral5::fitq1::launch_m5_fitq1_sigmoid_gate_rot_a8(
+      fused_gate_rot = vx::dense_fitq1::launch_m5_fitq1_sigmoid_gate_rot_a8(
           d_attn_out_, d_attn_gate_, rt.wo.d_sign_in, M, ls.q_dim(), rt.wo.rot_in,
           d_act_i8_, d_act_scale_, d_act_sum_, compute_stream_);
     }
@@ -3817,7 +3877,7 @@ class Fitq1EngineBackend final : public EngineBackend {
       add_bias(d_proj_tmp_, spec_.n_embd, rt.d_bo, M, spec_.n_embd);
       const bool fused_post_ffn =
           (out_ffn_in_ready != nullptr) &&
-          vx::mistral5::fitq1::launch_m5_fitq1_postnorm_res_rmsnorm_rot_a8(
+          vx::dense_fitq1::launch_m5_fitq1_postnorm_res_rmsnorm_rot_a8(
               d_xt, d_proj_tmp_, nullptr,
               rt.d_post_attn_norm, nullptr, spec_.effective_post_rms_eps(),
               next_ffn_norm_w, spec_.rms_eps, spec_.norm_add_unit_offset,
@@ -3888,18 +3948,18 @@ class Fitq1EngineBackend final : public EngineBackend {
         if (!ffn_in_ready) {
           const bool fused_ffn_nr =
               !rt.has_ffn_in_lora && !cfg_.exact_fp32_fitq && rt.gu_share_rot && spec_.norm_kind == model::NormKind::RMSNorm && !rt.d_ffn_norm_bias &&
-              vx::mistral5::fitq1::launch_m5_fitq1_rmsnorm_rot_a8(
+              vx::dense_fitq1::launch_m5_fitq1_rmsnorm_rot_a8(
                   d_x_, rt.d_ffn_norm, spec_.rms_eps, spec_.norm_add_unit_offset,
                   rt.d_ffn_gate_sign_in, M, spec_.n_embd, rt.ffn_gate_rot_in,
                   d_ffn_in_i8_, d_ffn_in_scale_, d_ffn_in_sum_, nullptr, compute_stream_);
           if (!fused_ffn_nr) {
             apply_norm(d_x_, rt.d_ffn_norm, rt.d_ffn_norm_bias, M, d_x_norm_);
             if (cfg_.exact_fp32_fitq) {
-              vx::mistral5::fitq1::launch_m5_fitq1_rot_f32(
+              vx::dense_fitq1::launch_m5_fitq1_rot_f32(
                   d_x_norm_, rt.d_ffn_gate_sign_in, M, spec_.n_embd, rt.ffn_gate_rot_in,
                   false, 0.0f, d_ffn_in_rot_f32_, compute_stream_);
             } else {
-              vx::mistral5::fitq1::launch_m5_fitq1_rot_a8(
+              vx::dense_fitq1::launch_m5_fitq1_rot_a8(
                   d_x_norm_, rt.d_ffn_gate_sign_in, M, spec_.n_embd, rt.ffn_gate_rot_in,
                   false, 0.0f, d_ffn_in_i8_, d_ffn_in_scale_, d_ffn_in_sum_, d_rot_f32_tmp_, compute_stream_);
             }
@@ -3924,7 +3984,7 @@ class Fitq1EngineBackend final : public EngineBackend {
               const DevFitq1Mat* next_in = rt_next.shared_attn_in_mat(ls_next.k_eq_v, ls_next.has_attn_gate);
               if (next_in && !rt_next.has_qkv_lora && !rt_next.d_attn_norm_bias &&
                   (next_in->rot_in == 512 || next_in->rot_in == 256)) {
-                fused_post_next = vx::mistral5::fitq1::launch_m5_fitq1_postnorm_res_rmsnorm_rot_a8(
+                fused_post_next = vx::dense_fitq1::launch_m5_fitq1_postnorm_res_rmsnorm_rot_a8(
                     d_x_, d_ffn_accum_, nullptr,
                     ls.has_post_ffn_norm ? rt.d_post_ffn_norm : nullptr,
                     rt.d_layer_scalar, post_eps,
@@ -4154,28 +4214,30 @@ class Fitq1EngineBackend final : public EngineBackend {
         }
         // seen == 1: capture graph cleanly after warmup has initialized all Split-K scratch & SMEM attributes!
         cudaGraph_t graph = nullptr;
-        const cudaError_t cap_beg = cudaStreamBeginCapture(compute_stream_, cudaStreamCaptureModeThreadLocal);
-        if (cap_beg == cudaSuccess) {
-          run_full_vram_body_kernels(M, prefix_before,
-                                     h_slots_swa != nullptr, h_slots_glob != nullptr, h_tree_mask != nullptr,
-                                     last_token_logits_only, need_host_logits, want_top20, skip_lm_head,
-                                     batch_args ? nullptr : &d_step_meta_->prefix_len, keep_device_logits,
-                                     batch_args);
-          const cudaError_t cap_end = cudaStreamEndCapture(compute_stream_, &graph);
-          if (cap_end == cudaSuccess && graph != nullptr) {
-            cudaGraphExec_t exec = nullptr;
-            const cudaError_t inst_err = cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
-            (void)cudaGraphDestroy(graph);
-            if (inst_err == cudaSuccess && exec != nullptr) {
-              ent->exec = exec;
-              ent->seen = 2;
-              AXD_F1_CK(cudaGraphLaunch(ent->exec, compute_stream_));
-              stats_.last_step_cpu_ms = 0.0;
-              stats_.last_step_xwait_ms = 0.0;
-              return;
+        {
+          vx::gpu::ScopedStreamCapture cap(compute_stream_);
+          if (cap.active) {
+            run_full_vram_body_kernels(M, prefix_before,
+                                       h_slots_swa != nullptr, h_slots_glob != nullptr, h_tree_mask != nullptr,
+                                       last_token_logits_only, need_host_logits, want_top20, skip_lm_head,
+                                       batch_args ? nullptr : &d_step_meta_->prefix_len, keep_device_logits,
+                                       batch_args);
+            const cudaError_t cap_end = cap.end(&graph);
+            if (cap_end == cudaSuccess && graph != nullptr) {
+              cudaGraphExec_t exec = nullptr;
+              const cudaError_t inst_err = cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+              (void)cudaGraphDestroy(graph);
+              if (inst_err == cudaSuccess && exec != nullptr) {
+                ent->exec = exec;
+                ent->seen = 2;
+                AXD_F1_CK(cudaGraphLaunch(ent->exec, compute_stream_));
+                stats_.last_step_cpu_ms = 0.0;
+                stats_.last_step_xwait_ms = 0.0;
+                return;
+              }
+            } else if (graph != nullptr) {
+              (void)cudaGraphDestroy(graph);
             }
-          } else if (graph != nullptr) {
-            (void)cudaGraphDestroy(graph);
           }
         }
         (void)cudaGetLastError();
@@ -4318,7 +4380,7 @@ class Fitq1EngineBackend final : public EngineBackend {
       if (!ffn_in_ready) {
         const bool fused_ffn_nr =
             !cfg_.exact_fp32_fitq && rt.gu_share_rot && spec_.norm_kind == model::NormKind::RMSNorm && !rt.d_ffn_norm_bias &&
-            vx::mistral5::fitq1::launch_m5_fitq1_rmsnorm_rot_a8(
+            vx::dense_fitq1::launch_m5_fitq1_rmsnorm_rot_a8(
                 d_x_, rt.d_ffn_norm, spec_.rms_eps, spec_.norm_add_unit_offset,
                 rt.d_ffn_gate_sign_in, M, spec_.n_embd, rt.ffn_gate_rot_in,
                 d_ffn_in_i8_, d_ffn_in_scale_, d_ffn_in_sum_, nullptr, compute_stream_);
@@ -4326,12 +4388,12 @@ class Fitq1EngineBackend final : public EngineBackend {
           apply_norm(d_x_, rt.d_ffn_norm, rt.d_ffn_norm_bias, M, d_x_norm_);
           // Note: Even in exact_fp32_fitq mode, CPU pool takes A8 (`x_i8/x_scale/x_sum`), so produce A8 when CPU runs!
           if (cfg_.exact_fp32_fitq) {
-            vx::mistral5::fitq1::launch_m5_fitq1_rot_f32(
+            vx::dense_fitq1::launch_m5_fitq1_rot_f32(
                 d_x_norm_, rt.d_ffn_gate_sign_in, M, spec_.n_embd, rt.ffn_gate_rot_in,
                 false, 0.0f, d_ffn_in_rot_f32_, compute_stream_);
           }
           if (!cfg_.exact_fp32_fitq || run_cpu_avx2) {
-            vx::mistral5::fitq1::launch_m5_fitq1_rot_a8(
+            vx::dense_fitq1::launch_m5_fitq1_rot_a8(
                 d_x_norm_, rt.d_ffn_gate_sign_in, M, spec_.n_embd, rt.ffn_gate_rot_in,
                 false, 0.0f, d_ffn_in_i8_, d_ffn_in_scale_, d_ffn_in_sum_, d_rot_f32_tmp_, compute_stream_);
           }
@@ -4374,7 +4436,7 @@ class Fitq1EngineBackend final : public EngineBackend {
         const auto tw1 = std::chrono::steady_clock::now();
         step_xw_ms += std::chrono::duration<double, std::milli>(tw1 - tw0).count();
 
-        vx::mistral5::fitq1_cpu::DenseFfnJob job;
+        vx::dense_fitq1_cpu::DenseFfnJob job;
         job.gate_streams = reinterpret_cast<const uint32_t*>(rt.h_cpu_slab + rt.cpu_lo.off_gate_streams);
         job.gate_s_row = reinterpret_cast<const uint16_t*>(rt.h_cpu_slab + rt.cpu_lo.off_gate_srow);
         job.gate_out_signs = rt.gate_has_osigns
@@ -4455,7 +4517,7 @@ class Fitq1EngineBackend final : public EngineBackend {
       // Single inverse output rotation R_out^-1 on the combined GPU `y_tilde` (`vram + dma [+ pf_cpu]`)!
       dp_tic();
       if (gpu_acc_init && !single_vram_slab && rt.dn_rot_out > 1) {
-        vx::mistral5::fitq1::launch_m5_fitq1_inv_rot_out(
+        vx::dense_fitq1::launch_m5_fitq1_inv_rot_out(
             d_ffn_accum_, rt.d_dn_out_signs, M, spec_.n_embd, spec_.n_embd, spec_.n_embd,
             rt.dn_rot_out, /*add_to_y=*/false, d_ffn_accum_, compute_stream_);
       }
@@ -4487,7 +4549,7 @@ class Fitq1EngineBackend final : public EngineBackend {
             const DevFitq1Mat* next_in = rt_next.shared_attn_in_mat(ls_next.k_eq_v, ls_next.has_attn_gate);
             if (next_in && !rt_next.has_qkv_lora && !rt_next.d_attn_norm_bias &&
                 (next_in->rot_in == 512 || next_in->rot_in == 256)) {
-              fused_post_next = vx::mistral5::fitq1::launch_m5_fitq1_postnorm_res_rmsnorm_rot_a8(
+              fused_post_next = vx::dense_fitq1::launch_m5_fitq1_postnorm_res_rmsnorm_rot_a8(
                   d_x_, p_a, p_b,
                   ls.has_post_ffn_norm ? rt.d_post_ffn_norm : nullptr,
                   rt.d_layer_scalar, post_eps,
@@ -4756,7 +4818,7 @@ class Fitq1EngineBackend final : public EngineBackend {
               const bool fused_sc_nr =
                   !rt.has_ffn_in_lora && !cfg_.exact_fp32_fitq && rt.gu_share_rot &&
                   spec_.norm_kind == model::NormKind::RMSNorm && !rt.d_ffn_norm_bias &&
-                  vx::mistral5::fitq1::launch_m5_fitq1_rmsnorm_rot_a8(
+                  vx::dense_fitq1::launch_m5_fitq1_rmsnorm_rot_a8(
                       d_xt, rt.d_ffn_norm, spec_.rms_eps, spec_.norm_add_unit_offset,
                       rt.d_ffn_gate_sign_in, m_t, spec_.n_embd, rt.ffn_gate_rot_in,
                       d_ffn_in_i8_, d_ffn_in_scale_, d_ffn_in_sum_, nullptr, compute_stream_);
@@ -4809,7 +4871,7 @@ class Fitq1EngineBackend final : public EngineBackend {
             const bool fused_sc_nr_b =
                 !rt.has_ffn_in_lora && !cfg_.exact_fp32_fitq && rt.gu_share_rot &&
                 spec_.norm_kind == model::NormKind::RMSNorm && !rt.d_ffn_norm_bias &&
-                vx::mistral5::fitq1::launch_m5_fitq1_rmsnorm_rot_a8(
+                vx::dense_fitq1::launch_m5_fitq1_rmsnorm_rot_a8(
                     d_xt, rt.d_ffn_norm, spec_.rms_eps, spec_.norm_add_unit_offset,
                     rt.d_ffn_gate_sign_in, m_t, spec_.n_embd, rt.ffn_gate_rot_in,
                     d_ffn_in_i8_, d_ffn_in_scale_, d_ffn_in_sum_, nullptr, compute_stream_);
@@ -4836,7 +4898,7 @@ class Fitq1EngineBackend final : public EngineBackend {
               acc_init = true;
             }
             if (acc_init && rt.dn_rot_out > 1) {
-              vx::mistral5::fitq1::launch_m5_fitq1_inv_rot_out(
+              vx::dense_fitq1::launch_m5_fitq1_inv_rot_out(
                   d_ft, rt.d_dn_out_signs, m_t, spec_.n_embd, spec_.n_embd, spec_.n_embd,
                   rt.dn_rot_out, false, d_ft, compute_stream_);
             }
@@ -4969,6 +5031,7 @@ class Fitq1EngineBackend final : public EngineBackend {
   int uniform_swa_ring_cap_ = 0;
   int uniform_swa_slot_stride_ = 0;
   int uniform_glob_slot_stride_ = 0;
+  bool has_long_rope_ = false;
   int logit_row_cap_ = kMaxSpecWindow;
   std::vector<int> slot_seq_len_;
   std::vector<int> slot_max_seq_;
@@ -5103,7 +5166,7 @@ class Fitq1EngineBackend final : public EngineBackend {
   PrefillTapCallback on_prefill_tap_chunk_;
   int prefill_tap_min_pos_ = 0;
 
-  std::unique_ptr<vx::mistral5::fitq1_cpu::Fitq1DenseFfnCpuPool> cpu_pool_;
+  std::unique_ptr<vx::dense_fitq1_cpu::Fitq1DenseFfnCpuPool> cpu_pool_;
 
   bool pf_prof_enabled_ = false;
   bool dec_prof_enabled_ = false;

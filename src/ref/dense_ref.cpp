@@ -9,6 +9,7 @@
 #include "kern/cpu_fitq_avx2.h"
 #include "quant/dequant.h"
 #include "quant/fitq.h"
+#include "quant/nvfp4.h"
 #include "quant/vtq.h"
 #if defined(AXD_HAVE_CUDA)
 #include <cuda_runtime.h>
@@ -39,6 +40,16 @@ RawTensor bind_raw_tensor(const vx::gguf::ModelFiles& mf, const vx::gguf::Tensor
   rt.ncols = static_cast<int>(ti->shape.at(0));
   rt.nrows = static_cast<int>(ti->shape.size() >= 2 ? ti->shape.at(1) : 1);
   rt.data = mf.tensor_data(*ti);
+  if (vx::quant::nvfp4::is_nvfp4(static_cast<int>(ti->type))) {
+    if (const auto* s2 = mf.tensor(ti->name + ".scale2")) {
+      auto v = read_norm_fp32(mf, s2);
+      if (!v.empty()) rt.scale2 = v[0];
+    }
+    if (const auto* isc = mf.tensor(ti->name + ".input_scale")) {
+      auto v = read_norm_fp32(mf, isc);
+      if (!v.empty()) rt.input_scale = v[0];
+    }
+  }
   return rt;
 }
 
@@ -47,8 +58,24 @@ void encode_matrix_fitq(uint32_t fitq_type, const std::vector<float>& f32, int n
   out.type = fitq_type;
   out.nrows = nrows;
   out.ncols = ncols;
+  out.scale2 = 1.0f;
   const size_t rb = vx::quant::row_bytes(fitq_type, ncols);
   out.owned.resize(static_cast<size_t>(nrows) * rb);
+  if (static_cast<vx::GgmlType>(fitq_type) == vx::GgmlType::GGML_NVFP4) {
+    float gmax = 0.0f;
+    for (float v : f32) gmax = std::max(gmax, std::fabs(v));
+    const float s2 = (gmax > 1e-12f) ? (gmax / (6.0f * 448.0f)) : 1.0f;
+    out.scale2 = s2;
+    const int nb64 = ncols / 64;
+    for (int r = 0; r < nrows; ++r) {
+      const float* row = f32.data() + static_cast<size_t>(r) * ncols;
+      uint8_t* dst = out.owned.data() + static_cast<size_t>(r) * rb;
+      for (int b = 0; b < nb64; ++b) {
+        vx::quant::nvfp4::encode_block_nvfp4(row + b * 64, s2, dst + static_cast<size_t>(b) * 36);
+      }
+    }
+    return;
+  }
 #if defined(AXD_HAVE_CUDA)
   int cur_dev = 0;
   (void)cudaGetDevice(&cur_dev);

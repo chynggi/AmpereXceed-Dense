@@ -147,19 +147,25 @@ class DFlashDrafter {
   int committed_len() const;
   int max_slots() const;
   int slot_committed_len(int slot_id) const;
+  int kv_ring_cap() const;
+  int effective_sliding_window() const;
   double total_draft_ms() const;
   double last_propose_ms() const;
   uint64_t draft_calls() const;
+  uint64_t reset_generation() const;
+
+  // Eagerly pre-captures CUDA Graph buckets `{4, 5, 8, 16}` matching AdaptiveDraftKController.
+  void warmup_eager_draft_graphs(int32_t root_token = 0);
 
   void reset_kv();
   void truncate_kv(int new_len);
-  bool can_reuse_kv_prefix(int prefix_len) const;
+  bool can_reuse_kv_prefix(int prefix_len, int first_draft_pos = -1) const;
   bool all_layers_swa() const;
   int swa_tail_keep_tokens() const;
   void reset_slot_kv(int slot_id);
   void truncate_slot_kv(int slot_id, int new_len);
-  bool can_reuse_slot_kv_prefix(int slot_id, int prefix_len) const;
-  bool copy_slot_kv_prefix(int src_slot, int dst_slot, int n_tokens);
+  bool can_reuse_slot_kv_prefix(int slot_id, int prefix_len, int first_draft_pos = -1) const;
+  bool copy_slot_kv_prefix(int src_slot, int dst_slot, int n_tokens, int first_draft_pos = -1);
 
   void ingest_contiguous_taps(const uint16_t* d_taps_bf16, int start_pos, int num_tokens);
   void ingest_slot_contiguous_taps(int slot_id, const uint16_t* d_taps_bf16, int start_pos, int num_tokens);
@@ -174,6 +180,18 @@ class DFlashDrafter {
                                  bool sync_after = true);
 
   void sync_stream() const;
+
+  // Device pointer to `[n_draft, n_vocab]` raw draft logits from the most recent `propose_block()` call,
+  // plus owning CUDA device ordinal, enabling zero-D2H GPU SpecInfer verification (`T > 0`).
+  const float* device_logits() const;
+  int device_ordinal() const;
+
+  // Exact GPU-side categorical sampling on resident `d_logits[row_offset .. row_offset + n_rows)` (`~60 B` D2H!).
+  void sample_draft_rows_gpu(int row_offset, int n_rows, float temperature,
+                             const double* u_rands,
+                             int32_t* out_toks, float* out_probs,
+                             float* out_row_max, double* out_row_Z,
+                             const uint64_t* const* row_masks = nullptr, int mask_words = 0);
 
   // Runs one non-autoregressive block-diffusion pass rooted at `root_token` (at position `committed_len()`)
   // for `verify_size` (`2 <= verify_size <= block_size()`) positions, writing `verify_size - 1` drafted token IDs

@@ -15,7 +15,7 @@ namespace axd::fitq {
 struct Fitq1MatrixView {
   vx::fitq::StorageKind kind = vx::fitq::StorageKind::Unknown;
   vx::fitq::ExactDtype exact_dtype = vx::fitq::ExactDtype::Unknown;
-  uint8_t code = 0;       // 1..7 matching vx::fitq::CodeType & vx::mistral5::fitq1::CodeId
+  uint8_t code = 0;       // 1..7 matching vx::fitq::CodeType & vx::dense_fitq1::CodeId
   int nrows = 0;          // M (output features)
   int ncols = 0;          // K (input features)
   int rot_in = 1;

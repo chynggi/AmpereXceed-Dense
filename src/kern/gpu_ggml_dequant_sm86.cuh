@@ -111,7 +111,21 @@ struct alignas(16) GgmlIqLutBlob {
 };
 
 inline bool is_standard_ggml_gpu_type(uint32_t t) {
-  return vx::is_standard_ggml_gpu_type(t);
+  switch (static_cast<int>(t)) {
+    case T_F32: case T_F16: case T_BF16:
+    case T_Q4_0: case T_Q4_1: case T_Q5_0: case T_Q5_1: case T_Q8_0: case T_Q8_1:
+    case T_Q1_0: case T_Q2_0:
+    case T_Q2_K: case T_Q3_K: case T_Q4_K: case T_Q5_K: case T_Q6_K: case T_Q8_K:
+    case T_IQ1_S: case T_IQ1_M:
+    case T_IQ2_XXS: case T_IQ2_XS: case T_IQ2_S:
+    case T_IQ3_XXS: case T_IQ3_S:
+    case T_IQ4_NL: case T_IQ4_XS:
+    case T_TQ1_0: case T_TQ2_0:
+    case T_MXFP4: case T_GGML_NVFP4:
+      return true;
+    default:
+      return false;
+  }
 }
 
 inline bool needs_iq_tables(uint32_t t) {
@@ -1167,6 +1181,19 @@ inline bool dispatch_ggml_standard_linear_sm86(cudaStream_t stream, uint32_t typ
       return false;
   }
 #undef AXD_GGML_CASE
+}
+
+
+template <typename OutSegT>
+inline bool dispatch_ggml_standard_linear_sm120(cudaStream_t stream, uint32_t type,
+                                                const uint8_t* d_w, size_t rb, int N, int K,
+                                                const float* d_x, int ldx, const __half* d_x_f16,
+                                                int M, const OutSegT& out_segs, bool accumulate,
+                                                bool exact_fp32, bool allow_tc,
+                                                void* d_w_unpack_scratch, size_t unpack_scratch_bytes) {
+  return dispatch_ggml_standard_linear_sm86(
+      stream, type, d_w, rb, N, K, d_x, ldx, d_x_f16, M, out_segs, accumulate,
+      exact_fp32, allow_tc, d_w_unpack_scratch, unpack_scratch_bytes);
 }
 
 }  // namespace axd::kern::gpu::ggml_gpu

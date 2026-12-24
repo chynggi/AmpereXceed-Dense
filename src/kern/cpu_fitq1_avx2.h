@@ -10,7 +10,7 @@
 #include <memory>
 #include <vector>
 
-namespace vx::mistral5::fitq1_cpu {
+namespace vx::dense_fitq1_cpu {
 
 enum class CpuIsa : uint8_t {
   Scalar = 0,
@@ -183,4 +183,4 @@ class Fitq1DenseFfnCpuPool {
   std::unique_ptr<Impl> impl_;
 };
 
-}  // namespace vx::mistral5::fitq1_cpu
+}  // namespace vx::dense_fitq1_cpu

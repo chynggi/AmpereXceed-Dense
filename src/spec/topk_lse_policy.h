@@ -1,6 +1,14 @@
 #pragma once
-// Bounded Top-64 + Online Exact LSE LM-Head Policy & Shard Merger.
-// Pure C++20 header with zero CUDA runtime dependency.
+// Wave 3B (Pillar 3C) — Clean-Room Bounded Top-64 + Online Exact LSE LM-Head Policy & Merger.
+// Pure C++20 header with zero CUDA runtime dependency (builds cleanly under *_CUDA=OFF).
+//
+// Shared contract between single-GPU LM-Head Top-64+LSE kernels and multi-GPU TP `tp_push_topk64_lse`
+// across world in {2, 3, 4} (~8.4 KB vs 15.9 MB full logits gather = ~1,900x less interconnect traffic):
+//   - Per-row per-shard payload: 64 sorted (score_key, ~tok_id) uint64_t keys +
+//     (mx_s << 32 | nfin_s) uint64_t + double sum_s (66 * 8 B = 528 B/row -> 8,448 B for R=16).
+//   - Exact online LSE reduction across arbitrary shard counts (NvLinkMesh, PcieP2P, HostMailbox).
+//   - Exact O(1) top_p / min_p mass-sufficiency boundary check with automatic full-vocab fallback.
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -14,14 +22,14 @@ namespace axd::spec::ds {
 
 inline constexpr int kTopK64MaxK = 64;
 inline constexpr int kTopK64MaxRows = 64;
-inline constexpr int kTopK64ShardStrideU64 = kTopK64MaxK + 2;
-inline constexpr size_t kTopK64ShardBytesPerRow = static_cast<size_t>(kTopK64ShardStrideU64) * sizeof(uint64_t);
+inline constexpr int kTopK64ShardStrideU64 = kTopK64MaxK + 2;  // [0..63]: keys, [64]: (mx<<32)|nfin, [65]: double sum_s
+inline constexpr size_t kTopK64ShardBytesPerRow = static_cast<size_t>(kTopK64ShardStrideU64) * sizeof(uint64_t);  // 528 B
 
 enum class TopKLseMode : uint8_t {
   Disabled = 0,
-  TopK = 1,
-  PureTemp = 2,
-  TopPMinP = 3
+  TopK = 1,      // top_k in [1..64]
+  PureTemp = 2,  // top_k == 0, top_p >= 1, eff_min_p <= 0 -> exact wide sampling
+  TopPMinP = 3   // top_k == 0, (top_p < 1 || eff_min_p > 0) -> exact Top-64 list when mass suffices
 };
 
 struct TopKLseStats {

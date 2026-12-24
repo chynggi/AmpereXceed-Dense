@@ -23,7 +23,7 @@
 #include <intrin.h>
 #endif
 
-namespace vx::mistral5::fitq1_cpu {
+namespace vx::dense_fitq1_cpu {
 namespace {
 
 enum CodeId : uint8_t {
@@ -2796,4 +2796,4 @@ void unpack_packed_to_u8_mt(uint8_t code, const uint32_t* streams, int M, int K,
   for (auto& th : ths) th.join();
 }
 
-}  // namespace vx::mistral5::fitq1_cpu
+}  // namespace vx::dense_fitq1_cpu

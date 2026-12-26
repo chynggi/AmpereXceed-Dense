@@ -6395,7 +6395,7 @@ __global__ void __launch_bounds__(256, 4) m5_fitq1_packed_imma_128x16_kernel(
   using T = CodeTraits<CODE>;
   constexpr int kMaxR = NTILES * 8;
   constexpr int kBTiles = (NTILES == 2) ? 8 : 4;       // 128 cols (full 128B L2 line!) for R<=16, 64 cols for R<=32
-  constexpr int kWTiles = (T::W <= 40) ? 4 : 2;        // 4 tiles (64 cols) for t2..t5 (<=14.3 KiB, 4 CTAs/SM w/ c65!), 2 for t6!
+  constexpr int kWTiles = 4;                           // 4 tiles (64 cols) for all t2..t6 (<=16.6 KiB, 4 CTAs/SM w/ c100 for t6!)
   constexpr int kSubSteps = kBTiles / kWTiles;         // 2 (t2..t5) or 4 (t6) independent warp steps per __syncthreads()!
   constexpr int kStageWords = kWTiles * T::W;
   constexpr int kBCols = kBTiles * 16;
@@ -6767,7 +6767,7 @@ __global__ void __launch_bounds__(256, 4) m5_fitq1_packed_dp4a_128_kernel(
     int gz = 1, int32_t* __restrict__ split_ws = nullptr, unsigned int* __restrict__ split_cnt = nullptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   using T = CodeTraits<CODE>;
-  constexpr int kTiles = (T::W <= 40) ? 4 : 2;
+  constexpr int kTiles = 4;
   constexpr int kBatchW = kTiles * T::W;
   constexpr int kLoadChunks = kBatchW >> 2;  // 16..40 -> 1..2 cp.async.cg.16B per lane!
 
@@ -9265,17 +9265,23 @@ void launch_m5_fitq1_packed_linear_segs(uint8_t code, const uint32_t* streams, c
       }
     }
   } else if (use_imma_128x16) {
-    if (m_blks128 < 2 * sms && M <= Fitq1SplitKScratch::kMaxRows && (K >> 5) >= 16) {
-      const int k_cap = (K >= 2048) ? (K / 1024) : ((K >> 5) / 8);
+    if (m_blks128 < 4 * sms && m_blks128 <= Fitq1SplitKScratch::kMaxCnt && (K >> 5) >= 16) {
+      const int k_cap = (m_blks128 < sms && K >= 2048) ? (K / 512)
+                                                       : ((K >= 2048) ? (K / 1024) : ((K >> 5) / 8));
       const int max_gz = std::min(max_ws_splits, std::max(1, k_cap));
-      const int cand_gz = std::clamp((4 * sms) / std::max(1, m_blks128), 1, max_gz);
+      int cand_gz = std::clamp((4 * sms) / std::max(1, m_blks128), 1, max_gz);
       if (cand_gz > 1) {
         sc = get_fitq1_splitk_scratch(s);
-        if (sc.d_ws && sc.d_cnt) gz = cand_gz;
+        const size_t max_ws_gz = (static_cast<size_t>(R) * static_cast<size_t>(M) > 0)
+                                     ? (sc.ws_elems / (static_cast<size_t>(R) * static_cast<size_t>(M)))
+                                     : 0;
+        cand_gz = std::min(cand_gz, static_cast<int>(max_ws_gz));
+        if (M > Fitq1SplitKScratch::kMaxRows && cand_gz > 2) cand_gz = 2;
+        if (cand_gz > 1 && sc.d_ws && sc.d_cnt) gz = cand_gz;
       }
     }
   } else if (use_dp4a_128) {
-    const int k_tiles_b = (code <= kCodeT5) ? 4 : 2;
+    const int k_tiles_b = 4;
     const int n_batches = (K >> 4) / k_tiles_b;
     if (R <= 4 && m_blks128 < 2 * sms && M <= Fitq1SplitKScratch::kMaxRows && n_batches >= 8) {
       const int max_gz = std::min(max_ws_splits, n_batches / 2);
@@ -9378,6 +9384,9 @@ void launch_m5_fitq1_packed_linear_segs(uint8_t code, const uint32_t* streams, c
           if constexpr (C >= kCodeT3P5 && C <= kCodeT5) {
             static std::array<uint8_t, 16> c65_sz{};
             fitq1_ensure_carveout(m5_fitq1_packed_imma_128x16_kernel<C, NT, true>, 65, c65_sz, s);
+          } else if constexpr (C == kCodeT6) {
+            static std::array<uint8_t, 16> c100_sz{};
+            fitq1_ensure_carveout_100(m5_fitq1_packed_imma_128x16_kernel<C, NT, true>, c100_sz, s);
           }
           const dim3 grid(static_cast<unsigned>(m_blks128), static_cast<unsigned>(gz));
           m5_fitq1_packed_imma_128x16_kernel<C, NT, true><<<grid, 256, 0, s>>>(
@@ -9387,6 +9396,9 @@ void launch_m5_fitq1_packed_linear_segs(uint8_t code, const uint32_t* streams, c
           if constexpr (C >= kCodeT3P5 && C <= kCodeT5) {
             static std::array<uint8_t, 16> c65_ns{};
             fitq1_ensure_carveout(m5_fitq1_packed_imma_128x16_kernel<C, NT, false>, 65, c65_ns, s);
+          } else if constexpr (C == kCodeT6) {
+            static std::array<uint8_t, 16> c100_ns{};
+            fitq1_ensure_carveout_100(m5_fitq1_packed_imma_128x16_kernel<C, NT, false>, c100_ns, s);
           }
           m5_fitq1_packed_imma_128x16_kernel<C, NT, false><<<static_cast<unsigned>(m_blks128), 256, 0, s>>>(
               streams, s_row, out_signs, unit, rot_out, x_i8, x_scale, x_sum, R, M, K, add_to_y, segs);
@@ -9420,21 +9432,37 @@ void launch_m5_fitq1_packed_linear_segs(uint8_t code, const uint32_t* streams, c
     } else if (use_dp4a_128) {
       if (R == 1) {
         if (gz > 1) {
+          if constexpr (C == kCodeT6) {
+            static std::array<uint8_t, 16> dp_c65_1z{};
+            fitq1_ensure_carveout(m5_fitq1_packed_dp4a_128_kernel<C, 1, true>, 65, dp_c65_1z, s);
+          }
           const dim3 grid(static_cast<unsigned>(m_blks128), static_cast<unsigned>(gz));
           m5_fitq1_packed_dp4a_128_kernel<C, 1, true><<<grid, 256, 0, s>>>(
               streams, s_row, out_signs, unit, rot_out, x_i8, x_scale, x_sum, R, M, K, add_to_y, segs,
               gz, sc.d_ws, sc.d_cnt);
         } else {
+          if constexpr (C == kCodeT6) {
+            static std::array<uint8_t, 16> dp_c65_1{};
+            fitq1_ensure_carveout(m5_fitq1_packed_dp4a_128_kernel<C, 1, false>, 65, dp_c65_1, s);
+          }
           m5_fitq1_packed_dp4a_128_kernel<C, 1, false><<<static_cast<unsigned>(m_blks128), 256, 0, s>>>(
               streams, s_row, out_signs, unit, rot_out, x_i8, x_scale, x_sum, R, M, K, add_to_y, segs);
         }
       } else {
         if (gz > 1) {
+          if constexpr (C == kCodeT6) {
+            static std::array<uint8_t, 16> dp_c65_4z{};
+            fitq1_ensure_carveout(m5_fitq1_packed_dp4a_128_kernel<C, 4, true>, 65, dp_c65_4z, s);
+          }
           const dim3 grid(static_cast<unsigned>(m_blks128), static_cast<unsigned>(gz));
           m5_fitq1_packed_dp4a_128_kernel<C, 4, true><<<grid, 256, 0, s>>>(
               streams, s_row, out_signs, unit, rot_out, x_i8, x_scale, x_sum, R, M, K, add_to_y, segs,
               gz, sc.d_ws, sc.d_cnt);
         } else {
+          if constexpr (C == kCodeT6) {
+            static std::array<uint8_t, 16> dp_c65_4{};
+            fitq1_ensure_carveout(m5_fitq1_packed_dp4a_128_kernel<C, 4, false>, 65, dp_c65_4, s);
+          }
           m5_fitq1_packed_dp4a_128_kernel<C, 4, false><<<static_cast<unsigned>(m_blks128), 256, 0, s>>>(
               streams, s_row, out_signs, unit, rot_out, x_i8, x_scale, x_sum, R, M, K, add_to_y, segs);
         }

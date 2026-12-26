@@ -9,6 +9,7 @@
 #include "kern/cpu_fitq_avx2.h"
 #include "quant/dequant.h"
 #include "quant/fitq.h"
+#include "quant/nvfp4.h"
 #include "quant/vtq.h"
 #if defined(AXD_HAVE_CUDA)
 #include <cuda_runtime.h>
@@ -39,6 +40,16 @@ RawTensor bind_raw_tensor(const vx::gguf::ModelFiles& mf, const vx::gguf::Tensor
   rt.ncols = static_cast<int>(ti->shape.at(0));
   rt.nrows = static_cast<int>(ti->shape.size() >= 2 ? ti->shape.at(1) : 1);
   rt.data = mf.tensor_data(*ti);
+  if (vx::quant::nvfp4::is_nvfp4(static_cast<int>(ti->type))) {
+    if (const auto* s2 = mf.tensor(ti->name + ".scale2")) {
+      auto v = read_norm_fp32(mf, s2);
+      if (!v.empty()) rt.scale2 = v[0];
+    }
+    if (const auto* isc = mf.tensor(ti->name + ".input_scale")) {
+      auto v = read_norm_fp32(mf, isc);
+      if (!v.empty()) rt.input_scale = v[0];
+    }
+  }
   return rt;
 }
 
@@ -47,8 +58,24 @@ void encode_matrix_fitq(uint32_t fitq_type, const std::vector<float>& f32, int n
   out.type = fitq_type;
   out.nrows = nrows;
   out.ncols = ncols;
+  out.scale2 = 1.0f;
   const size_t rb = vx::quant::row_bytes(fitq_type, ncols);
   out.owned.resize(static_cast<size_t>(nrows) * rb);
+  if (static_cast<vx::GgmlType>(fitq_type) == vx::GgmlType::GGML_NVFP4) {
+    float gmax = 0.0f;
+    for (float v : f32) gmax = std::max(gmax, std::fabs(v));
+    const float s2 = (gmax > 1e-12f) ? (gmax / (6.0f * 448.0f)) : 1.0f;
+    out.scale2 = s2;
+    const int nb64 = ncols / 64;
+    for (int r = 0; r < nrows; ++r) {
+      const float* row = f32.data() + static_cast<size_t>(r) * ncols;
+      uint8_t* dst = out.owned.data() + static_cast<size_t>(r) * rb;
+      for (int b = 0; b < nb64; ++b) {
+        vx::quant::nvfp4::encode_block_nvfp4(row + b * 64, s2, dst + static_cast<size_t>(b) * 36);
+      }
+    }
+    return;
+  }
 #if defined(AXD_HAVE_CUDA)
   int cur_dev = 0;
   (void)cudaGetDevice(&cur_dev);
@@ -140,6 +167,8 @@ RawTensor slice_raw_rows(const RawTensor& src, int r0, int nrows) {
   dst.type = src.type;
   dst.nrows = nrows;
   dst.ncols = src.ncols;
+  dst.scale2 = src.scale2;
+  dst.input_scale = src.input_scale;
   dst.data = src.ptr() + static_cast<size_t>(r0) * src.row_bytes();
   return dst;
 }
@@ -148,7 +177,7 @@ void ref_matvec(const RawTensor& W, const float* x, float* y) {
   std::vector<float> row(static_cast<size_t>(W.ncols));
   const size_t rb = W.row_bytes();
   for (int r = 0; r < W.nrows; ++r) {
-    vx::quant::dequant_row(W.type, W.ptr() + static_cast<size_t>(r) * rb, W.ncols, row.data());
+    vx::quant::dequant_row_scaled(W.type, W.ptr() + static_cast<size_t>(r) * rb, W.ncols, W.scale2, row.data());
     double s = 0.0;
     for (int k = 0; k < W.ncols; ++k) s += static_cast<double>(row[k]) * x[k];
     y[r] = static_cast<float>(s);
@@ -290,6 +319,7 @@ RawDenseWeights make_synthetic_gemma4_fitq(int n_layer, int n_embd, int n_ff, in
   rw.output_head.type = fitq_type;
   rw.output_head.nrows = n_vocab;
   rw.output_head.ncols = n_embd;
+  rw.output_head.scale2 = rw.token_embd.scale2;
   rw.output_head.data = rw.token_embd.ptr();
   rw.output_norm = rand_norm(static_cast<size_t>(n_embd));
 
@@ -510,9 +540,9 @@ void GoldenCpuReference::forward_token(int32_t token_id, float* logits_out) {
   const float post_eps = s.effective_post_rms_eps();
 
   std::vector<float> x(static_cast<size_t>(s.n_embd));
-  vx::quant::dequant_row(w_.token_embd.type,
-                         w_.token_embd.ptr() + static_cast<size_t>(token_id) * w_.token_embd.row_bytes(),
-                         s.n_embd, x.data());
+  vx::quant::dequant_row_scaled(w_.token_embd.type,
+                                w_.token_embd.ptr() + static_cast<size_t>(token_id) * w_.token_embd.row_bytes(),
+                                s.n_embd, w_.token_embd.scale2, x.data());
   if (s.has_embed_norm) {
     ref_rmsnorm(x.data(), empty_w, s.n_embd, s.rms_eps, false, x.data());
   }
@@ -525,9 +555,9 @@ void GoldenCpuReference::forward_token(int32_t token_id, float* logits_out) {
     const int tot_ple = s.n_layer * s.ple_dim;
     ple_all.assign(static_cast<size_t>(tot_ple), 0.0f);
     std::vector<float> ple_tok(static_cast<size_t>(tot_ple), 0.0f);
-    vx::quant::dequant_row(w_.ple_table.type,
-                           w_.ple_table.ptr() + static_cast<size_t>(token_id) * w_.ple_table.row_bytes(),
-                           tot_ple, ple_tok.data());
+    vx::quant::dequant_row_scaled(w_.ple_table.type,
+                                  w_.ple_table.ptr() + static_cast<size_t>(token_id) * w_.ple_table.row_bytes(),
+                                  tot_ple, w_.ple_table.scale2, ple_tok.data());
     const float tok_sc = std::sqrt(static_cast<float>(s.ple_dim));
     for (float& v : ple_tok) v *= tok_sc;
 

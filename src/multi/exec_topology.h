@@ -1,10 +1,21 @@
 #pragma once
-// Variable-Topology Multi-GPU Dispatch Foundation for AmpereXceed-Dense (`sm_80` / `sm_86`).
-// Pure C++20 header with zero CUDA runtime dependency (builds cleanly under AXD_CUDA=OFF).
+// Wave 3B — Shared Variable-Topology Dispatch Foundation for the Dense 3-Repo Fleet
+// (VoltaXceed-Dense sm_70, AmpereXceed-Dense sm_80/86, BlackwellXceed-Dense sm_100/120/121).
+// Pure C++20 header with zero CUDA runtime dependency (builds cleanly under *_CUDA=OFF).
 //
-// Absorbed from the Dense 3-Repo Fleet (`amperexceed-dense-hyper` / `blackwellxceed-dense-hyper` Wave 3B):
-// classifies single-GPU, 2x NVLink, 2x PCIe P2P, 2x PCIe Mapped-Host Ring, and pipeline topologies from
-// live `vx::probe::PairTopologyInfo` & `GpuInfo` measurements.
+// Probed once at startup from hardware topology (vx::probe::PairTopologyInfo, GpuInfo,
+// SM count, compute capability, NUMA locality, unified memory, and weight VRAM residency)
+// to drive uniform collective, offloading, Split-K, DCP, and speculative draft-length dispatch:
+//   - 1x PCIe (8-32 GB All-VRAM or 3-way hybrid offload)
+//   - 1x Unified Memory SoC (e.g. DGX Spark Grace Blackwell GB10, sm_121, 48 SMs)
+//   - 2x PCIe (P2P tear-free LL8 and non-P2P / IOMMU HostMailbox LL8)
+//   - 2x NVLink (LL16-F16/BF16 multi-CTA)
+//   - 3x odd / mixed asymmetric (TP-3 / PP-3)
+//   - 4x NVLink full mesh
+//   - 4x Cross-NUMA PCIe
+//   - N+K Asymmetric Hybrid (e.g. 4+1, 4+2 NVLink clique + PCIe aux)
+//   - Variable SM counts (GB10 48, Ampere 68-108, Volta 80, Blackwell 128+)
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -16,6 +27,7 @@
 
 namespace axd::multi {
 
+// Logical parallel execution mode for the active dense engine group.
 enum class ParallelMode : uint8_t {
   Single = 0,
   TensorParallel,
@@ -23,6 +35,7 @@ enum class ParallelMode : uint8_t {
   Hybrid
 };
 
+// Physical/logical collective transport class for a rank within its active execution group.
 enum class CommLinkKind : uint8_t {
   SingleGpu = 0,
   NvLinkMesh,
@@ -32,6 +45,7 @@ enum class CommLinkKind : uint8_t {
   UnifiedMemory
 };
 
+// High-level hardware topology regime used for adaptive dispatch and diagnostics.
 enum class TopologyClass : uint8_t {
   SingleGpuPcie = 0,
   UnifiedMemorySoc,
@@ -77,23 +91,24 @@ inline const char* topology_class_name(TopologyClass c) noexcept {
   return "unknown";
 }
 
+// Per-rank runtime execution topology descriptor probed once at engine initialization.
 struct ExecTopologyDesc {
   int rank = 0;
   int world = 1;
   int sm_count = 0;
-  int min_clique_sm_count = 0;
-  int arch_cc = 86;
+  int min_clique_sm_count = 0;      // consensus minimum SM count across all ranks in clique (for heterogeneous GPUs)
+  int arch_cc = 70;                 // compute capability major*10 + minor (70, 80, 86, 100, 120, 121)
   int numa_node = -1;
   CommLinkKind link_kind = CommLinkKind::SingleGpu;
-  bool is_hybrid_clique = false;
-  bool unified_memory = false;
-  double min_p2p_gbs = 0.0;
-  double h2d_gbs = 0.0;
-  double weight_vram_residency = 1.0;
+  bool is_hybrid_clique = false;    // N+K (e.g. 4+1, 4+2 NVLink clique + PCIe aux)
+  bool unified_memory = false;      // true on Grace Blackwell GB10 / DGX Spark / integrated SoC
+  double min_p2p_gbs = 0.0;         // minimum pairwise bidirectional P2P bandwidth across group (GB/s)
+  double h2d_gbs = 0.0;             // measured solo host -> device bandwidth (GB/s)
+  double weight_vram_residency = 1.0;  // 1.0 = All-VRAM, < 1.0 = 3-way PCIe DMA / CPU offload
 
   int effective_collective_sm_count() const noexcept {
     if (min_clique_sm_count > 0) return min_clique_sm_count;
-    return (sm_count > 0) ? sm_count : 82;
+    return (sm_count > 0) ? sm_count : 80;
   }
 
   bool is_offload() const noexcept {
@@ -111,33 +126,42 @@ struct ExecTopologyDesc {
     return world >= 2 && link_kind == CommLinkKind::NvLinkMesh;
   }
 
-  bool supports_p2p_ll128() const noexcept {
+  bool supports_p2p_ll8() const noexcept {
     return world >= 2 &&
            (link_kind == CommLinkKind::PcieP2P || link_kind == CommLinkKind::NvLinkMesh);
   }
+  bool supports_p2p_ll128() const noexcept { return supports_p2p_ll8(); }
 
+  // Decode Context Parallelism (DCP) eligibility: fast P2P/NVLink with >=2 ranks at long context
+  // or when kv_heads is not evenly divisible by world (e.g. odd 3x TP-3).
   bool supports_dcp(int ctx_len, int kv_heads) const noexcept {
     if (world < 2 || !is_fast_p2p()) return false;
     if (ctx_len >= 8192) return true;
     return kv_heads > 0 && (kv_heads % world) != 0;
   }
 
+  // PCIe P2P caps active collective CTAs to <= 8 to avoid root-port WC contention;
+  // NVLink scales across all SMs; SingleGpu/UnifiedMemory/HostMailbox bypass P2P CTAs.
   int recommended_p2p_cta_cap() const noexcept {
     if (world < 2) return 0;
-    if (link_kind == CommLinkKind::PcieP2P) return 16;
-    if (link_kind == CommLinkKind::NvLinkMesh) return (sm_count > 0) ? sm_count : 82;
+    if (link_kind == CommLinkKind::PcieP2P) return 8;
+    if (link_kind == CommLinkKind::NvLinkMesh) return (sm_count > 0) ? sm_count : 80;
     return 0;
   }
 
+  // SM-adaptive Split-K partition count for long-context paged attention (48 / 68 / 80 / 108 / 128+ SMs).
   int recommended_splitk_partitions(int rows, int kv_heads, int n_tok) const noexcept {
     if (n_tok < 128) return 1;
-    const int sms = (sm_count > 0) ? sm_count : 82;
+    const int sms = (sm_count > 0) ? sm_count : 80;
     const int denom = std::max(1, std::max(1, rows) * std::max(1, kv_heads));
     const int max_by_tok = std::max(2, std::min(64, (n_tok + 63) / 64));
     const int target = (sms * 2) / denom;
     return std::clamp(target, 2, max_by_tok);
   }
 
+  // Offload/PCIe rejected-token penalty multiplier for AdaptiveDraftKController:
+  //   (1.0 - weight_vram_residency) * miss_cost_ms / max(h2d_gbs, 1.0)
+  // Returns 0.0 on All-VRAM or UnifiedMemory topologies.
   double offload_reject_penalty(double miss_cost_ms = 8.0) const noexcept {
     if (unified_memory || link_kind == CommLinkKind::UnifiedMemory) return 0.0;
     const double res = std::isfinite(weight_vram_residency)
@@ -150,18 +174,20 @@ struct ExecTopologyDesc {
   }
 };
 
+// Lightweight, CUDA-free per-card input for ExecTopologyDesc construction.
 struct TopologyCardSpec {
   int device = 0;
   int sm_count = 0;
-  int arch_cc = 86;
+  int arch_cc = 70;
   int numa_node = -1;
   bool nvlink = false;
-  bool integrated = false;
+  bool integrated = false;          // true on DGX Spark GB10 (unified LPDDR5X memory)
   double p2p_bw_gbs = 0.0;
   double h2d_gbs = 12.0;
   double weight_vram_residency = 1.0;
 };
 
+// Classify collective link transport from probed pair metadata and parallel execution mode.
 inline CommLinkKind classify_comm_link(int world,
                                        ParallelMode mode,
                                        double min_p2p_gbs,
@@ -178,10 +204,12 @@ inline CommLinkKind classify_comm_link(int world,
   const bool fast_nvlink = (all_nvlink && (min_p2p_gbs <= 0.0 || min_p2p_gbs >= kNvLinkFastP2pThresholdGbs)) ||
                            (min_p2p_gbs >= kNvLinkFastP2pThresholdGbs);
   if (fast_nvlink) return CommLinkKind::NvLinkMesh;
+  // Cross-NUMA PCIe without fast direct P2P uses HostMailbox ring rather than volatile cross-UPI spin.
   if (cross_numa && world >= 4 && min_p2p_gbs < 10.0) return CommLinkKind::HostMailbox;
   return CommLinkKind::PcieP2P;
 }
 
+// Classify a probed ExecTopologyDesc into one of the canonical fleet topology regimes.
 inline TopologyClass classify_topology(const ExecTopologyDesc& d, bool cross_numa = false) noexcept {
   if (d.world <= 1 && !d.is_hybrid_clique) {
     return (d.unified_memory || d.link_kind == CommLinkKind::UnifiedMemory)
@@ -227,6 +255,8 @@ inline const vx::probe::PairTopologyInfo* find_pair_info(
 }
 }  // namespace detail
 
+// Build a runtime ExecTopologyDesc for `rank` within `group_cards`, incorporating optional
+// pairwise probe data (`pairs`), auxiliary PCIe cards (`aux_pcie_cards`), and weight VRAM residency.
 inline ExecTopologyDesc build_exec_topology_desc(
     const std::vector<TopologyCardSpec>& group_cards,
     const std::vector<vx::probe::PairTopologyInfo>& pairs,
@@ -253,7 +283,7 @@ inline ExecTopologyDesc build_exec_topology_desc(
     }
   }
   out.min_clique_sm_count = min_sm > 0 ? min_sm : me.sm_count;
-  out.arch_cc = me.arch_cc > 0 ? me.arch_cc : 86;
+  out.arch_cc = me.arch_cc > 0 ? me.arch_cc : 70;
   out.numa_node = me.numa_node;
   out.unified_memory = me.integrated || (out.arch_cc == 121);
   out.h2d_gbs = std::max(0.0, me.h2d_gbs);
@@ -328,6 +358,7 @@ inline ExecTopologyDesc build_exec_topology_desc(
   return out;
 }
 
+// Adapter for vx::probe::GpuInfo -> TopologyCardSpec.
 inline TopologyCardSpec make_topology_card_from_gpu_info(const vx::probe::GpuInfo& g,
                                                          bool nvlink = false,
                                                          double p2p_bw_gbs = 0.0,

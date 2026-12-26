@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -32,7 +33,7 @@
 #define VX_CK_ALLOC(call) VX_CK(call)
 #endif
 
-namespace vx::mistral5::fitq1 {
+namespace vx::dense_fitq1 {
 namespace {
 
 __device__ constexpr uint32_t kSyAvK[4] = {0x229C08B7u, 0x1721C301u, 0x1CBE79B1u, 0xEF93FDEDu};
@@ -512,6 +513,23 @@ inline int fitq1_device_sm_count() {
   return v;
 }
 
+inline int fitq1_device_cc() {
+  static std::array<std::atomic<int>, 16> cached{};
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) return 0;
+  if (dev >= 16) return vx::gpu::device_arch_traits(dev).cc;
+  int v = cached[static_cast<size_t>(dev)].load(std::memory_order_relaxed);
+  if (v == 0) {
+    v = vx::gpu::device_arch_traits(dev).cc;
+    cached[static_cast<size_t>(dev)].store(v, std::memory_order_relaxed);
+  }
+  return v;
+}
+
+inline bool fitq1_device_sm80_ok() {
+  return fitq1_device_cc() >= 75;
+}
+
 inline int fitq1_device_max_optin_smem() {
   static std::array<int, 16> cached{};
   int dev = 0;
@@ -783,40 +801,42 @@ inline Fitq1Imma4Scratch get_fitq1_imma4_scratch(int R, int K, cudaStream_t s = 
   return alloc_fitq1_imma4_for_entry(entry, R, K, s);
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
 template <int CODE>
 struct Fitq1S4Traits;
 
 template <> struct Fitq1S4Traits<kCodeT2> {
-  static constexpr float kStep = 16.0f;
-  static constexpr bool kHasBiasRem = true;
-  static constexpr float kBiasOverStep = (135.5f - static_cast<float>(CodeTraits<kCodeT2>::c256) / 256.0f) / 16.0f;
+  [[maybe_unused]] static constexpr float kStep = 16.0f;
+  [[maybe_unused]] static constexpr bool kHasBiasRem = true;
+  [[maybe_unused]] static constexpr float kBiasOverStep = (135.5f - static_cast<float>(CodeTraits<kCodeT2>::c256) / 256.0f) / 16.0f;
 };
 template <> struct Fitq1S4Traits<kCodeT2P5> {
-  static constexpr float kStep = 16.0f;
-  static constexpr bool kHasBiasRem = true;
-  static constexpr float kBiasOverStep = (135.5f - static_cast<float>(CodeTraits<kCodeT2P5>::c256) / 256.0f) / 16.0f;
+  [[maybe_unused]] static constexpr float kStep = 16.0f;
+  [[maybe_unused]] static constexpr bool kHasBiasRem = true;
+  [[maybe_unused]] static constexpr float kBiasOverStep = (135.5f - static_cast<float>(CodeTraits<kCodeT2P5>::c256) / 256.0f) / 16.0f;
 };
 template <> struct Fitq1S4Traits<kCodeT3> {
-  static constexpr float kStep = 16.0f;
-  static constexpr bool kHasBiasRem = true;
-  static constexpr float kBiasOverStep = (135.5f - static_cast<float>(CodeTraits<kCodeT3>::c256) / 256.0f) / 16.0f;
+  [[maybe_unused]] static constexpr float kStep = 16.0f;
+  [[maybe_unused]] static constexpr bool kHasBiasRem = true;
+  [[maybe_unused]] static constexpr float kBiasOverStep = (135.5f - static_cast<float>(CodeTraits<kCodeT3>::c256) / 256.0f) / 16.0f;
 };
 template <> struct Fitq1S4Traits<kCodeT3P5> {
-  static constexpr float kStep = 3.0f;
-  static constexpr bool kHasBiasRem = false;
+  [[maybe_unused]] static constexpr float kStep = 3.0f;
+  [[maybe_unused]] static constexpr bool kHasBiasRem = false;
 };
 template <> struct Fitq1S4Traits<kCodeT4> {
-  static constexpr float kStep = 4.0f;
-  static constexpr bool kHasBiasRem = false;
+  [[maybe_unused]] static constexpr float kStep = 4.0f;
+  [[maybe_unused]] static constexpr bool kHasBiasRem = false;
 };
 template <> struct Fitq1S4Traits<kCodeT5> {
-  static constexpr float kStep = 16.0f;
-  static constexpr bool kHasBiasRem = false;
+  [[maybe_unused]] static constexpr float kStep = 16.0f;
+  [[maybe_unused]] static constexpr bool kHasBiasRem = false;
 };
 template <> struct Fitq1S4Traits<kCodeT6> {
-  static constexpr float kStep = 16.0f;
-  static constexpr bool kHasBiasRem = false;
+  [[maybe_unused]] static constexpr float kStep = 16.0f;
+  [[maybe_unused]] static constexpr bool kHasBiasRem = false;
 };
+#endif
 
 __device__ __forceinline__ uint32_t fitq1_pack8_i8_to_s4(uint32_t w0, uint32_t w1, float inv, int32_t& sum_acc) {
   int v[8];
@@ -2618,6 +2638,26 @@ __global__ void __launch_bounds__(512, 2) m5_fitq1_rot512_a8_512t_kernel(
 #pragma unroll
       for (int j = 0; j < 16; ++j) r[j] = __ldg(xrow + base + j);
     }
+    if (grow) {
+      if (g_align16) {
+        const float4* g4 = reinterpret_cast<const float4*>(grow + base);
+        const float4 gv0 = __ldg(g4 + 0);
+        const float4 gv1 = __ldg(g4 + 1);
+        const float4 gv2 = __ldg(g4 + 2);
+        const float4 gv3 = __ldg(g4 + 3);
+        r[0] *= 1.0f / (1.0f + expf(-gv0.x)); r[1] *= 1.0f / (1.0f + expf(-gv0.y));
+        r[2] *= 1.0f / (1.0f + expf(-gv0.z)); r[3] *= 1.0f / (1.0f + expf(-gv0.w));
+        r[4] *= 1.0f / (1.0f + expf(-gv1.x)); r[5] *= 1.0f / (1.0f + expf(-gv1.y));
+        r[6] *= 1.0f / (1.0f + expf(-gv1.z)); r[7] *= 1.0f / (1.0f + expf(-gv1.w));
+        r[8] *= 1.0f / (1.0f + expf(-gv2.x)); r[9] *= 1.0f / (1.0f + expf(-gv2.y));
+        r[10] *= 1.0f / (1.0f + expf(-gv2.z)); r[11] *= 1.0f / (1.0f + expf(-gv2.w));
+        r[12] *= 1.0f / (1.0f + expf(-gv3.x)); r[13] *= 1.0f / (1.0f + expf(-gv3.y));
+        r[14] *= 1.0f / (1.0f + expf(-gv3.z)); r[15] *= 1.0f / (1.0f + expf(-gv3.w));
+      } else {
+#pragma unroll
+        for (int j = 0; j < 16; ++j) r[j] *= 1.0f / (1.0f + expf(-__ldg(grow + base + j)));
+      }
+    }
     const uint32_t sw = sign_in ? __ldg(sign_in + (base >> 5)) : 0u;
     const int sh = (lane & 1) << 4;
 #pragma unroll
@@ -3754,7 +3794,7 @@ __global__ void __launch_bounds__(128) m5_fitq1_moe_inv_rot_kernel(
       v2 = hi ? (p2 - v2) : (v2 + p2);
       v3 = hi ? (p3 - v3) : (v3 + p3);
     }
-    const float inv_s = rsqrtf(static_cast<float>(rot_out));
+    const float inv_s = __fdiv_rn(1.0f, sqrtf(static_cast<float>(rot_out)));
     v0 *= inv_s; v1 *= inv_s; v2 *= inv_s; v3 *= inv_s;
   }
 
@@ -4032,7 +4072,7 @@ __global__ void __launch_bounds__(256, 4) m5_fitq1_packed_imma_ks_kernel(
     const int32_t* __restrict__ x_sum,
     int R, int M, int K, bool add_to_y, Fitq1OutSeg4 segs,
     int gz = 1, int32_t* __restrict__ split_ws = nullptr, unsigned int* __restrict__ split_cnt = nullptr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   using T = CodeTraits<CODE>;
   constexpr int kTrPerCta = 8 / KS;
   constexpr int kMaxTok = NTILES * 8;
@@ -4193,7 +4233,7 @@ __global__ void __launch_bounds__(128, 4) m5_fitq1_packed_imma_kernel(
     float unit, const int8_t* __restrict__ x_i8, const float* __restrict__ x_scale,
     const int32_t* __restrict__ x_sum,
     int R, int M, int K, bool add_to_y, Fitq1OutSeg4 segs) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   using T = CodeTraits<CODE>;
   alignas(16) __shared__ uint32_t sm_tile[4][2][T::W];
 
@@ -4478,7 +4518,7 @@ __global__ void __launch_bounds__(128, 4) m5_fitq1_plain8_imma_kernel(
     const int32_t* __restrict__ x_sum,
     int R, int M, int K, int ld_y, bool add_to_y, float* __restrict__ y_out,
     float* __restrict__ y2 = nullptr, int ld_y2 = 0, int split_m = 0) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
   const int lane = tid & 31;
@@ -4593,7 +4633,7 @@ __global__ void __launch_bounds__(256, 4) m5_fitq1_plain8_imma_tiled_kernel(
     const int32_t* __restrict__ x_sum,
     int R, int M, int K, int ld_y, bool add_to_y, float* __restrict__ y_out,
     float* __restrict__ y2 = nullptr, int ld_y2 = 0, int split_m = 0) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   alignas(16) __shared__ uint8_t sm_a[64][32];
   alignas(16) __shared__ int8_t sm_b[128][32];
 
@@ -4732,47 +4772,29 @@ __global__ void __launch_bounds__(256, 4) m5_fitq1_plain8_imma_tiled_kernel(
 #endif
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
 // 2-stage cp.async.cg.16B + ldmatrix + L2-swizzled 128x128x64 Ampere INT8 Tensor Core GEMM for Plain8 prefill.
 // 32/32 bank-conflict-free swizzle (k16 ^ ((row >> 1) & 3)), 32 MMAs per K=64 stage, 100% DMA-compute overlap!
 __device__ __forceinline__ void fitq1_cp_async_cg_16(void* smem_ptr, const void* gmem_ptr, int src_bytes) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(saddr), "l"(gmem_ptr), "r"(src_bytes));
-#else
-  if (src_bytes == 16) *reinterpret_cast<uint4*>(smem_ptr) = *reinterpret_cast<const uint4*>(gmem_ptr);
-  else *reinterpret_cast<uint4*>(smem_ptr) = make_uint4(0u, 0u, 0u, 0u);
-#endif
+  vx::gpu::cp_async_cg_16B_pred(smem_ptr, gmem_ptr, src_bytes != 0);
 }
 
 __device__ __forceinline__ void fitq1_cp_async_ca_16(void* smem_ptr, const void* gmem_ptr, int src_bytes) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-  asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n" :: "r"(saddr), "l"(gmem_ptr), "r"(src_bytes));
-#else
-  if (src_bytes == 16) *reinterpret_cast<uint4*>(smem_ptr) = *reinterpret_cast<const uint4*>(gmem_ptr);
-  else *reinterpret_cast<uint4*>(smem_ptr) = make_uint4(0u, 0u, 0u, 0u);
-#endif
+  vx::gpu::cp_async_ca_16B_pred(smem_ptr, gmem_ptr, src_bytes != 0);
 }
 
 __device__ __forceinline__ void fitq1_ldmatrix_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3,
                                                   const void* smem_ptr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
                : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(saddr));
-#else
-  (void)smem_ptr; r0 = r1 = r2 = r3 = 0u;
-#endif
 }
 
 __device__ __forceinline__ void fitq1_ldmatrix_x2(uint32_t& r0, uint32_t& r1, const void* smem_ptr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
   asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n" : "=r"(r0), "=r"(r1) : "r"(saddr));
-#else
-  (void)smem_ptr; r0 = r1 = 0u;
-#endif
 }
+#endif
 
 // High-throughput Dense Ampere 128x64x32 FITQ 1.0 IMMA Kernel (Medium Batch / Small-M Prefill):
 // - 8-warp 3-stage 1-commit `cp.async.cg.16B` sm_b[3][64][32] + compact <= 9.7 KiB SMEM (preserves full 96 KiB L1!)
@@ -4786,7 +4808,7 @@ __global__ void __launch_bounds__(256, 2) m5_fitq1_packed_imma_128x64_kernel(
     const int32_t* __restrict__ x_sum,
     int R, int M, int K, bool add_to_y, Fitq1OutSeg4 segs,
     int gz = 1, int32_t* __restrict__ split_ws = nullptr, unsigned int* __restrict__ split_cnt = nullptr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   using T = CodeTraits<CODE>;
   union SmemUnion {
     struct {
@@ -4858,7 +4880,7 @@ __global__ void __launch_bounds__(256, 2) m5_fitq1_packed_imma_128x64_kernel(
       const int8_t* src = valid ? (x_i8 + static_cast<int64_t>(r_base + r) * K + k_base + (k16 << 4)) : x_i8;
       fitq1_cp_async_cg_16(&sm.kloop.b[st][r][k16_swz << 4], src, valid ? 16 : 0);
     }
-    asm volatile("cp.async.commit_group;\n");
+    vx::gpu::cp_async_commit();
   };
 
   if (tc_start < tc_end) {
@@ -4877,9 +4899,9 @@ __global__ void __launch_bounds__(256, 2) m5_fitq1_packed_imma_128x64_kernel(
     uint32_t a2 = p_lo.decode(sm_t1);
     uint32_t a3 = p_lo.decode_hi(sm_t1);
     if (tc_start + 2 < tc_end) {
-      asm volatile("cp.async.wait_group 1;\n");
+      vx::gpu::cp_async_wait<1>();
     } else {
-      asm volatile("cp.async.wait_group 0;\n");
+      vx::gpu::cp_async_wait<0>();
     }
     __syncthreads();
 
@@ -4946,9 +4968,9 @@ __global__ void __launch_bounds__(256, 2) m5_fitq1_packed_imma_128x64_kernel(
 
       if (has_next) {
         if (has_next2) {
-          asm volatile("cp.async.wait_group 1;\n");
+          vx::gpu::cp_async_wait<1>();
         } else {
-          asm volatile("cp.async.wait_group 0;\n");
+          vx::gpu::cp_async_wait<0>();
         }
         __syncthreads();
         a0 = na0; a1 = na1; a2 = na2; a3 = na3;
@@ -5122,7 +5144,7 @@ __global__ void __launch_bounds__(256, 2) m5_fitq1_packed_imma_128x128_kernel(
     const int32_t* __restrict__ x_sum,
     int R, int M, int K, bool add_to_y, Fitq1OutSeg4 segs,
     int gz = 1, int32_t* __restrict__ split_ws = nullptr, unsigned int* __restrict__ split_cnt = nullptr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   using T = CodeTraits<CODE>;
   union SmemUnion {
     struct {
@@ -5221,7 +5243,7 @@ __global__ void __launch_bounds__(256, 2) m5_fitq1_packed_imma_128x128_kernel(
       const int8_t* bp = bv ? (x_i8 + static_cast<int64_t>(r_base + r) * K + k_base + (k16 << 4)) : x_i8;
       fitq1_cp_async_cg_16(&sm.kloop.b[dst_st][r][k16_swz << 4], bp, bv ? 16 : 0);
     }
-    asm volatile("cp.async.commit_group;\n");
+    vx::gpu::cp_async_commit();
   };
 
   const int a_ld_r = wm * 64 + (lane & 15);
@@ -5238,7 +5260,7 @@ __global__ void __launch_bounds__(256, 2) m5_fitq1_packed_imma_128x128_kernel(
     decode_pair_to_a(0, 0, v0);
     __syncwarp();
     decode_pair_to_a(0, 2, v1);
-    asm volatile("cp.async.wait_group 0;\n");
+    vx::gpu::cp_async_wait<0>();
     __syncthreads();
 
     int st = 0;
@@ -5345,7 +5367,7 @@ __global__ void __launch_bounds__(256, 2) m5_fitq1_packed_imma_128x128_kernel(
       }
 
       if (has_next) {
-        asm volatile("cp.async.wait_group 0;\n");
+        vx::gpu::cp_async_wait<0>();
         __syncthreads();
         st = next_st;
       }
@@ -5527,7 +5549,7 @@ __global__ void __launch_bounds__(256, 2) m5_fitq1_packed_imma4_64x256_kernel(
     const uint8_t* __restrict__ x_s4, const float* __restrict__ x_rscale, const int32_t* __restrict__ x_rsum,
     int R, int M, int K, bool add_to_y, Fitq1OutSeg4 segs,
     int gz = 1, int32_t* __restrict__ split_ws = nullptr, unsigned int* __restrict__ split_cnt = nullptr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   using T = CodeTraits<CODE>;
   using S4 = Fitq1S4Traits<CODE>;
   union SmemUnion {
@@ -5629,7 +5651,7 @@ __global__ void __launch_bounds__(256, 2) m5_fitq1_packed_imma4_64x256_kernel(
       const uint8_t* bp = bv ? (x_s4 + static_cast<int64_t>(r_base + r) * k_half + k_byte_base + (k16 << 4)) : x_s4;
       fitq1_cp_async_cg_16(&sm.kloop.b[dst_st][r][k16_swz << 4], bp, bv ? 16 : 0);
     }
-    asm volatile("cp.async.commit_group;\n");
+    vx::gpu::cp_async_commit();
   };
 
   const int a_ld_r = wm * 32 + (lane & 15);
@@ -5650,7 +5672,7 @@ __global__ void __launch_bounds__(256, 2) m5_fitq1_packed_imma4_64x256_kernel(
     decode_pair_to_a_s4(0, w_k16_base + 0, v0);
     __syncwarp();
     decode_pair_to_a_s4(0, w_k16_base + 1, v1);
-    asm volatile("cp.async.wait_group 0;\n");
+    vx::gpu::cp_async_wait<0>();
     __syncthreads();
 
     int st = 0;
@@ -5770,7 +5792,7 @@ __global__ void __launch_bounds__(256, 2) m5_fitq1_packed_imma4_64x256_kernel(
       }
 
       if (has_next) {
-        asm volatile("cp.async.wait_group 0;\n");
+        vx::gpu::cp_async_wait<0>();
         __syncthreads();
         st = next_st;
       }
@@ -5935,7 +5957,7 @@ __global__ void __launch_bounds__(256, 2) m5_fitq1_packed_imma4_128x128_kernel(
     const uint8_t* __restrict__ x_s4, const float* __restrict__ x_rscale, const int32_t* __restrict__ x_rsum,
     int R, int M, int K, bool add_to_y, Fitq1OutSeg4 segs,
     int gz = 1, int32_t* __restrict__ split_ws = nullptr, unsigned int* __restrict__ split_cnt = nullptr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   using T = CodeTraits<CODE>;
   using S4 = Fitq1S4Traits<CODE>;
   union SmemUnion {
@@ -6045,7 +6067,7 @@ __global__ void __launch_bounds__(256, 2) m5_fitq1_packed_imma4_128x128_kernel(
       const uint8_t* bp = bv ? (x_s4 + static_cast<int64_t>(r_base + r) * k_half + k_byte_base + (k16 << 4)) : x_s4;
       fitq1_cp_async_cg_16(&sm.kloop.b[dst_st][r][k16_swz << 4], bp, bv ? 16 : 0);
     }
-    asm volatile("cp.async.commit_group;\n");
+    vx::gpu::cp_async_commit();
   };
 
   const int a_ld_r = wm * 64 + (lane & 15);
@@ -6070,7 +6092,7 @@ __global__ void __launch_bounds__(256, 2) m5_fitq1_packed_imma4_128x128_kernel(
     decode_pair_to_a_s4(0, 2, vp);
     __syncwarp();
     decode_pair_to_a_s4(0, 3, vn);
-    asm volatile("cp.async.wait_group 0;\n");
+    vx::gpu::cp_async_wait<0>();
     __syncthreads();
 
     int st = 0;
@@ -6199,7 +6221,7 @@ __global__ void __launch_bounds__(256, 2) m5_fitq1_packed_imma4_128x128_kernel(
       }
 
       if (has_next) {
-        asm volatile("cp.async.wait_group 0;\n");
+        vx::gpu::cp_async_wait<0>();
         __syncthreads();
         st = next_st;
       }
@@ -6391,12 +6413,12 @@ __global__ void __launch_bounds__(256, 4) m5_fitq1_packed_imma_128x16_kernel(
     const int32_t* __restrict__ x_sum,
     int R, int M, int K, bool add_to_y, Fitq1OutSeg4 segs,
     int gz = 1, int32_t* __restrict__ split_ws = nullptr, unsigned int* __restrict__ split_cnt = nullptr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   using T = CodeTraits<CODE>;
   constexpr int kMaxR = NTILES * 8;
   constexpr int kBTiles = (NTILES == 2) ? 8 : 4;       // 128 cols (full 128B L2 line!) for R<=16, 64 cols for R<=32
   constexpr int kWTiles = 4;                           // 4 tiles (64 cols) for all t2..t6 (<=16.6 KiB, 4 CTAs/SM w/ c100 for t6!)
-  constexpr int kSubSteps = kBTiles / kWTiles;         // 2 (t2..t5) or 4 (t6) independent warp steps per __syncthreads()!
+  constexpr int kSubSteps = kBTiles / kWTiles;         // 2 (R<=16) or 1 (R=17..32) independent warp steps per __syncthreads()!
   constexpr int kStageWords = kWTiles * T::W;
   constexpr int kBCols = kBTiles * 16;
   static_assert((kStageWords & 3) == 0, "kStageWords must be 16B-aligned");
@@ -6485,8 +6507,8 @@ __global__ void __launch_bounds__(256, 4) m5_fitq1_packed_imma_128x16_kernel(
   if (tc_start < tc_end) {
     issue_b(0, tc_start, min(kBTiles, tc_end - tc_start));
     issue_w(0, tc_start, min(kWTiles, tc_end - tc_start));
-    asm volatile("cp.async.commit_group;\n");
-    asm volatile("cp.async.wait_group 0;\n");
+    vx::gpu::cp_async_commit();
+    vx::gpu::cp_async_wait<0>();
     __syncthreads();
 
     int st_b = 0;
@@ -6509,13 +6531,13 @@ __global__ void __launch_bounds__(256, 4) m5_fitq1_packed_imma_128x16_kernel(
         const bool defer_b = (kSubSteps > 1) && load_nb && has_next_w;
         if (defer_b) {
           issue_w(st_t ^ 1, next_tc, min(kWTiles, tc_end - next_tc));
-          asm volatile("cp.async.commit_group;\n");
+          vx::gpu::cp_async_commit();
           issue_b(st_b ^ 1, next_tcb, next_nb);
-          asm volatile("cp.async.commit_group;\n");
+          vx::gpu::cp_async_commit();
         } else {
           if (load_nb) issue_b(st_b ^ 1, next_tcb, next_nb);
           if (has_next_w) issue_w(st_t ^ 1, next_tc, min(kWTiles, tc_end - next_tc));
-          if (load_nb || has_next_w) asm volatile("cp.async.commit_group;\n");
+          if (load_nb || has_next_w) vx::gpu::cp_async_commit();
         }
 
         const int k16_sub = sub * kWTiles;
@@ -6590,9 +6612,9 @@ __global__ void __launch_bounds__(256, 4) m5_fitq1_packed_imma_128x16_kernel(
         }
 
         if (defer_b) {
-          asm volatile("cp.async.wait_group 1;\n");
+          vx::gpu::cp_async_wait<1>();
         } else if (load_nb || has_next_w) {
-          asm volatile("cp.async.wait_group 0;\n");
+          vx::gpu::cp_async_wait<0>();
         }
         if (has_next_w) __syncwarp();
         st_t ^= 1;
@@ -6765,11 +6787,11 @@ __global__ void __launch_bounds__(256, 4) m5_fitq1_packed_dp4a_128_kernel(
     const int32_t* __restrict__ x_sum,
     int R, int M, int K, bool add_to_y, Fitq1OutSeg4 segs,
     int gz = 1, int32_t* __restrict__ split_ws = nullptr, unsigned int* __restrict__ split_cnt = nullptr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   using T = CodeTraits<CODE>;
   constexpr int kTiles = 4;
   constexpr int kBatchW = kTiles * T::W;
-  constexpr int kLoadChunks = kBatchW >> 2;  // 16..40 -> 1..2 cp.async.cg.16B per lane!
+  constexpr int kLoadChunks = kBatchW >> 2;  // 16..48 -> 1..2 cp.async.cg.16B per lane!
 
   union SmemUnion {
     alignas(16) uint32_t tile[8][2][kBatchW];
@@ -6826,7 +6848,7 @@ __global__ void __launch_bounds__(256, 4) m5_fitq1_packed_dp4a_128_kernel(
         fitq1_cp_async_cg_16(sm.tile[warp][st_idx] + (c << 2), gsrc, 16);
       }
     }
-    asm volatile("cp.async.commit_group;\n");
+    vx::gpu::cp_async_commit();
   };
 
   for (int r0 = 0; r0 < R; r0 += R_BLK) {
@@ -6843,9 +6865,9 @@ __global__ void __launch_bounds__(256, 4) m5_fitq1_packed_dp4a_128_kernel(
         const bool has_next = (b + 1 < b_end);
         if (has_next) {
           issue_batch(st ^ 1, b + 1);
-          asm volatile("cp.async.wait_group 1;\n");
+          vx::gpu::cp_async_wait<1>();
         } else {
-          asm volatile("cp.async.wait_group 0;\n");
+          vx::gpu::cp_async_wait<0>();
         }
         __syncwarp();
 
@@ -6980,7 +7002,7 @@ __global__ void __launch_bounds__(128, 3) m5_fitq1_plain8_imma_r32_kernel(
     const int32_t* __restrict__ x_sum,
     int R, int M, int K, int ld_y, bool add_to_y, float* __restrict__ y_out,
     float* __restrict__ y2 = nullptr, int ld_y2 = 0, int split_m = 0) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   constexpr int kMaxR = NTILES * 8;
   alignas(16) __shared__ uint8_t sm_a[3][64][128];   // 24 KB (3-stage 128B-coalesced cp.async.cg.16B)
   alignas(16) __shared__ int8_t sm_b[3][kMaxR][128]; // 6 KB (NTILES=2 -> 30KB -> 3 CTAs/SM) or 12 KB (NTILES=4 -> 2 CTAs/SM)
@@ -7023,7 +7045,7 @@ __global__ void __launch_bounds__(128, 3) m5_fitq1_plain8_imma_r32_kernel(
       const int8_t* bp = ok ? (x_i8 + static_cast<int64_t>(r) * K + k_off) : x_i8;
       fitq1_cp_async_ca_16(&sm_b[st][r][k16_swz << 4], bp, ok ? 16 : 0);
     }
-    asm volatile("cp.async.commit_group;\n");
+    vx::gpu::cp_async_commit();
   };
 
   const int a_ld_r = warp * 16 + (lane & 15);
@@ -7035,9 +7057,9 @@ __global__ void __launch_bounds__(128, 3) m5_fitq1_plain8_imma_r32_kernel(
   load_stage(0, 0);
   if (128 < K) {
     load_stage(1, 128);
-    asm volatile("cp.async.wait_group 1;\n");
+    vx::gpu::cp_async_wait<1>();
   } else {
-    asm volatile("cp.async.wait_group 0;\n");
+    vx::gpu::cp_async_wait<0>();
   }
   __syncthreads();
 
@@ -7070,9 +7092,9 @@ __global__ void __launch_bounds__(128, 3) m5_fitq1_plain8_imma_r32_kernel(
     }
     if (k + 128 < K) {
       if (has_next2) {
-        asm volatile("cp.async.wait_group 1;\n");
+        vx::gpu::cp_async_wait<1>();
       } else {
-        asm volatile("cp.async.wait_group 0;\n");
+        vx::gpu::cp_async_wait<0>();
       }
       __syncthreads();
     }
@@ -7140,7 +7162,7 @@ __global__ void __launch_bounds__(256, 2) m5_fitq1_plain8_imma_cpasync_kernel(
     const int32_t* __restrict__ x_sum,
     int R, int M, int K, int ld_y, bool add_to_y, float* __restrict__ y_out,
     float* __restrict__ y2 = nullptr, int ld_y2 = 0, int split_m = 0) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   union SmemUnion {
     struct {
       alignas(16) uint8_t a[2][128][64];  // 16 KB
@@ -7208,7 +7230,7 @@ __global__ void __launch_bounds__(256, 2) m5_fitq1_plain8_imma_cpasync_kernel(
       fitq1_cp_async_cg_16(&sm.kloop.a[st][r][k16_swz << 4], ap, av ? 16 : 0);
       fitq1_cp_async_cg_16(&sm.kloop.b[st][r][k16_swz << 4], bp, bv ? 16 : 0);
     }
-    asm volatile("cp.async.commit_group;\n");
+    vx::gpu::cp_async_commit();
   };
 
   const int a_ld_r = wm * 64 + (lane & 15);
@@ -7223,9 +7245,9 @@ __global__ void __launch_bounds__(256, 2) m5_fitq1_plain8_imma_cpasync_kernel(
     const bool has_next = (k + 64 < K);
     if (has_next) {
       load_stage(st ^ 1, k + 64);
-      asm volatile("cp.async.wait_group 1;\n");
+      vx::gpu::cp_async_wait<1>();
     } else {
-      asm volatile("cp.async.wait_group 0;\n");
+      vx::gpu::cp_async_wait<0>();
     }
     __syncthreads();
 
@@ -7339,7 +7361,6 @@ __global__ void __launch_bounds__(256, 2) m5_fitq1_plain8_imma_cpasync_kernel(
 #endif
 }
 
-
 // Bit-exact FITQ 1.0 packed tile -> row-major uint8_t[M, K] unpacker (1 warp / 16x16 tile, 4 warps / CTA).
 template <int CODE>
 __global__ void __launch_bounds__(128) m5_fitq1_unpack_packed_to_u8_kernel(
@@ -7380,7 +7401,7 @@ __global__ void __launch_bounds__(256, 4) m5_fitq1_plain8_dp4a_128_segs_kernel(
     const int32_t* __restrict__ x_sum,
     int M, int K, bool add_to_y, Fitq1OutSeg4 segs,
     int gz = 1, int32_t* __restrict__ split_ws = nullptr, unsigned int* __restrict__ split_cnt = nullptr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   alignas(16) __shared__ float sm_ep[132];
   __shared__ int sm_is_last;
 
@@ -7542,7 +7563,7 @@ __global__ void __launch_bounds__(128, (NTILES <= 2) ? 3 : 2) m5_fitq1_plain8_im
     const int8_t* __restrict__ x_i8, const float* __restrict__ x_scale,
     const int32_t* __restrict__ x_sum,
     int R, int M, int K, bool add_to_y, Fitq1OutSeg4 segs) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   constexpr int kMaxR = NTILES * 8;
   alignas(16) __shared__ uint8_t sm_a[3][64][128];
   alignas(16) __shared__ int8_t sm_b[3][kMaxR][128];
@@ -7585,7 +7606,7 @@ __global__ void __launch_bounds__(128, (NTILES <= 2) ? 3 : 2) m5_fitq1_plain8_im
       const int8_t* bp = ok ? (x_i8 + static_cast<int64_t>(r) * K + k_off) : x_i8;
       fitq1_cp_async_ca_16(&sm_b[st][r][k16_swz << 4], bp, ok ? 16 : 0);
     }
-    asm volatile("cp.async.commit_group;\n");
+    vx::gpu::cp_async_commit();
   };
 
   const int a_ld_r = warp * 16 + (lane & 15);
@@ -7597,9 +7618,9 @@ __global__ void __launch_bounds__(128, (NTILES <= 2) ? 3 : 2) m5_fitq1_plain8_im
   load_stage(0, 0);
   if (128 < K) {
     load_stage(1, 128);
-    asm volatile("cp.async.wait_group 1;\n");
+    vx::gpu::cp_async_wait<1>();
   } else {
-    asm volatile("cp.async.wait_group 0;\n");
+    vx::gpu::cp_async_wait<0>();
   }
   __syncthreads();
 
@@ -7632,9 +7653,9 @@ __global__ void __launch_bounds__(128, (NTILES <= 2) ? 3 : 2) m5_fitq1_plain8_im
     }
     if (k + 128 < K) {
       if (has_next2) {
-        asm volatile("cp.async.wait_group 1;\n");
+        vx::gpu::cp_async_wait<1>();
       } else {
-        asm volatile("cp.async.wait_group 0;\n");
+        vx::gpu::cp_async_wait<0>();
       }
       __syncthreads();
     }
@@ -7689,7 +7710,7 @@ __global__ void __launch_bounds__(256, 2) m5_fitq1_plain8_imma_cpasync_segs_kern
     const int8_t* __restrict__ x_i8, const float* __restrict__ x_scale,
     const int32_t* __restrict__ x_sum,
     int R, int M, int K, bool add_to_y, Fitq1OutSeg4 segs) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   union SmemUnion {
     struct {
       alignas(16) uint8_t a[2][128][64];
@@ -7756,7 +7777,7 @@ __global__ void __launch_bounds__(256, 2) m5_fitq1_plain8_imma_cpasync_segs_kern
       fitq1_cp_async_cg_16(&sm.kloop.a[st][r][k16_swz << 4], ap, av ? 16 : 0);
       fitq1_cp_async_cg_16(&sm.kloop.b[st][r][k16_swz << 4], bp, bv ? 16 : 0);
     }
-    asm volatile("cp.async.commit_group;\n");
+    vx::gpu::cp_async_commit();
   };
 
   const int a_ld_r = wm * 64 + (lane & 15);
@@ -7771,9 +7792,9 @@ __global__ void __launch_bounds__(256, 2) m5_fitq1_plain8_imma_cpasync_segs_kern
     const bool has_next = (k + 64 < K);
     if (has_next) {
       load_stage(st ^ 1, k + 64);
-      asm volatile("cp.async.wait_group 1;\n");
+      vx::gpu::cp_async_wait<1>();
     } else {
-      asm volatile("cp.async.wait_group 0;\n");
+      vx::gpu::cp_async_wait<0>();
     }
     __syncthreads();
     if (bn0 + wn * 32 < R) {
@@ -7875,7 +7896,7 @@ __global__ void __launch_bounds__(256, 2) m5_fitq1_plain8_imma_lm_argmax_stage1_
     const int32_t* __restrict__ x_sum,
     int R, int V_local, int v0, int K,
     float* __restrict__ blk_val, int32_t* __restrict__ blk_idx) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   union SmemUnion {
     struct {
       alignas(16) uint8_t a[2][128][64];
@@ -7946,7 +7967,7 @@ __global__ void __launch_bounds__(256, 2) m5_fitq1_plain8_imma_lm_argmax_stage1_
       fitq1_cp_async_cg_16(&sm.kloop.a[st][r][k16_swz << 4], ap, av ? 16 : 0);
       fitq1_cp_async_cg_16(&sm.kloop.b[st][r][k16_swz << 4], bp, bv ? 16 : 0);
     }
-    asm volatile("cp.async.commit_group;\n");
+    vx::gpu::cp_async_commit();
   };
 
   const int a_ld_r = wm * 64 + (lane & 15);
@@ -7961,9 +7982,9 @@ __global__ void __launch_bounds__(256, 2) m5_fitq1_plain8_imma_lm_argmax_stage1_
     const bool has_next = (k + 64 < K);
     if (has_next) {
       load_stage(st ^ 1, k + 64);
-      asm volatile("cp.async.wait_group 1;\n");
+      vx::gpu::cp_async_wait<1>();
     } else {
-      asm volatile("cp.async.wait_group 0;\n");
+      vx::gpu::cp_async_wait<0>();
     }
     __syncthreads();
 
@@ -8088,7 +8109,7 @@ __global__ void __launch_bounds__(128, (NTILES <= 2) ? 3 : 2) m5_fitq1_plain8_im
     const int32_t* __restrict__ x_sum,
     int R, int V_local, int v0, int K,
     float* __restrict__ blk_val, int32_t* __restrict__ blk_idx) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   constexpr int kMaxR = NTILES * 8;
   union SmemUnion {
     struct {
@@ -8178,15 +8199,15 @@ __global__ void __launch_bounds__(128, (NTILES <= 2) ? 3 : 2) m5_fitq1_plain8_im
         const int8_t* bp = ok ? (x_i8 + static_cast<int64_t>(r) * K + k_off) : x_i8;
         fitq1_cp_async_ca_16(&sm.kloop.b[st][r][k16_swz << 4], bp, ok ? 16 : 0);
       }
-      asm volatile("cp.async.commit_group;\n");
+      vx::gpu::cp_async_commit();
     };
 
     load_stage(0, 0);
     if (128 < K) {
       load_stage(1, 128);
-      asm volatile("cp.async.wait_group 1;\n");
+      vx::gpu::cp_async_wait<1>();
     } else {
-      asm volatile("cp.async.wait_group 0;\n");
+      vx::gpu::cp_async_wait<0>();
     }
     __syncthreads();
 
@@ -8219,9 +8240,9 @@ __global__ void __launch_bounds__(128, (NTILES <= 2) ? 3 : 2) m5_fitq1_plain8_im
       }
       if (k + 128 < K) {
         if (has_next2) {
-          asm volatile("cp.async.wait_group 1;\n");
+          vx::gpu::cp_async_wait<1>();
         } else {
-          asm volatile("cp.async.wait_group 0;\n");
+          vx::gpu::cp_async_wait<0>();
         }
         __syncthreads();
       }
@@ -8657,7 +8678,7 @@ __device__ __forceinline__ void moe_tile_imma_code(
     const int8_t* x_i8, const float* x_scale, const int32_t* x_sum,
     int tr, int K, int M, int c0, int c1, int lane,
     uint32_t* sm_t0, uint32_t* sm_t1, float* y_tilde_out) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   using T = CodeTraits<CODE>;
   const int g_id = lane >> 2;
   const int t_id = lane & 3;
@@ -8838,7 +8859,7 @@ __device__ __forceinline__ void moe_128x64_kloop_code(
     const Fitq1ExpertDesc& desc, const int32_t* sm_ar,
     const int8_t* x_i8, int tr, int K, int ec, int nc, int tid, int warp, int lane,
     uint32_t (&sm_tile)[8][2][49], int8_t (&sm_b)[3][64][32], int32_t (&id)[8][4]) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   using T = CodeTraits<CODE>;
   const int tc_n = K >> 4;
   const uint32_t* row_tiles = desc.streams + static_cast<int64_t>(tr) * tc_n * T::W;
@@ -8855,7 +8876,7 @@ __device__ __forceinline__ void moe_128x64_kloop_code(
       const int8_t* src = valid ? (x_i8 + static_cast<int64_t>(arow) * K + k_base + (k16 << 4)) : x_i8;
       fitq1_cp_async_cg_16(&sm_b[st][r][k16_swz << 4], src, valid ? 16 : 0);
     }
-    asm volatile("cp.async.commit_group;\n");
+    vx::gpu::cp_async_commit();
   };
 
   load_b(0, 0);
@@ -8878,9 +8899,9 @@ __device__ __forceinline__ void moe_128x64_kloop_code(
     const uint32_t a3 = decode_tile_step_smem<CODE>(sm_t1, lane + 32);
 
     if (has_next) {
-      asm volatile("cp.async.wait_group 1;\n");
+      vx::gpu::cp_async_wait<1>();
     } else {
-      asm volatile("cp.async.wait_group 0;\n");
+      vx::gpu::cp_async_wait<0>();
     }
     __syncthreads();  // 3-stage sm_b[3]: ONLY 1 barrier per K=32 (no race with tc+2 writing next_st)!
 
@@ -8917,7 +8938,7 @@ __global__ void __launch_bounds__(256, 3) m5_fitq1_moe_imma_128x64_kernel(
     const int32_t* __restrict__ x_sum,
     int ng_max, int K, int M, float* __restrict__ out,
     const int32_t* __restrict__ d_counts) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   union SmemUnion {
     struct {
       uint32_t tile[8][2][49];           // 3,136 B
@@ -9271,11 +9292,19 @@ __global__ void __launch_bounds__(256) m5_fitq1_glu_elemwise_kernel(
 
 template <typename KernelFn>
 inline bool fitq1_ensure_optin_smem(KernelFn fn, size_t need_smem, std::array<int, 16>& configured, cudaStream_t s) {
-  if (need_smem <= 49152u) return true;
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
-  const int avail = fitq1_device_max_optin_smem() - 1024;
+  cudaFuncAttributes fa{};
+  int static_smem = 1024;
+  if (cudaFuncGetAttributes(&fa, fn) == cudaSuccess) {
+    static_smem = static_cast<int>(fa.sharedSizeBytes);
+  } else {
+    (void)cudaGetLastError();
+  }
+  const int max_optin = fitq1_device_max_optin_smem();
+  const int avail = std::max(0, max_optin - static_smem);
   if (need_smem > static_cast<size_t>(avail)) return false;
+  if (need_smem + static_cast<size_t>(static_smem) <= 49152u) return true;
   int cur = configured[static_cast<size_t>(dev)];
   if (cur >= static_cast<int>(need_smem)) return true;
   if (fitq1_stream_is_capturing(s)) {
@@ -9333,7 +9362,7 @@ void prealloc_m5_fitq1_imma4_scratch(int max_R, int max_K, cudaStream_t s,
     (void)alloc_fitq1_splitk_for_entry(entry, s, large_splitk);
   }
   if (alloc_imma4 && max_R > 0 && max_K >= 128 &&
-      fitq1_imma4_env_mode() > 0 && fitq1_device_cc_major() >= 8) {
+      fitq1_imma4_env_mode() > 0 && fitq1_device_cc() >= 75) {
     if (!frozen || !entry.im4.d_x_s4) {
       (void)alloc_fitq1_imma4_for_entry(entry, max_R, max_K, s);
     }
@@ -9418,6 +9447,10 @@ void launch_m5_fitq1_rot_a8(const float* x, const uint32_t* sign_in, int R, int 
     fail("mistral5 fitq1: launch_m5_fitq1_rot_a8 K={} > 4096 requires non-null f32_tmp", K);
   }
   const size_t smem = static_cast<size_t>((K <= 4096) ? std::max(K, 256) : std::max(b, 256)) * sizeof(float);
+  static std::array<int, 16> rot_row_optin_cfg{};
+  if (smem > 49152u && !fitq1_ensure_optin_smem(m5_fitq1_rot_row_kernel<false>, smem, rot_row_optin_cfg, s)) {
+    fail("mistral5 fitq1: launch_m5_fitq1_rot_a8 smem={} exceeds device opt-in SMEM", smem);
+  }
   m5_fitq1_rot_row_kernel<false><<<static_cast<unsigned>(R), 256, smem, s>>>(
       x, sign_in, R, K, rot_in, apply_relu2, clamp_c, x_i8_out, x_scale_out, x_sum_out, f32_tmp, false);
 }
@@ -9700,7 +9733,8 @@ void launch_m5_fitq1_packed_linear_segs(uint8_t code, const uint32_t* streams, c
                                         bool allow_imma4) {
   if (R <= 0 || M <= 0 || K <= 0 || segs.nseg <= 0) return;
   const int sms = fitq1_device_sm_count();
-  const bool use_imma = !exact_mode && !det_mode && (R >= 2) && ((K & 31) == 0);
+  const bool sm80_ok = fitq1_device_sm80_ok();
+  const bool use_imma = sm80_ok && !exact_mode && !det_mode && (R >= 2) && ((K & 31) == 0);
   const bool align16_x = (reinterpret_cast<uintptr_t>(x_i8) & 15u) == 0u;
   const bool align16_w = (reinterpret_cast<uintptr_t>(streams) & 15u) == 0u;
   bool all_128 = ((M & 127) == 0);
@@ -9715,7 +9749,7 @@ void launch_m5_fitq1_packed_linear_segs(uint8_t code, const uint32_t* streams, c
   const int m_blks128 = M >> 7;
   const int m_blks64 = M >> 6;
   const int imma4_mode = fitq1_imma4_env_mode();
-  const bool want_imma4 = (fitq1_device_cc_major() >= 8) &&
+  const bool want_imma4 = (fitq1_device_cc() >= 75) &&
                           ((imma4_mode >= 3) || ((imma4_mode >= 1) && allow_imma4));
   Fitq1Imma4Scratch sc4{};
   // 64x256x128 is primary prefill beast for R>=129 (2x weight reuse, 4 FITQ tiles/warp, STACK:0);
@@ -9736,7 +9770,7 @@ void launch_m5_fitq1_packed_linear_segs(uint8_t code, const uint32_t* streams, c
   const bool use_imma_128x16 = can_fuse_128 && (R <= 32) && (m_blks128 >= 16);
   const bool use_imma_ks = use_imma && !use_imma4 && !use_imma_128x128 && !use_imma_128x64 && !use_imma_128x16 &&
                            (R <= 32) && ((M & 15) == 0);
-  const bool use_dp4a_128 = !exact_mode && !det_mode && !use_imma && all_128 &&
+  const bool use_dp4a_128 = sm80_ok && !exact_mode && !det_mode && !use_imma && all_128 &&
                             (rot_out == 1 || rot_out == 128) && ((K & 63) == 0) &&
                             align16_x && align16_w && all_y16 && (m_blks128 >= 2);
   const bool fused_inv_rot = use_imma4_128x128 || use_imma_128x128 || use_imma_128x64 || use_imma_128x16 || use_dp4a_128;
@@ -10062,13 +10096,13 @@ void launch_m5_fitq1_packed_linear(uint8_t code, const uint32_t* streams, const 
                                    bool allow_imma4) {
   if (R <= 0 || M <= 0 || K <= 0) return;
   const bool need_rot_out = (rot_out > 1);
-  const int sms = fitq1_device_sm_count();
-  const bool use_imma = !exact_mode && !det_mode && (R >= 2) && ((K & 31) == 0);
+  const bool sm80_ok = fitq1_device_sm80_ok();
+  const bool use_imma = sm80_ok && !exact_mode && !det_mode && (R >= 2) && ((K & 31) == 0);
   const bool align16_x = (reinterpret_cast<uintptr_t>(x_i8) & 15u) == 0u;
   const bool align16_w = (reinterpret_cast<uintptr_t>(streams) & 15u) == 0u;
   const bool align16_y = (reinterpret_cast<uintptr_t>(y_out) & 15u) == 0u && ((ld_y & 3) == 0);
   const bool can_fuse_128 = use_imma && ((M & 127) == 0) && (rot_out == 1 || rot_out == 128) && align16_x && align16_w && align16_y;
-  const bool use_dp4a_128 = !exact_mode && !det_mode && !use_imma && ((M & 127) == 0) &&
+  const bool use_dp4a_128 = sm80_ok && !exact_mode && !det_mode && !use_imma && ((M & 127) == 0) &&
                             (rot_out == 1 || rot_out == 128) && ((K & 63) == 0) &&
                             align16_x && align16_w && align16_y && ((M >> 7) >= 2);
   const int imma4_mode = fitq1_imma4_env_mode();
@@ -10079,6 +10113,9 @@ void launch_m5_fitq1_packed_linear(uint8_t code, const uint32_t* streams, const 
       ((can_fuse_128 && ((R >= 33) || ((M >> 7) >= 16))) || use_dp4a_128) && !(want_imma4_64x256 && y_tmp != nullptr);
 
   if (need_rot_out && add_to_y && !will_fuse_inv_rot) {
+    if (!y_tmp) {
+      fail("fitq1 packed_linear: non-null y_tmp required when add_to_y && rot_out > 1 without fused inv_rot");
+    }
     Fitq1OutSeg4 tmp_seg{};
     tmp_seg.y[0] = y_tmp;
     tmp_seg.end_row[0] = M;
@@ -10114,7 +10151,7 @@ void launch_m5_fitq1_plain8_linear(const uint8_t* u8_w, const uint16_t* s_row,
   const int raw_ld = (need_rot_out && add_to_y) ? M : ld_y;
   const bool raw_add = (!need_rot_out) && add_to_y;
 
-  const bool use_imma = !exact_mode && !det_mode && (R >= 2) && ((K & 31) == 0) && ((M & 15) == 0);
+  const bool use_imma = fitq1_device_sm80_ok() && !exact_mode && !det_mode && (R >= 2) && ((K & 31) == 0) && ((M & 15) == 0);
   if (exact_mode) {
     const int gx = (M + 3) >> 2;
     m5_fitq1_plain8_exact_kernel<<<static_cast<unsigned>(gx), 128, 0, s>>>(
@@ -10163,6 +10200,9 @@ void launch_m5_fitq1_plain8_linear(const uint8_t* u8_w, const uint16_t* s_row,
   }
 }
 
+bool fitq1_plain8_scaled_supported() {
+  return fitq1_device_sm80_ok();
+}
 
 void launch_m5_fitq1_unpack_to_u8(uint8_t code, const uint32_t* streams, int M, int K,
                                   uint8_t* u8_out, cudaStream_t s) {
@@ -10190,9 +10230,13 @@ void launch_m5_fitq1_plain8_scaled_linear_segs(const uint8_t* u8_w, const uint16
                                                int R, int M, int K, const Fitq1OutSeg4& segs,
                                                bool add_to_y, cudaStream_t s) {
   if (R <= 0 || M <= 0 || K <= 0) return;
+  if (!fitq1_device_sm80_ok()) {
+    fail("launch_m5_fitq1_plain8_scaled_linear_segs: requires Turing sm_75+ (cc >= 7.5)");
+  }
   const int sms = fitq1_device_sm_count();
   const int m_blks128 = M >> 7;
-  bool all_128 = ((M & 127) == 0);
+  bool all_128 = ((M & 127) == 0) &&
+                 (((reinterpret_cast<uintptr_t>(u8_w) | reinterpret_cast<uintptr_t>(x_i8)) & 15u) == 0u);
   int prev_end = 0;
   for (int i = 0; i < segs.nseg; ++i) {
     if (((segs.end_row[i] - prev_end) & 127) != 0 || ((segs.ldy[i] & 3) != 0) ||
@@ -10204,6 +10248,9 @@ void launch_m5_fitq1_plain8_scaled_linear_segs(const uint8_t* u8_w, const uint16
   }
   if (!all_128 || (K & 63) != 0 || (rot_out != 1 && rot_out != 128)) {
     fail("launch_m5_fitq1_plain8_scaled_linear_segs: unsupported shape R={} M={} K={} rot_out={}", R, M, K, rot_out);
+  }
+  if (R >= 2 && rot_out > 1 && add_to_y) {
+    fail("launch_m5_fitq1_plain8_scaled_linear_segs: add_to_y with rot_out > 1 for R >= 2 requires y_tmp");
   }
 
   constexpr int kWsCapRows = Fitq1SplitKScratch::kMaxSplits * Fitq1SplitKScratch::kMaxR;
@@ -10278,6 +10325,9 @@ void launch_m5_fitq1_plain8_scaled_linear(const uint8_t* u8_w, const uint16_t* s
   if (R <= 0 || M <= 0 || K <= 0) return;
   const bool need_rot_out = (rot_out > 1);
   if (R >= 2 && need_rot_out && add_to_y) {
+    if (!y_tmp) {
+      fail("fitq1 plain8_scaled_linear: non-null y_tmp required when add_to_y && rot_out > 1 && R >= 2");
+    }
     Fitq1OutSeg4 tmp_seg{};
     tmp_seg.y[0] = y_tmp;
     tmp_seg.end_row[0] = M;
@@ -10305,7 +10355,7 @@ void launch_m5_fitq1_plain8_linear_split2(const uint8_t* u8_w, const uint16_t* s
                                           float* y1, int ld_y1, float* y2, int ld_y2,
                                           bool exact_mode, bool det_mode, cudaStream_t s) {
   if (R <= 0 || M <= 0 || K <= 0) return;
-  const bool use_imma = !exact_mode && !det_mode && (R >= 2) && ((K & 31) == 0) && ((M & 15) == 0);
+  const bool use_imma = fitq1_device_sm80_ok() && !exact_mode && !det_mode && (R >= 2) && ((K & 31) == 0) && ((M & 15) == 0);
   if (exact_mode) {
     const int gx = (M + 3) >> 2;
     m5_fitq1_plain8_exact_kernel<<<static_cast<unsigned>(gx), 128, 0, s>>>(
@@ -10415,7 +10465,7 @@ bool launch_m5_fitq1_plain8_imma_lm_argmax(const uint8_t* u8_w, const uint16_t* 
                                            int R, int V_local, int v0, int K,
                                            float* blk_val_scratch, int32_t* blk_idx_scratch,
                                            float* max_val_out, int32_t* argmax_out, cudaStream_t s) {
-  if (R < 2 || V_local <= 0 || (K & 31) != 0) return false;
+  if (!fitq1_device_sm80_ok() || R < 2 || V_local <= 0 || (K & 31) != 0) return false;
   const bool align16 = ((reinterpret_cast<uintptr_t>(u8_w) | reinterpret_cast<uintptr_t>(x_i8)) & 15u) == 0u;
   if (!align16) return false;
   if (R <= 32) {
@@ -10472,7 +10522,7 @@ void launch_m5_fitq1_moe_up(int ng_max, int cells_max, int K, int M,
                             float* h_out, cudaStream_t s, const int32_t* d_counts) {
   if (ng_max <= 0 || cells_max <= 0 || K <= 0 || M <= 0) return;
   const dim3 grid4(static_cast<unsigned>((M + 63) >> 6), static_cast<unsigned>(ng_max));
-  const bool use_imma = !exact_mode && !det_mode && !decode_fast && ((K & 31) == 0);
+  const bool use_imma = fitq1_device_sm80_ok() && !exact_mode && !det_mode && !decode_fast && ((K & 31) == 0);
   if (use_imma && (M & 127) == 0 && ((reinterpret_cast<uintptr_t>(z_i8) & 15u) == 0u)) {
     const int base_ctas = (M >> 7) * ng_max;
     const int n_splits = (!d_counts && base_ctas < 128 && cells_max >= ng_max * 128)
@@ -10514,7 +10564,7 @@ void launch_m5_fitq1_moe_down(int ng_max, int cells_max, int K, int M,
                               const int32_t* d_counts) {
   if (ng_max <= 0 || cells_max <= 0 || K <= 0 || M <= 0) return;
   const dim3 grid4(static_cast<unsigned>((M + 63) >> 6), static_cast<unsigned>(ng_max));
-  const bool use_imma = !exact_mode && !det_mode && !decode_fast && ((K & 31) == 0);
+  const bool use_imma = fitq1_device_sm80_ok() && !exact_mode && !det_mode && !decode_fast && ((K & 31) == 0);
   if (use_imma && (M & 127) == 0 && ((reinterpret_cast<uintptr_t>(h_i8) & 15u) == 0u)) {
     const int base_ctas = (M >> 7) * ng_max;
     const int n_splits = (!d_counts && base_ctas < 128 && cells_max >= ng_max * 128)
@@ -11012,9 +11062,11 @@ int run_fitq1_synthetic_kcheck(int dev) {
     cudaFree(d_mi);
   }
 
-
   // 2c. Verify bit-exact GPU unpack (t6/t5 -> plain8) + scaled plain8 (R=1, 16, 16+add, 32, 135; rot_out=128; segs)
-  {
+  if (!fitq1_device_sm80_ok()) {
+    std::printf("  [SKIP] fitq1 unpack-t5/t6->plain8 tests (requires sm_80+, cc=%d.x)\n",
+                fitq1_device_cc_major());
+  } else {
     const int Mu = 512, Ku = 512, rot_u = 128;
     const int n_tiles_u = (Mu >> 4) * (Ku >> 4);
     for (uint8_t cu : {kCodeT5, kCodeT6}) {
@@ -11198,7 +11250,7 @@ int run_fitq1_synthetic_kcheck(int dev) {
     };
     std::vector<DevExpBuf> eb(static_cast<size_t>(ne));
     std::vector<Fitq1ExpertDesc> g_up(static_cast<size_t>(ne)), g_dn(static_cast<size_t>(ne));
-    std::vector<fitq1_cpu::HostExpertDesc> c_exp(static_cast<size_t>(ne));
+    std::vector<dense_fitq1_cpu::HostExpertDesc> c_exp(static_cast<size_t>(ne));
     for (int e = 0; e < ne; ++e) {
       const auto* us = vx::fitq::code_spec(static_cast<vx::fitq::CodeType>(ucodes[e]));
       const auto* ds = vx::fitq::code_spec(static_cast<vx::fitq::CodeType>(dcodes[e]));
@@ -11307,7 +11359,7 @@ int run_fitq1_synthetic_kcheck(int dev) {
       VX_CK(cudaMemcpy(h_gpu.data(), d_zout, h_gpu.size() * 4, cudaMemcpyDeviceToHost));
 
       std::vector<float> h_cpu(static_cast<size_t>(rt * D_m), 0.0f);
-      fitq1_cpu::BatchJob cj{};
+      dense_fitq1_cpu::BatchJob cj{};
       cj.experts = c_exp.data();
       cj.n_experts = ne;
       cj.starts = st_v.data();
@@ -11322,8 +11374,8 @@ int run_fitq1_synthetic_kcheck(int dev) {
       cj.exp_ff = F_m;
       cj.clamp_c = clamp_m;
       cj.z_out = h_cpu.data();
-      const auto isa = fitq1_cpu::select_cpu_isa();
-      fitq1_cpu::run_batch_sync(cj, isa, 4);
+      const auto isa = dense_fitq1_cpu::select_cpu_isa();
+      dense_fitq1_cpu::run_batch_sync(cj, isa, 4);
 
       double max_gc = 0.0;
       for (size_t i = 0; i < h_gpu.size(); ++i) {
@@ -11343,7 +11395,7 @@ int run_fitq1_synthetic_kcheck(int dev) {
       std::vector<float> h_ccell(static_cast<size_t>(nc * D_m), 0.0f);
       cj.z_out = nullptr;
       cj.cell_out = h_ccell.data();
-      fitq1_cpu::run_batch_sync(cj, isa, 4);
+      dense_fitq1_cpu::run_batch_sync(cj, isa, 4);
       size_t cell_bdiff = 0;
       for (size_t i = 0; i < h_gcell.size(); ++i) {
         uint32_t ba = 0, bb = 0;
@@ -11408,7 +11460,7 @@ int run_fitq1_synthetic_kcheck(int dev) {
           }
 
           if (!c_les.empty()) {
-            std::vector<fitq1_cpu::HostExpertDesc> sc_ex;
+            std::vector<dense_fitq1_cpu::HostExpertDesc> sc_ex;
             std::vector<int32_t> sc_st{0}, sc_cr;
             std::vector<float> sc_cw;
             const int c_off = off;
@@ -11425,7 +11477,7 @@ int run_fitq1_synthetic_kcheck(int dev) {
               sc_st.push_back(static_cast<int32_t>(sc_cr.size()));
             }
             std::vector<float> h_scell(sc_cr.size() * static_cast<size_t>(D_m), 0.0f);
-            fitq1_cpu::BatchJob scj = cj;
+            dense_fitq1_cpu::BatchJob scj = cj;
             scj.experts = sc_ex.data();
             scj.n_experts = static_cast<int>(sc_ex.size());
             scj.starts = sc_st.data();
@@ -11434,7 +11486,7 @@ int run_fitq1_synthetic_kcheck(int dev) {
             scj.n_cells = static_cast<int>(sc_cr.size());
             scj.z_out = nullptr;
             scj.cell_out = h_scell.data();
-            fitq1_cpu::run_batch_sync(scj, isa, 4);
+            dense_fitq1_cpu::run_batch_sync(scj, isa, 4);
             VX_CK(cudaMemcpy(d_gcell + static_cast<size_t>(c_off) * D_m, h_scell.data(),
                              h_scell.size() * sizeof(float), cudaMemcpyHostToDevice));
           }
@@ -11469,7 +11521,7 @@ int run_fitq1_synthetic_kcheck(int dev) {
       const bool ok_gc = (max_gc < 2e-3) && (cell_bdiff == 0) && (split_bdiff == 0);
       if (!ok_gc) ++fails;
       std::printf("  fitq1 GPU-vs-CPU(%s) MoE R=%3d: max_diff=%.3e cell_bit_diffs=%zu split0_bit_diffs=%zu [%s]\n",
-                  fitq1_cpu::cpu_isa_name(isa), rt, max_gc, cell_bdiff, split_bdiff, ok_gc ? "PASS" : "FAIL");
+                  dense_fitq1_cpu::cpu_isa_name(isa), rt, max_gc, cell_bdiff, split_bdiff, ok_gc ? "PASS" : "FAIL");
     }
 
     cudaFree(d_xm); cudaFree(d_xrotm); cudaFree(d_xi8m); cudaFree(d_xsm); cudaFree(d_xsumm);
@@ -11636,7 +11688,7 @@ int run_fitq1_synthetic_kcheck(int dev) {
                                         dy_ref, dy_add_tmp, nullptr);
           launch_m5_fitq1_packed_linear(ci, dst, dsr, dos, 0.02f, cs->c256, 128,
                                         dxi, dxs, dxu, nullptr, rt, M_big, K_big, M_big, /*add=*/true, false, /*det=*/false,
-                                        dy_add_fast, nullptr, nullptr);
+                                        dy_add_fast, dy_add_tmp, nullptr);
           VX_CK(cudaDeviceSynchronize());
           std::vector<float> h_ref_a(h_init.size()), h_fast_a(h_init.size());
           VX_CK(cudaMemcpy(h_ref_a.data(), dy_ref, h_init.size() * 4, cudaMemcpyDeviceToHost));
@@ -11955,7 +12007,7 @@ int run_fitq1_synthetic_kcheck(int dev) {
     VX_CK(cudaMemcpy(dsr, hsr.data(), hsr.size() * 2, cudaMemcpyHostToDevice));
     VX_CK(cudaMemcpy(dos, hos.data(), hos.size() * 4, cudaMemcpyHostToDevice));
 
-    const bool imma4_enabled = (fitq1_imma4_env_mode() >= 1) && (fitq1_device_cc_major() >= 8);
+    const bool imma4_enabled = (fitq1_imma4_env_mode() >= 1) && (fitq1_device_cc() >= 75);
     if (!imma4_enabled) {
       std::printf("  [SKIP] fitq1 IMMA4 m16n8k64.s4 tests & microbench (AXD_IMMA4_MODE=%d, cc=%d.x)\n",
                   fitq1_imma4_env_mode(), fitq1_device_cc_major());
@@ -12290,4 +12342,4 @@ int run_fitq1_synthetic_kcheck(int dev) {
   return fails;
 }
 
-}  // namespace vx::mistral5::fitq1
+}  // namespace vx::dense_fitq1

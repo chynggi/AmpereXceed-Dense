@@ -1,22 +1,46 @@
+#include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <random>
+#include <thread>
 #include <vector>
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#else
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <sys/file.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
+#include "cli/bundle_hub.h"
 #include "core/ggml_types.h"
+#include "core/json.h"
 #include "core/kv_mode.h"
-#include "engine/hybrid_engine.h"
+#include "core/sha256.h"
 #include "engine/paged_kv.h"
 #include "gguf/gguf.h"
 #include "kern/cpu_fitq_avx2.h"
 #include "model/dense_model.h"
+#include "model/engram_adapter.h"
 #include "model/lora.h"
-#include "multi/collective_policy.h"
-#include "multi/exec_topology.h"
 #include "plan/dense_planner.h"
 #include "platform/platform.h"
 #include "quant/dequant.h"
@@ -24,23 +48,54 @@
 #include "ref/dense_ref.h"
 #include "kern/fitq_sp.cuh"
 #include "server/openai_server.h"
+#include "server/protocol_adapters.h"
+
+namespace axd::server {
+bool validate_openai_tool_strict_field(const JsonValue& tool_fn_obj, std::string& err_out);
+void resolve_dense_chat_spec_policy(bool is_muse,
+                                    const std::vector<ChatMessage>& messages,
+                                    const std::vector<ToolDef>& tools,
+                                    ToolChoiceMode tool_choice,
+                                    std::string_view forced_tool_name,
+                                    std::string_view response_schema_json,
+                                    bool explicit_thinking,
+                                    bool requested_enable_thinking,
+                                    std::string_view reasoning_effort,
+                                    float temperature,
+                                    int default_spec_window,
+                                    float default_relax_r,
+                                    float default_relax_r_prose,
+                                    bool& out_tools_active,
+                                    bool& out_forced_tool,
+                                    bool& out_enable_thinking,
+                                    std::string& out_grammar_schema,
+                                    bool& out_constrained_tool_grammar,
+                                    int& out_spec_window,
+                                    float& out_relax_r,
+                                    float& out_relax_r_prose,
+                                    bool& out_greedy_needs_full_logits);
+std::string format_req_spec_diagnostic(int spec_window,
+                                       int max_tokens,
+                                       bool has_dflash,
+                                       int dflash_max_slots,
+                                       bool has_companion,
+                                       int max_slots,
+                                       bool uses_paged_kv,
+                                       bool want_logprobs,
+                                       bool has_grammar,
+                                       bool constrained_tool_grammar,
+                                       bool tools_active);
+}  // namespace axd::server
+#include "server/webui_html.h"
 #include "spec/adaptive_relax.h"
-#include "spec/batch_cohort_policy.h"
 #include "spec/dflash_act_state.h"
 #include "spec/json_grammar.h"
-#include "spec/paged_attn_policy.h"
 #include "spec/prose.h"
 #include "spec/token_recycling.h"
-#include "spec/topk_lse_policy.h"
+#include "spec/worker_lifecycle.h"
 #include "tokenizer/tokenizer.h"
 #include "vision/vision_image.h"
 #if defined(AXD_HAVE_CUDA)
-#include <cuda_runtime.h>
-#include <chrono>
-#include <thread>
-#include "engine/engine_backend.h"
-#include "engine/tp2_executor.h"
-#include "spec/batch_scheduler.h"
 #include "spec/dflash_drafter.h"
 #include "spec/speculative.h"
 #endif
@@ -406,10 +461,9 @@ void test_openai_server_protocol_and_chat() {
       mk_msg("user", "Explain complexity"),
   };
   const std::string p2 = axd::server::format_chat_messages(axd::model::Family::Gemma4, turn2, false);
-  AXD_EXPECT(p1 == "<|turn>user\nWrite binary_search<turn|>\n<|turn>model\n<|channel>thought\n<channel|>",
-             "Gemma 4 Turn-1 non-thinking prompt matches official <|turn>model\\n<|channel>thought\\n<channel|>");
-  AXD_EXPECT(p2.starts_with("<|turn>user\nWrite binary_search<turn|>\n<|turn>model\n" + assistant_reply + "<turn|>\n"),
-             "Gemma 4 Turn-2 prompt preserves user prefix and strips historical thought channel per official template");
+  const std::string expected_prefix = p1 + assistant_reply + "<turn|>\n";
+  AXD_EXPECT(p2.starts_with(expected_prefix),
+             "Gemma 4 Turn-2 prompt preserves Turn-1 prompt + assistant response as an exact byte/token prefix!");
 
   // 2b) Multi-turn Muse Glimmer 1.5 chat template prefix-exactness invariant (both `to=user` & official `to=self` reasoning)
   const std::string mp1 = axd::server::format_chat_messages(axd::model::Family::MuseGlimmer, turn1, false, "none");
@@ -654,6 +708,228 @@ void test_adaptive_relax_recycling_and_grammar_jump() {
 
   std::printf(" [PASS] AdaptiveRelaxState + TokenRecyclingCache + Top20 verify_relaxed + Grammar Jump-Forward + KO ProseState\n");
 }
+
+void test_v083_ddtree_pairwise_and_temp_unbiasedness() {
+  std::printf("Test: v0.8.3 Pairwise-Selector DDTree + T>0 Unbiasedness & High-Entropy Gain...\n");
+
+  // 1) Best-First topology, pairwise compat override, stop-token exclusion & invariant check:
+  {
+    axd::spec::DFlashProposal prop{};
+    prop.n_draft = 3;
+    axd::spec::DFlashDdTreeCandidates dd{};
+    dd.depth = 3;
+    dd.top_k = 3;
+    dd.has_compat = 1;
+    // Depth 0: tok 10 (u=-0.2), tok 11 (u=-0.5), tok 99 (EOS stop, u=5.0 -> MUST be excluded!)
+    // Depth 1: tok 20 (u=-0.1), tok 21 (u=-0.3), tok 22 (u=-1.2)
+    // Depth 2: tok 30 (u=-0.1), tok 31 (u=-0.2), tok 32 (u=-0.9)
+    const int32_t ids[9] = {10, 11, 99, 20, 21, 22, 30, 31, 32};
+    const float un[9] = {-0.2f, -0.5f, 5.0f, -0.1f, -0.3f, -1.2f, -0.1f, -0.2f, -0.9f};
+    for (int i = 0; i < 9; ++i) {
+      dd.cand_ids[i] = ids[i];
+      dd.cand_unary[i] = un[i];
+    }
+    dd.row_mass[0] = 0.95f;
+    dd.row_mass[1] = 0.92f;
+    dd.row_mass[2] = 0.90f;
+    // Compat stride = top_k + 1 = 4. Boost root->tok 11 by +3.0 so tok 11 beats tok 10!
+    // Boost (parent=tok 11 [p=1]) -> tok 21 [c=1] at depth 1 by +2.5!
+    const int stride = dd.top_k + 1;
+    dd.compat[(0 * stride + dd.top_k) * dd.top_k + 1] = 3.0f;  // d=0, parent=root -> child=tok 11
+    dd.compat[(1 * stride + 1) * dd.top_k + 1] = 2.5f;         // d=1, parent=tok 11 -> child=tok 21
+
+    axd::spec::DFlashTreeBuildInput tbi;
+    tbi.cur_tok = 7;
+    tbi.win_budget = 16;
+    tbi.greedy = true;
+    tbi.ddtree = &dd;
+    tbi.dms = 2.0;
+
+    axd::engine::TreeWindow tree;
+    std::vector<axd::spec::JsonGrammarState> gstates;
+    std::vector<int32_t> stoch;
+    int prim_len = 0, er_leaf = -1, er_step = -1;
+    axd::spec::build_dflash_verification_tree(
+        prop, tbi, [](int32_t t) { return t == 99; },
+        [](int) { return 22.0; },
+        tree, gstates, stoch, prim_len, er_leaf, er_step);
+
+    AXD_EXPECT(tree.tokens.size() == 16 && tree.tokens[0] == 7 && tree.parent[0] == -1,
+               "DDTree fills requested M=16 bucket starting at root");
+    AXD_EXPECT(tree.tokens[1] == 11 && tree.parent[1] == 0,
+               "DDTree pairwise compat promotes tok 11 over tok 10 at root");
+    AXD_EXPECT(tree.tokens[2] == 21 && tree.parent[2] == 1,
+               "DDTree pairwise compat promotes tok 21 under parent tok 11 at depth 2");
+    bool has_stop = false;
+    bool topo_ok = true;
+    for (size_t i = 1; i < tree.tokens.size(); ++i) {
+      if (tree.tokens[i] == 99) has_stop = true;
+      if (tree.parent[i] < 0 || tree.parent[i] >= static_cast<int32_t>(i)) topo_ok = false;
+      if (stoch[i] != -1) topo_ok = false;
+    }
+    AXD_EXPECT(!has_stop && topo_ok, "DDTree excludes stop tokens, keeps topological order & deterministic node_stoch=-1");
+  }
+
+  // 2) T=0.7 Multi-Branch M=16 DDTree Lossless Unbiasedness (120,000 Monte-Carlo trials) + E[tau] > linear chain:
+  {
+    constexpr int V = 6;
+    constexpr float temp = 0.7f;
+    const float root_logits[V] = {1.1f, 0.9f, 0.7f, 0.4f, 0.1f, -0.5f};
+    const float child_logits[V] = {0.8f, 1.0f, 0.6f, 0.3f, 0.0f, -0.4f};
+    auto exact_probs = [&](const float* lg) {
+      std::array<double, V> p{};
+      double mx = -1e30;
+      for (int i = 0; i < V; ++i) mx = std::max<double>(mx, lg[i] / temp);
+      double sum = 0.0;
+      for (int i = 0; i < V; ++i) {
+        p[static_cast<size_t>(i)] = std::exp(lg[i] / temp - mx);
+        sum += p[static_cast<size_t>(i)];
+      }
+      for (int i = 0; i < V; ++i) p[static_cast<size_t>(i)] /= sum;
+      return p;
+    };
+    const auto true_p0 = exact_probs(root_logits);
+    const auto true_p1 = exact_probs(child_logits);
+
+    axd::spec::DFlashProposal prop{};
+    prop.n_draft = 4;
+    axd::spec::DFlashDdTreeCandidates dd{};
+    dd.depth = 4;
+    dd.top_k = 4;
+    dd.has_compat = 0;
+    for (int d = 0; d < 4; ++d) {
+      dd.row_mass[d] = 0.92f;
+      for (int k = 0; k < 4; ++k) {
+        dd.cand_ids[d * 4 + k] = k;
+        dd.cand_unary[d * 4 + k] = 1.0f - 0.25f * static_cast<float>(k);
+      }
+    }
+
+    axd::spec::DFlashTreeBuildInput tbi;
+    tbi.cur_tok = 5;
+    tbi.win_budget = 16;
+    tbi.greedy = false;
+    tbi.temperature = temp;
+    tbi.ddtree = &dd;
+    tbi.dms = 2.0;
+
+    axd::engine::TreeWindow tree;
+    std::vector<axd::spec::JsonGrammarState> gstates;
+    std::vector<int32_t> stoch;
+    int prim_len = 0, er_leaf = -1, er_step = -1;
+    axd::spec::build_dflash_verification_tree(
+        prop, tbi, [](int32_t) { return false; },
+        [](int) { return 22.0; },
+        tree, gstates, stoch, prim_len, er_leaf, er_step);
+
+    const int M = static_cast<int>(tree.tokens.size());
+    AXD_EXPECT(M == 16, "DDTree T=0.7 builds full M=16 multi-branch tree");
+    int root_children = 0;
+    for (int i = 1; i < M; ++i) {
+      if (tree.parent[static_cast<size_t>(i)] == 0) ++root_children;
+    }
+    AXD_EXPECT(root_children >= 3, "DDTree T=0.7 fans out >= 3 children at root on high-entropy logits");
+
+    std::vector<float> all_logits(static_cast<size_t>(M) * V);
+    for (int m = 0; m < M; ++m) {
+      const float* src = (m == 0) ? root_logits : child_logits;
+      std::memcpy(all_logits.data() + static_cast<size_t>(m) * V, src, V * sizeof(float));
+    }
+
+    std::mt19937_64 rng(20261223ULL);
+    constexpr int kTrials = 120000;
+    std::array<int, V> cnt0{};
+    std::array<int, V> cnt1_given_tok1{};
+    int hit_tok1 = 0;
+    int64_t total_tau = 0;
+    std::vector<int32_t> acc;
+    for (int t = 0; t < kTrials; ++t) {
+      int32_t bonus = -1;
+      axd::spec::verify_specinfer_tree_sample(
+          tree, all_logits.data(), V, temp, stoch.data(),
+          nullptr, nullptr, 0, nullptr, er_leaf, er_step, 15,
+          [](int32_t) { return false; }, rng, acc, bonus);
+      total_tau += static_cast<int64_t>(acc.size());
+      const int32_t y0 = (acc.size() >= 2) ? tree.tokens[static_cast<size_t>(acc[1])] : bonus;
+      if (y0 >= 0 && y0 < V) ++cnt0[static_cast<size_t>(y0)];
+      if (y0 == 1 && acc.size() >= 2) {
+        ++hit_tok1;
+        const int32_t y1 = (acc.size() >= 3) ? tree.tokens[static_cast<size_t>(acc[2])] : bonus;
+        if (y1 >= 0 && y1 < V) ++cnt1_given_tok1[static_cast<size_t>(y1)];
+      }
+    }
+
+    double max_err0 = 0.0, max_err1 = 0.0;
+    for (int i = 0; i < V; ++i) {
+      const double e0 = std::fabs(static_cast<double>(cnt0[static_cast<size_t>(i)]) / kTrials - true_p0[static_cast<size_t>(i)]);
+      max_err0 = std::max(max_err0, e0);
+      if (hit_tok1 > 0) {
+        const double e1 = std::fabs(static_cast<double>(cnt1_given_tok1[static_cast<size_t>(i)]) / hit_tok1 - true_p1[static_cast<size_t>(i)]);
+        max_err1 = std::max(max_err1, e1);
+      }
+    }
+    const double mean_tau = static_cast<double>(total_tau) / kTrials;
+    AXD_EXPECT(max_err0 < 0.006 && max_err1 < 0.012 && mean_tau > 2.30,
+               "DDTree T=0.7 multi-branch tree preserves exact target distribution & beats chain E[tau]");
+    std::printf(" [PASS] v0.8.3 DDTree T=0.7 Lossless Unbiasedness (120K trials: max_err0=%.4f max_err1=%.4f E[tau]=%.2f root_br=%d)\n",
+                max_err0, max_err1, mean_tau, root_children);
+  }
+
+  // 3) DDTree UMiss Rescue via SuffixTreeDrafter when row_mass < 0.97 (100% deterministic & stop-safe)
+  {
+    axd::spec::SuffixTreeDrafter sfx;
+    const std::vector<int32_t> hist = {10, 20, 30, 999, 40, 20};
+    sfx.reset(hist);  // `cur_tok = 30` matches 2-gram `(20, 30) -> 999`!
+
+    axd::spec::DFlashProposal prop{};
+    prop.n_draft = 4;
+    axd::spec::DFlashDdTreeCandidates dd{};
+    dd.depth = 4;
+    dd.top_k = 4;
+    dd.has_compat = 0;
+    for (int d = 0; d < 4; ++d) {
+      dd.row_mass[d] = 0.70f;  // 30% mass outside top-K -> triggers UMiss rescue!
+      for (int k = 0; k < 4; ++k) {
+        dd.cand_ids[d * 4 + k] = 100 + d * 10 + k;  // 999 NOT in top-K
+        dd.cand_unary[d * 4 + k] = 3.0f - 0.6f * static_cast<float>(k);
+      }
+    }
+
+    axd::spec::DFlashTreeBuildInput tbi;
+    tbi.cur_tok = 30;
+    tbi.win_budget = 16;
+    tbi.greedy = true;
+    tbi.suffix_drafter = &sfx;
+    tbi.ddtree = &dd;
+    tbi.dms = 2.0;
+
+    axd::engine::TreeWindow tree;
+    std::vector<axd::spec::JsonGrammarState> gstates;
+    std::vector<int32_t> stoch;
+    int prim_len = 0, er_leaf = -1, er_step = -1;
+    axd::spec::build_dflash_verification_tree(
+        prop, tbi, [](int32_t tk) { return tk == 888; },
+        [](int) { return 22.0; },
+        tree, gstates, stoch, prim_len, er_leaf, er_step);
+    bool rescued_999 = false;
+    for (size_t i = 1; i < tree.tokens.size(); ++i) {
+      if (tree.parent[i] == 0 && tree.tokens[i] == 999) rescued_999 = true;
+    }
+    AXD_EXPECT(rescued_999, "DDTree rescues UMiss token 999 at root from SuffixTreeDrafter when row_mass < 0.97");
+
+    // Stop token must NEVER be injected via UMiss rescue
+    axd::spec::build_dflash_verification_tree(
+        prop, tbi, [](int32_t tk) { return tk == 999; },
+        [](int) { return 22.0; },
+        tree, gstates, stoch, prim_len, er_leaf, er_step);
+    bool leaked_stop = false;
+    for (size_t i = 1; i < tree.tokens.size(); ++i) {
+      if (tree.tokens[i] == 999) leaked_stop = true;
+    }
+    AXD_EXPECT(!leaked_stop, "DDTree UMiss rescue excludes stop tokens");
+    std::printf(" [PASS] v0.8.3 DDTree UMiss Suffix Rescue + Stop-Token Guard\n");
+  }
+}
 #endif
 
 void test_vision_preprocessing_and_geometry() {
@@ -727,58 +1003,7 @@ void test_vision_preprocessing_and_geometry() {
   const std::string fmt = axd::server::format_chat_messages(axd::model::Family::MuseGlimmer, vm, false, "none");
   AXD_EXPECT(fmt.find("<|message|><|patch|>What is < |patch|> in this photo?") != std::string::npos,
              "Real image sentinel emits <|patch|> while user-typed <|patch|> is safely escaped");
-
-  // 6) Gemma 4 Vision preprocessing & 2D Axial RoPE geometry (`patch=16`, `pool=3`, `head_dim=72`, `theta=100`)
-  {
-    const auto [gh1, gw1] = axd::vision::aspect_ratio_preserving_size_gemma4(1080, 1920, 16, 280 * 9, 3);
-    AXD_EXPECT((gh1 % 48) == 0 && (gw1 % 48) == 0 && (gh1 / 16) * (gw1 / 16) <= 2520 && (gh1 / 48) * (gw1 / 48) <= 280,
-               "Gemma 4 aspect_ratio_preserving_size produces multiples of 48 within 280 soft tokens");
-    AXD_EXPECT(std::abs(static_cast<double>(gh1) / gw1 - 1080.0 / 1920.0) < 0.08,
-               "Gemma 4 resize preserves 16:9 aspect ratio");
-
-    const auto [gh_ext, gw_ext] = axd::vision::aspect_ratio_preserving_size_gemma4(20, 4000, 16, 70 * 9, 3);
-    AXD_EXPECT(gh_ext == 48 && (gw_ext % 48) == 0 && (gh_ext / 48) * (gw_ext / 48) <= 70,
-               "Gemma 4 extreme aspect ratio clamps narrow edge to 48 and fits soft-token budget");
-
-    axd::vision::RgbImage g4img;
-    g4img.width = 96;
-    g4img.height = 48;
-    g4img.rgb.resize(static_cast<size_t>(g4img.width * g4img.height * 3));
-    for (int y = 0; y < g4img.height; ++y) {
-      for (int x = 0; x < g4img.width; ++x) {
-        const size_t i = static_cast<size_t>(y * g4img.width + x) * 3u;
-        g4img.rgb[i + 0] = 255;  // R -> +1.0
-        g4img.rgb[i + 1] = 0;    // G -> -1.0
-        g4img.rgb[i + 2] = 128;  // B -> +0.00392
-      }
-    }
-    const auto g4prep = axd::vision::preprocess_gemma4_image(g4img, 16, 3, 280);
-    AXD_EXPECT(g4prep.patch_dim == 768 && (g4prep.grid_h % 3) == 0 && (g4prep.grid_w % 3) == 0 &&
-                   g4prep.num_merged_tokens == g4prep.num_patches / 9 && g4prep.num_merged_tokens <= 280,
-               "Gemma 4 preprocess computes exact patch_dim=768 and 3x3 pooled token count");
-    AXD_EXPECT(std::abs(g4prep.pixel_values[0] - 1.0f) < 1e-4f &&
-                   std::abs(g4prep.pixel_values[1] - (-1.0f)) < 1e-4f &&
-                   std::abs(g4prep.pixel_values[2] - (128.0f * 2.0f / 255.0f - 1.0f)) < 1e-3f,
-               "Gemma 4 patch layout is interleaved (py, px, c) in [-1, 1]");
-
-    const auto g4geo = axd::vision::build_gemma4_vision_geometry(6, 9, 3, 72, 100.0f);
-    AXD_EXPECT(g4geo.num_patches == 54 && g4geo.num_merged_tokens == 6 && g4geo.head_dim == 72,
-               "Gemma 4 geometry matches 6x9 -> 54 patches -> 6 soft tokens");
-    AXD_EXPECT(g4geo.pos_x[23] == 5 && g4geo.pos_y[23] == 2, "Gemma 4 pos_x/pos_y match meshgrid(W, H, indexing='xy')");
-    bool g4_rope_ok = true;
-    const float* rc23 = g4geo.rope_cos.data() + 23u * 72u;
-    const float* rs23 = g4geo.rope_sin.data() + 23u * 72u;
-    for (int k = 0; k < 18; ++k) {
-      if (std::abs(rc23[k] - rc23[18 + k]) > 1e-6f || std::abs(rc23[36 + k] - rc23[54 + k]) > 1e-6f ||
-          std::abs(rs23[k] - rs23[18 + k]) > 1e-6f || std::abs(rs23[36 + k] - rs23[54 + k]) > 1e-6f) {
-        g4_rope_ok = false;
-        break;
-      }
-    }
-    AXD_EXPECT(g4_rope_ok && std::abs(rc23[0] - std::cos(5.0f)) < 1e-5f && std::abs(rc23[36] - std::cos(2.0f)) < 1e-5f,
-               "Gemma 4 2D axial RoPE uses [x, x, y, y] layout with theta=100");
-  }
-  std::printf(" [PASS] Vision Image Preprocessing (Muse + Gemma 4), Bicubic/Lanczos-3, 2D RoPE Geometry & Sentinel Safety\n");
+  std::printf(" [PASS] Vision Image Preprocessing, Lanczos-3, Non-Square Window/RoPE Geometry & Sentinel Safety\n");
 }
 
 void test_dflash_shared_act_state() {
@@ -805,20 +1030,30 @@ void test_dflash_shared_act_state() {
   const auto p5 = plan_dflash_shared_act(t_fitq, true, true, true, st);
   AXD_EXPECT(p5.run_quant_act && st.f16 == DFlashActF16Kind::FitqRot128,
              "FITQ after F16 refreshes FitqRot128 cleanly");
-  // 4) Standard GGML types (Q4_K / IQ4_XS / IQ2_XXS / MXFP4) require RawF16 and invalidate rotated state
-  const uint32_t t_q4k = static_cast<uint32_t>(vx::GgmlType::Q4_K);
-  const uint32_t t_iq2 = static_cast<uint32_t>(vx::GgmlType::IQ2_XXS);
-  const uint32_t t_mx4 = static_cast<uint32_t>(vx::GgmlType::MXFP4);
-  AXD_EXPECT(df_type_is_standard_ggml_gpu(t_q4k) && df_type_is_standard_ggml_gpu(t_iq2) &&
-                 df_type_is_standard_ggml_gpu(t_mx4),
-             "df_type_is_standard_ggml_gpu recognizes Q4_K, IQ2_XXS, and MXFP4");
-  const auto p6 = plan_dflash_shared_act(t_q4k, true, true, true, st);
-  AXD_EXPECT(p6.run_cast_raw_f16 && st.f16 == DFlashActF16Kind::RawF16,
-             "Standard GGML Q4_K triggers RawF16 cast after FITQ");
-  const auto p7 = plan_dflash_shared_act(t_iq2, true, true, true, st);
-  AXD_EXPECT(!p7.run_cast_raw_f16 && !p7.run_quant_act && st.f16 == DFlashActF16Kind::RawF16,
-             "Subsequent IQ2_XXS reuses RawF16 without redundant cast");
-  std::printf(" [PASS] DFlash Mixed-Precision Shared Activation State Machine (FITQ/VTQ/F16/GGML-28+MXFP4)\n");
+  // 4) Ada sm_89 mixed transitions: AdaPair VTQ -> legacy QP M=1 -> NVFP4 -> legacy QP M=1 -> legacy QP M=16 -> AdaPair
+  const uint32_t t_nvfp4 = static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4);
+  DFlashSharedActState st_ada;
+  const auto a1 = plan_dflash_shared_act(t_vtq, true, false, true, st_ada, /*allow_adapair=*/true, /*M=*/16);
+  AXD_EXPECT(a1.run_quant_act && a1.quant_vtq_r64 && a1.quant_allow_adapair &&
+                 st_ada.xq == DFlashActXqKind::VtqAdaPair && st_ada.f16 == DFlashActF16Kind::None,
+             "AdaPair VTQ populates VtqAdaPair in d_xq");
+  const auto a2 = plan_dflash_shared_act(t_vtq, true, false, true, st_ada, /*allow_adapair=*/false, /*M=*/1);
+  AXD_EXPECT(a2.run_quant_act && a2.quant_vtq_r64 && !a2.quant_allow_adapair &&
+                 st_ada.f16 == DFlashActF16Kind::VtqRot64,
+             "Legacy QP M=1 after AdaPair prepares VtqRot64");
+  const auto a3 = plan_dflash_shared_act(t_nvfp4, true, false, true, st_ada, /*allow_adapair=*/false, /*M=*/1);
+  AXD_EXPECT(a3.run_cast_raw_f16 && st_ada.f16 == DFlashActF16Kind::RawF16,
+             "NVFP4 marks shared FP16 buffer RawF16");
+  const auto a4 = plan_dflash_shared_act(t_vtq, true, false, true, st_ada, /*allow_adapair=*/false, /*M=*/1);
+  AXD_EXPECT(a4.run_quant_act && a4.quant_vtq_r64 && st_ada.f16 == DFlashActF16Kind::VtqRot64,
+             "Legacy QP M=1 after NVFP4 refreshes VtqRot64 instead of consuming stale RawF16");
+  const auto a5 = plan_dflash_shared_act(t_vtq, true, false, true, st_ada, /*allow_adapair=*/false, /*M=*/16);
+  AXD_EXPECT(a5.run_quant_act && !a5.quant_allow_adapair && st_ada.xq == DFlashActXqKind::VtqQp,
+             "Legacy QP M=16 refreshes d_xq from VtqAdaPair to VtqQp");
+  const auto a6 = plan_dflash_shared_act(t_vtq, true, false, true, st_ada, /*allow_adapair=*/true, /*M=*/16);
+  AXD_EXPECT(a6.run_quant_act && a6.quant_allow_adapair && st_ada.xq == DFlashActXqKind::VtqAdaPair,
+             "Switching back to AdaPair refreshes d_xq from VtqQp to VtqAdaPair");
+  std::printf(" [PASS] DFlash Mixed-Precision Shared Activation State Machine (FITQ/VTQ/AdaPair/NVFP4/F16)\n");
 }
 
 void test_v051_planner_wddm_and_ampere() {
@@ -2234,1749 +2469,1791 @@ void test_v070_commercial_features() {
   std::printf(" [PASS] v0.7.0 Paged+Radix KV, LoRA GGUF, Split GGUF Shards, Gemma 4 PLE/Mask, Multi-GPU Plan, FP4-KV & Constrained Tools\n");
 }
 
-void set_test_env_var(const char* k, const char* v) {
-#if defined(_WIN32)
-  (void)_putenv_s(k, v ? v : "");
-#else
-  if (v && *v) (void)setenv(k, v, 1);
-  else (void)unsetenv(k);
-#endif
-}
-
-void write_u32_le_t(std::ofstream& f, uint32_t v) { f.write(reinterpret_cast<const char*>(&v), 4); }
-void write_u64_le_t(std::ofstream& f, uint64_t v) { f.write(reinterpret_cast<const char*>(&v), 8); }
-void write_f32_le_t(std::ofstream& f, float v) { f.write(reinterpret_cast<const char*>(&v), 4); }
-void write_gguf_str_t(std::ofstream& f, std::string_view s) {
-  write_u64_le_t(f, static_cast<uint64_t>(s.size()));
-  f.write(s.data(), static_cast<std::streamsize>(s.size()));
-}
-void write_kv_str_t(std::ofstream& f, std::string_view k, std::string_view v) {
-  write_gguf_str_t(f, k);
-  write_u32_le_t(f, 8u);
-  write_gguf_str_t(f, v);
-}
-void write_kv_u32_t(std::ofstream& f, std::string_view k, uint32_t v) {
-  write_gguf_str_t(f, k);
-  write_u32_le_t(f, 4u);
-  write_u32_le_t(f, v);
-}
-void write_kv_f32_t(std::ofstream& f, std::string_view k, float v) {
-  write_gguf_str_t(f, k);
-  write_u32_le_t(f, 6u);
-  write_f32_le_t(f, v);
-}
-void write_kv_bool_arr_t(std::ofstream& f, std::string_view k, const std::vector<bool>& arr) {
-  write_gguf_str_t(f, k);
-  write_u32_le_t(f, 9u);
-  write_u32_le_t(f, 7u);
-  write_u64_le_t(f, static_cast<uint64_t>(arr.size()));
-  for (bool b : arr) f.put(b ? '\x01' : '\x00');
-}
-
-void test_v075_all28_ggml_mxfp4_and_rope_freqs() {
-  // 1) Exhaustive CPU dequant_row / row_bytes / can_dequant_type across ALL 28 standard GGML formats + MXFP4 + GGML_NVFP4
-  {
-    const uint32_t all_std_types[] = {
-        static_cast<uint32_t>(vx::GgmlType::F32),
-        static_cast<uint32_t>(vx::GgmlType::F16),
-        static_cast<uint32_t>(vx::GgmlType::BF16),
-        static_cast<uint32_t>(vx::GgmlType::Q4_0),
-        static_cast<uint32_t>(vx::GgmlType::Q4_1),
-        static_cast<uint32_t>(vx::GgmlType::Q5_0),
-        static_cast<uint32_t>(vx::GgmlType::Q5_1),
-        static_cast<uint32_t>(vx::GgmlType::Q8_0),
-        static_cast<uint32_t>(vx::GgmlType::Q8_1),
-        static_cast<uint32_t>(vx::GgmlType::Q1_0),
-        static_cast<uint32_t>(vx::GgmlType::Q2_0),
-        static_cast<uint32_t>(vx::GgmlType::Q2_K),
-        static_cast<uint32_t>(vx::GgmlType::Q3_K),
-        static_cast<uint32_t>(vx::GgmlType::Q4_K),
-        static_cast<uint32_t>(vx::GgmlType::Q5_K),
-        static_cast<uint32_t>(vx::GgmlType::Q6_K),
-        static_cast<uint32_t>(vx::GgmlType::Q8_K),
-        static_cast<uint32_t>(vx::GgmlType::IQ1_S),
-        static_cast<uint32_t>(vx::GgmlType::IQ1_M),
-        static_cast<uint32_t>(vx::GgmlType::IQ2_XXS),
-        static_cast<uint32_t>(vx::GgmlType::IQ2_XS),
-        static_cast<uint32_t>(vx::GgmlType::IQ2_S),
-        static_cast<uint32_t>(vx::GgmlType::IQ3_XXS),
-        static_cast<uint32_t>(vx::GgmlType::IQ3_S),
-        static_cast<uint32_t>(vx::GgmlType::IQ4_NL),
-        static_cast<uint32_t>(vx::GgmlType::IQ4_XS),
-        static_cast<uint32_t>(vx::GgmlType::TQ1_0),
-        static_cast<uint32_t>(vx::GgmlType::TQ2_0),
-        static_cast<uint32_t>(vx::GgmlType::MXFP4),
-        static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4),
-    };
-    const int K = 256;
-    std::vector<float> out(K);
-    for (uint32_t tp : all_std_types) {
-      AXD_EXPECT(vx::quant::can_dequant_type(tp), "can_dequant_type true for all 28 standard GGML + MXFP4/NVFP4");
-      const size_t rb = vx::quant::row_bytes(tp, K);
-      AXD_EXPECT(rb > 0, "row_bytes(tp, 256) > 0 for all 30 types");
-      std::vector<uint8_t> raw(rb, 0x38u);
-      vx::quant::dequant_row(tp, raw.data(), K, out.data());
-      bool all_fin = true;
-      for (float v : out) {
-        if (!std::isfinite(v)) all_fin = false;
-      }
-      AXD_EXPECT(all_fin, "dequant_row produces 100% finite outputs across all 30 types");
-    }
-
-    // Analytical spot-checks for newly added formats (Q8_1, Q1_0, Q2_0, Q8_K, TQ2_0, MXFP4):
-    float o32[32]{};
-    float o256[256]{};
-    {
-      uint8_t q81[36]{};
-      q81[0] = 0x00u; q81[1] = 0x34u;  // d = 0.25
-      q81[4] = static_cast<uint8_t>(int8_t{4});
-      q81[5] = static_cast<uint8_t>(int8_t{-8});
-      vx::quant::dequant_row(static_cast<uint32_t>(vx::GgmlType::Q8_1), q81, 32, o32);
-      AXD_EXPECT(std::fabs(o32[0] - 1.0f) < 1e-6f && std::fabs(o32[1] - (-2.0f)) < 1e-6f, "Q8_1 exact dequant");
-
-      uint8_t q10[18]{};
-      q10[0] = 0x00u; q10[1] = 0x38u;  // d = 0.5
-      q10[2] = 0x05u;                  // bits 0,2=1 (+0.5); bit 1=0 (-0.5)
-      vx::quant::dequant_row(static_cast<uint32_t>(vx::GgmlType::Q1_0), q10, 128, o256);
-      AXD_EXPECT(std::fabs(o256[0] - 0.5f) < 1e-6f && std::fabs(o256[1] - (-0.5f)) < 1e-6f &&
-                     std::fabs(o256[2] - 0.5f) < 1e-6f,
-                 "Q1_0 exact dequant");
-
-      uint8_t q20[18]{};
-      q20[0] = 0x00u; q20[1] = 0x38u;  // d = 0.5
-      q20[2] = 0x24u;                  // 00 (-1 -> -0.5), 01 (0 -> 0.0), 10 (+1 -> +0.5)
-      vx::quant::dequant_row(static_cast<uint32_t>(vx::GgmlType::Q2_0), q20, 64, o256);
-      AXD_EXPECT(std::fabs(o256[0] - (-0.5f)) < 1e-6f && std::fabs(o256[1]) < 1e-6f &&
-                     std::fabs(o256[2] - 0.5f) < 1e-6f,
-                 "Q2_0 exact dequant");
-
-      uint8_t tq2[66]{};
-      tq2[0] = 0x24u;
-      tq2[64] = 0x00u; tq2[65] = 0x38u;  // d = 0.5
-      vx::quant::dequant_row(static_cast<uint32_t>(vx::GgmlType::TQ2_0), tq2, 256, o256);
-      AXD_EXPECT(std::fabs(o256[0] - (-0.5f)) < 1e-6f && std::fabs(o256[32]) < 1e-6f &&
-                     std::fabs(o256[64] - 0.5f) < 1e-6f,
-                 "TQ2_0 exact dequant");
-
-      // MXFP4 GGML ground-truth indexing: low nibbles -> y[0..15], high nibbles -> y[16..31].
-      uint8_t mxfp4[17]{};
-      mxfp4[0] = 128u;  // 2^(128-127) = 2.0
-      mxfp4[1] = 0x92u; // i=0: lo=2 (+1.0 -> y[0]=+2.0), hi=9 (-0.5 -> y[16]=-1.0)
-      mxfp4[2] = 0xB3u; // i=1: lo=3 (+1.5 -> y[1]=+3.0), hi=11 (-1.5 -> y[17]=-3.0)
-      mxfp4[16] = 0xF7u; // i=15: lo=7 (+6.0 -> y[15]=+12.0), hi=15 (-6.0 -> y[31]=-12.0)
-      vx::quant::dequant_row(static_cast<uint32_t>(vx::GgmlType::MXFP4), mxfp4, 32, o32);
-      AXD_EXPECT(std::fabs(o32[0] - 2.0f) < 1e-6f && std::fabs(o32[1] - 3.0f) < 1e-6f &&
-                     std::fabs(o32[2]) < 1e-6f && std::fabs(o32[15] - 12.0f) < 1e-6f &&
-                     std::fabs(o32[16] - (-1.0f)) < 1e-6f && std::fabs(o32[17] - (-3.0f)) < 1e-6f &&
-                     std::fabs(o32[18]) < 1e-6f && std::fabs(o32[31] - (-12.0f)) < 1e-6f,
-                 "MXFP4 GGML split-half exact dequant (all 32 elems)");
-
-      // GGML_NVFP4 (type 40, 64 elems, 36B): 4 subblocks of 16 elems; per subblock low -> out[0..7], high -> out[8..15].
-      uint8_t nvfp4[36]{};
-      nvfp4[0] = 0x38u;  // sb0: exp=7, mant=0 -> 1.0
-      nvfp4[1] = 0x40u;  // sb1: exp=8, mant=0 -> 2.0
-      nvfp4[2] = 0x04u;  // sb2: subnormal exp=0, mant=4 -> 4/512 = 1/128
-      nvfp4[3] = 0x7Fu;  // sb3: NaN/invalid -> 0.0
-      nvfp4[4 + 0] = 0x92u;  // sb0 i=0: lo=2 (+1.0), hi=9 (-0.5) -> y[0]=+1.0, y[8]=-0.5
-      nvfp4[4 + 7] = 0xF7u;  // sb0 i=7: lo=7 (+6.0), hi=15 (-6.0) -> y[7]=+6.0, y[15]=-6.0
-      nvfp4[4 + 8] = 0xC4u;  // sb1 i=0: lo=4 (+2.0*2=+4.0), hi=12 (-2.0*2=-4.0) -> y[16]=+4.0, y[24]=-4.0
-      nvfp4[4 + 16] = 0xE6u; // sb2 i=0: lo=6 (+4.0/128), hi=14 (-4.0/128) -> y[32]=+0.03125, y[40]=-0.03125
-      nvfp4[4 + 24] = 0x77u; // sb3 i=0: scale=0 -> y[48]=0, y[56]=0
-      float o64[64]{};
-      vx::quant::dequant_row(static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4), nvfp4, 64, o64);
-      AXD_EXPECT(std::fabs(o64[0] - 1.0f) < 1e-6f && std::fabs(o64[1]) < 1e-6f &&
-                     std::fabs(o64[7] - 6.0f) < 1e-6f && std::fabs(o64[8] - (-0.5f)) < 1e-6f &&
-                     std::fabs(o64[15] - (-6.0f)) < 1e-6f &&
-                     std::fabs(o64[16] - 4.0f) < 1e-6f && std::fabs(o64[24] - (-4.0f)) < 1e-6f &&
-                     std::fabs(o64[32] - 0.03125f) < 1e-6f && std::fabs(o64[40] - (-0.03125f)) < 1e-6f &&
-                     std::fabs(o64[48]) < 1e-6f && std::fabs(o64[56]) < 1e-6f,
-                 "GGML_NVFP4 4-subblock split-half exact dequant (all 64 elems)");
-
-      // Single-source-of-truth capability table agreement across Host, GPU, and DFlash!
-      AXD_EXPECT(vx::quant::can_dequant_type(static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4)) &&
-                     vx::quant::can_gpu_linear_type(static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4)) &&
-                     vx::is_standard_ggml_gpu_type(static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4)) &&
-                     axd::spec::df_type_is_standard_ggml_gpu(static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4)) &&
-                     !vx::quant::can_gpu_linear_type(999u),
-                 "Unified Host/GPU/DFlash GGML support table matches GGML_NVFP4 and rejects unknown types");
-    }
-  }
-
-  // 2) `rope_freqs.weight` (Llama + Gemma 4 global-only scope), Gemma 3 SWA RoPE, & Command-R rejection
+void test_v040_usability_suite() {
   namespace fs = std::filesystem;
-  struct TDef {
-    std::string name;
-    std::vector<uint64_t> dims;
-    uint32_t type;
-    std::vector<uint8_t> data;
-    uint64_t off = 0;
-  };
-  auto make_f32 = [](std::string name, std::vector<uint64_t> dims, std::mt19937& rng,
-                     bool fill_const = false, float fill_val = 1.0f) {
-    TDef td;
-    td.name = std::move(name);
-    td.dims = std::move(dims);
-    td.type = static_cast<uint32_t>(vx::GgmlType::F32);
-    size_t ne = 1;
-    for (uint64_t d : td.dims) ne *= static_cast<size_t>(d);
-    td.data.resize(ne * 4);
-    auto* fp = reinterpret_cast<float*>(td.data.data());
-    std::normal_distribution<float> nd(0.0f, 0.08f);
-    for (size_t i = 0; i < ne; ++i) fp[i] = fill_const ? fill_val : nd(rng);
-    return td;
-  };
-  auto finish_gguf = [](std::ofstream& ofs, std::vector<TDef>& tensors) {
-    uint64_t cur_off = 0;
-    for (auto& td : tensors) {
-      cur_off = (cur_off + 31ull) & ~31ull;
-      td.off = cur_off;
-      cur_off += td.data.size();
-    }
-    for (const auto& td : tensors) {
-      write_gguf_str_t(ofs, td.name);
-      write_u32_le_t(ofs, static_cast<uint32_t>(td.dims.size()));
-      for (uint64_t d : td.dims) write_u64_le_t(ofs, d);
-      write_u32_le_t(ofs, td.type);
-      write_u64_le_t(ofs, td.off);
-    }
-    const auto pos = static_cast<uint64_t>(ofs.tellp());
-    const uint64_t pad = ((pos + 31ull) & ~31ull) - pos;
-    for (uint64_t p = 0; p < pad; ++p) ofs.put('\0');
-    uint64_t written = 0;
-    for (const auto& td : tensors) {
-      while (written < td.off) { ofs.put('\0'); ++written; }
-      ofs.write(reinterpret_cast<const char*>(td.data.data()), static_cast<std::streamsize>(td.data.size()));
-      written += td.data.size();
-    }
-  };
 
-  // 2a) Llama `rope_freqs.weight` uniform 8.0 == Linear(8.0)
+  // 1) JsonWriter::raw()
   {
-    const fs::path gpath = fs::temp_directory_path() /
-                           vx::platform::utf8_path("axd_rope_freqs_" + std::to_string(vx::platform::now_ns()) + ".gguf");
-    const uint32_t H = 64, FF = 128, V = 32;
-    std::mt19937 rng(31337);
-    std::vector<TDef> tensors;
-    tensors.push_back(make_f32("token_embd.weight", {H, V}, rng));
-    tensors.push_back(make_f32("output_norm.weight", {H}, rng, true, 1.0f));
-    tensors.push_back(make_f32("output.weight", {H, V}, rng));
-    tensors.push_back(make_f32("rope_freqs.weight", {16}, rng, true, 8.0f));
-    tensors.push_back(make_f32("blk.0.attn_norm.weight", {H}, rng, true, 1.0f));
-    tensors.push_back(make_f32("blk.0.attn_q.weight", {H, H}, rng));
-    tensors.push_back(make_f32("blk.0.attn_k.weight", {H, H}, rng));
-    tensors.push_back(make_f32("blk.0.attn_v.weight", {H, H}, rng));
-    tensors.push_back(make_f32("blk.0.attn_output.weight", {H, H}, rng));
-    tensors.push_back(make_f32("blk.0.ffn_norm.weight", {H}, rng, true, 1.0f));
-    tensors.push_back(make_f32("blk.0.ffn_gate.weight", {H, FF}, rng));
-    tensors.push_back(make_f32("blk.0.ffn_up.weight", {H, FF}, rng));
-    tensors.push_back(make_f32("blk.0.ffn_down.weight", {FF, H}, rng));
-    {
-      std::ofstream ofs(gpath, std::ios::binary | std::ios::trunc);
-      ofs.write("GGUF", 4);
-      write_u32_le_t(ofs, 3u);
-      write_u64_le_t(ofs, static_cast<uint64_t>(tensors.size()));
-      write_u64_le_t(ofs, 9u);
-      write_kv_str_t(ofs, "general.architecture", "llama");
-      write_kv_u32_t(ofs, "llama.block_count", 1u);
-      write_kv_u32_t(ofs, "llama.embedding_length", H);
-      write_kv_u32_t(ofs, "llama.feed_forward_length", FF);
-      write_kv_u32_t(ofs, "llama.attention.head_count", 2u);
-      write_kv_u32_t(ofs, "llama.attention.head_count_kv", 2u);
-      write_kv_u32_t(ofs, "llama.context_length", 131072u);
-      write_kv_f32_t(ofs, "llama.rope.freq_base", 500000.0f);
-      write_kv_f32_t(ofs, "llama.attention.layer_norm_rms_epsilon", 1e-5f);
-      finish_gguf(ofs, tensors);
-    }
-    {
-      const auto mf = vx::gguf::ModelFiles::open(vx::platform::path_to_utf8(gpath));
-      const auto bm = axd::model::bind_dense_gguf(mf);
-      AXD_EXPECT(bm.rope_freqs != nullptr && bm.spec.has_rope_freqs && bm.spec.layers[0].uses_rope_freqs,
-                 "bind_dense_gguf detects and binds optional rope_freqs.weight tensor");
-      const auto rw_rf = axd::ref::load_raw_weights_from_gguf(mf, bm);
-      AXD_EXPECT(rw_rf.rope_freqs.size() == 16 && std::fabs(rw_rf.rope_freqs[0] - 8.0f) < 1e-6f,
-                 "load_raw_weights_from_gguf loads FP32 rope_freqs.weight divisors");
-      auto rw_unscaled = rw_rf;
-      rw_unscaled.rope_freqs.clear();
-      rw_unscaled.spec.has_rope_freqs = false;
-      rw_unscaled.spec.layers[0].uses_rope_freqs = false;
-      auto rw_lin8 = rw_unscaled;
-      rw_lin8.spec.layers[0].rope_scaling_kind = axd::model::RopeScalingKind::Linear;
-      rw_lin8.spec.layers[0].rope_llama3_factor = 8.0f;
+    vx::JsonWriter jw;
+    jw.begin_object().key("a").value(int64_t{1}).key("raw_obj").raw(R"({"x":[1,2]})").key("n").null().end_object();
+    AXD_EXPECT(jw.str() == R"({"a":1,"raw_obj":{"x":[1,2]},"n":null})", "JsonWriter::raw() emits valid raw JSON");
+  }
 
-      axd::ref::GoldenCpuReference ref_rf(rw_rf, 32, false);
-      axd::ref::GoldenCpuReference ref_un(rw_unscaled, 32, false);
-      axd::ref::GoldenCpuReference ref_l8(rw_lin8, 32, false);
-      std::vector<float> l_rf(V), l_un(V), l_l8(V);
-      for (int32_t tk : {1, 3, 7, 11, 15, 21}) {
-        ref_rf.forward_token(tk, l_rf.data());
-        ref_un.forward_token(tk, l_un.data());
-        ref_l8.forward_token(tk, l_l8.data());
+  // 2) bundle_hub: local GGUF split + FITQ discovery, --no-drafter/--no-vision, scan_models_dir, cache list/rm, sha256, config TOML/JSON, flags, Levenshtein
+  {
+    const fs::path tmp_root = fs::temp_directory_path() / ("axd_v040_hub_" + std::to_string(vx::platform::now_ns()));
+    std::error_code ec;
+    fs::remove_all(tmp_root, ec);
+    auto write_mini_gguf = [](const fs::path& path, const std::vector<std::pair<std::string, std::string>>& kvs) {
+      std::ofstream out(path, std::ios::binary | std::ios::trunc);
+      auto wu32 = [&](uint32_t v) { out.write(reinterpret_cast<const char*>(&v), 4); };
+      auto wu64 = [&](uint64_t v) { out.write(reinterpret_cast<const char*>(&v), 8); };
+      auto wstr = [&](const std::string& s) {
+        wu64(static_cast<uint64_t>(s.size()));
+        out.write(s.data(), static_cast<std::streamsize>(s.size()));
+      };
+      out.write("GGUF", 4);
+      wu32(3);  // version 3
+      wu64(0);  // n_tensors
+      wu64(static_cast<uint64_t>(kvs.size()));
+      for (const auto& [k, v] : kvs) {
+        wstr(k);
+        wu32(8);  // GGUF_TYPE_STRING
+        wstr(v);
       }
-      float max_diff_lin = 0.0f, max_diff_un = 0.0f;
-      for (uint32_t i = 0; i < V; ++i) {
-        max_diff_lin = std::max(max_diff_lin, std::fabs(l_rf[i] - l_l8[i]));
-        max_diff_un = std::max(max_diff_un, std::fabs(l_rf[i] - l_un[i]));
-      }
-      AXD_EXPECT(max_diff_lin < 1e-5f && max_diff_un > 1e-4f,
-                 "uniform rope_freqs.weight=8.0 matches Linear(8.0) and differs from unscaled RoPE");
-    }
-    std::error_code ec;
-    fs::remove(gpath, ec);
-  }
-
-  // 2b) Gemma 4 `rope_freqs.weight` MUST apply ONLY to global layers, NEVER to local SWA layers!
-  {
-    const fs::path gpath = fs::temp_directory_path() /
-                           vx::platform::utf8_path("axd_g4_rf_" + std::to_string(vx::platform::now_ns()) + ".gguf");
-    const uint32_t H = 64, FF = 128, V = 32;
-    std::mt19937 rng(7331);
-    std::vector<TDef> tensors;
-    tensors.push_back(make_f32("token_embd.weight", {H, V}, rng));
-    tensors.push_back(make_f32("output_norm.weight", {H}, rng, true, 1.0f));
-    TDef rf_td;
-    rf_td.name = "rope_freqs.weight";
-    rf_td.dims = {16};
-    rf_td.type = static_cast<uint32_t>(vx::GgmlType::F32);
-    rf_td.data.resize(16 * 4);
-    auto* rfp = reinterpret_cast<float*>(rf_td.data.data());
-    for (int i = 0; i < 16; ++i) rfp[i] = (i < 8) ? 1.0f : 1e30f;
-    tensors.push_back(std::move(rf_td));
-    for (int l = 0; l < 2; ++l) {
-      const std::string p = "blk." + std::to_string(l) + ".";
-      tensors.push_back(make_f32(p + "attn_norm.weight", {H}, rng, true, 1.0f));
-      tensors.push_back(make_f32(p + "attn_q.weight", {H, H}, rng));
-      tensors.push_back(make_f32(p + "attn_k.weight", {H, H}, rng));
-      tensors.push_back(make_f32(p + "attn_v.weight", {H, H}, rng));
-      tensors.push_back(make_f32(p + "attn_output.weight", {H, H}, rng));
-      tensors.push_back(make_f32(p + "ffn_norm.weight", {H}, rng, true, 1.0f));
-      tensors.push_back(make_f32(p + "ffn_gate.weight", {H, FF}, rng));
-      tensors.push_back(make_f32(p + "ffn_up.weight", {H, FF}, rng));
-      tensors.push_back(make_f32(p + "ffn_down.weight", {FF, H}, rng));
-    }
-    {
-      std::ofstream ofs(gpath, std::ios::binary | std::ios::trunc);
-      ofs.write("GGUF", 4);
-      write_u32_le_t(ofs, 3u);
-      write_u64_le_t(ofs, static_cast<uint64_t>(tensors.size()));
-      write_u64_le_t(ofs, 10u);
-      write_kv_str_t(ofs, "general.architecture", "gemma4");
-      write_kv_u32_t(ofs, "gemma4.block_count", 2u);
-      write_kv_u32_t(ofs, "gemma4.embedding_length", H);
-      write_kv_u32_t(ofs, "gemma4.feed_forward_length", FF);
-      write_kv_u32_t(ofs, "gemma4.attention.head_count", 2u);
-      write_kv_u32_t(ofs, "gemma4.attention.head_count_kv", 2u);
-      write_kv_u32_t(ofs, "gemma4.context_length", 8192u);
-      write_kv_f32_t(ofs, "gemma4.attention.layer_norm_rms_epsilon", 1e-6f);
-      write_kv_u32_t(ofs, "gemma4.attention.sliding_window", 1024u);
-      write_kv_bool_arr_t(ofs, "gemma4.attention.sliding_window_pattern", {true, false});
-      finish_gguf(ofs, tensors);
-    }
-    {
-      const auto mf = vx::gguf::ModelFiles::open(vx::platform::path_to_utf8(gpath));
-      const auto bm = axd::model::bind_dense_gguf(mf);
-      AXD_EXPECT(bm.spec.layers[0].is_sliding && bm.spec.layers[0].sliding_window == 1024 &&
-                     !bm.spec.layers[1].is_sliding && bm.spec.layers[1].sliding_window == 0,
-                 "Gemma 4 BOOL[] sliding_window_pattern maps true->1024 and false->0");
-      AXD_EXPECT(!axd::model::layer_uses_rope_freqs(bm.spec, bm.spec.layers[0]) &&
-                     axd::model::layer_uses_rope_freqs(bm.spec, bm.spec.layers[1]),
-                 "Gemma 4 skips rope_freqs.weight on local SWA layer 0 and applies it on global layer 1");
-    }
-    std::error_code ec;
-    fs::remove(gpath, ec);
-  }
-
-  // 2c) Gemma 3 local SWA defaults `rope_base=10000` and NEVER inherits global linear scaling
-  {
-    const fs::path g3path = fs::temp_directory_path() /
-                            vx::platform::utf8_path("axd_g3_swa_" + std::to_string(vx::platform::now_ns()) + ".gguf");
-    const uint32_t H = 64, FF = 128, V = 32;
-    std::mt19937 rng(8842);
-    std::vector<TDef> tensors;
-    tensors.push_back(make_f32("token_embd.weight", {H, V}, rng));
-    tensors.push_back(make_f32("output_norm.weight", {H}, rng, true, 1.0f));
-    for (int l = 0; l < 6; ++l) {
-      const std::string p = "blk." + std::to_string(l) + ".";
-      tensors.push_back(make_f32(p + "attn_norm.weight", {H}, rng, true, 1.0f));
-      tensors.push_back(make_f32(p + "attn_q.weight", {H, H}, rng));
-      tensors.push_back(make_f32(p + "attn_k.weight", {H, H}, rng));
-      tensors.push_back(make_f32(p + "attn_v.weight", {H, H}, rng));
-      tensors.push_back(make_f32(p + "attn_output.weight", {H, H}, rng));
-      tensors.push_back(make_f32(p + "ffn_norm.weight", {H}, rng, true, 1.0f));
-      tensors.push_back(make_f32(p + "ffn_gate.weight", {H, FF}, rng));
-      tensors.push_back(make_f32(p + "ffn_up.weight", {H, FF}, rng));
-      tensors.push_back(make_f32(p + "ffn_down.weight", {FF, H}, rng));
-    }
-    {
-      std::ofstream ofs(g3path, std::ios::binary | std::ios::trunc);
-      ofs.write("GGUF", 4);
-      write_u32_le_t(ofs, 3u);
-      write_u64_le_t(ofs, static_cast<uint64_t>(tensors.size()));
-      write_u64_le_t(ofs, 12u);
-      write_kv_str_t(ofs, "general.architecture", "gemma3");
-      write_kv_u32_t(ofs, "gemma3.block_count", 6u);
-      write_kv_u32_t(ofs, "gemma3.embedding_length", H);
-      write_kv_u32_t(ofs, "gemma3.feed_forward_length", FF);
-      write_kv_u32_t(ofs, "gemma3.attention.head_count", 2u);
-      write_kv_u32_t(ofs, "gemma3.attention.head_count_kv", 2u);
-      write_kv_u32_t(ofs, "gemma3.context_length", 131072u);
-      write_kv_f32_t(ofs, "gemma3.attention.layer_norm_rms_epsilon", 1e-6f);
-      write_kv_u32_t(ofs, "gemma3.attention.sliding_window", 1024u);
-      write_kv_f32_t(ofs, "gemma3.rope.freq_base", 1000000.0f);
-      write_kv_str_t(ofs, "gemma3.rope.scaling.type", "linear");
-      write_kv_f32_t(ofs, "gemma3.rope.scaling.factor", 8.0f);
-      finish_gguf(ofs, tensors);
-    }
-    {
-      const auto mf = vx::gguf::ModelFiles::open(vx::platform::path_to_utf8(g3path));
-      const auto bm = axd::model::bind_dense_gguf(mf);
-      AXD_EXPECT(bm.spec.layers[0].is_sliding &&
-                     std::fabs(bm.spec.layers[0].rope_base - 10000.0f) < 1e-3f &&
-                     bm.spec.layers[0].rope_scaling_kind == axd::model::RopeScalingKind::None &&
-                     std::fabs(bm.spec.layers[0].rope_llama3_factor - 1.0f) < 1e-6f,
-                 "Gemma 3 local SWA layer 0 defaults rope_base=10000 and disables global linear RoPE scaling");
-      AXD_EXPECT(!bm.spec.layers[5].is_sliding &&
-                     std::fabs(bm.spec.layers[5].rope_base - 1000000.0f) < 1e-1f &&
-                     bm.spec.layers[5].rope_scaling_kind == axd::model::RopeScalingKind::Linear &&
-                     std::fabs(bm.spec.layers[5].rope_llama3_factor - 8.0f) < 1e-6f,
-                 "Gemma 3 global layer 5 keeps rope_base=1e6 and linear factor=8.0");
-    }
-    std::error_code ec;
-    fs::remove(g3path, ec);
-  }
-
-  // 2d) Command-R / Cohere parallel-attention architecture rejected explicitly
-  {
-    const fs::path cpath = fs::temp_directory_path() /
-                           vx::platform::utf8_path("axd_cohere_rej_" + std::to_string(vx::platform::now_ns()) + ".gguf");
-    const uint32_t H = 64, V = 32;
-    std::mt19937 rng(77);
-    std::vector<TDef> tensors;
-    tensors.push_back(make_f32("token_embd.weight", {H, V}, rng));
-    tensors.push_back(make_f32("output_norm.weight", {H}, rng, true, 1.0f));
-    {
-      std::ofstream ofs(cpath, std::ios::binary | std::ios::trunc);
-      ofs.write("GGUF", 4);
-      write_u32_le_t(ofs, 3u);
-      write_u64_le_t(ofs, static_cast<uint64_t>(tensors.size()));
-      write_u64_le_t(ofs, 5u);
-      write_kv_str_t(ofs, "general.architecture", "command-r");
-      write_kv_u32_t(ofs, "command-r.block_count", 1u);
-      write_kv_u32_t(ofs, "command-r.embedding_length", H);
-      write_kv_u32_t(ofs, "command-r.attention.head_count", 2u);
-      write_kv_u32_t(ofs, "command-r.feed_forward_length", 128u);
-      finish_gguf(ofs, tensors);
-    }
-    bool rejected = false;
-    try {
-      const auto mf = vx::gguf::ModelFiles::open(vx::platform::path_to_utf8(cpath));
-      (void)axd::model::bind_dense_gguf(mf);
-    } catch (const std::exception& e) {
-      const std::string msg = e.what();
-      rejected = (msg.find("command-r") != std::string::npos && msg.find("not supported") != std::string::npos);
-    }
-    AXD_EXPECT(rejected, "command-r / cohere architecture rejected with explicit unsupported error");
-    std::error_code ec;
-    fs::remove(cpath, ec);
-  }
-
-  std::printf(" [PASS] v0.7.5 All-28 GGML + MXFP4/NVFP4 Host Codecs, rope_freqs.weight, Gemma3/4 SWA RoPE & Command-R Guard\n");
-}
-
-void test_v075_gemma4_chat_thinking_tools_and_defaults() {
-  using namespace axd::server;
-
-  ToolDef weather_tool;
-  weather_tool.name = "get_weather";
-  weather_tool.description = "Get weather forecast";
-  weather_tool.parameters = JsonValue::parse(R"JSON({
-    "type": "object",
-    "properties": {
-      "unit": {"type": "string", "description": "Temperature unit", "enum": ["celsius", "fahrenheit"]},
-      "city": {"type": "string", "description": "City name"},
-      "days": {"type": "integer", "nullable": true},
-      "filters": {"type": "array", "items": {"type": "object", "properties": {"key": {"type": "string"}}, "required": ["key"]}}
-    },
-    "required": ["city"]
-  })JSON");
-
-  ToolDef sql_tool;
-  sql_tool.name = "run_sql";
-  sql_tool.description = "Run SQL query";
-  sql_tool.parameters = JsonValue::parse(R"JSON({
-    "type": "object",
-    "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}},
-    "required": ["query"]
-  })JSON");
-
-  ChatMessage sys_m;
-  sys_m.role = "system";
-  sys_m.content = "  Be concise.  ";
-  ChatMessage u1;
-  u1.role = "user";
-  u1.content = std::string(kImagePlaceholderSentinel) + "Check Seoul weather and literal <|image|>";
-
-  ChatFormatOptions opts;
-  opts.enable_thinking = true;
-  opts.tools = {weather_tool, sql_tool};
-  opts.tool_choice = ToolChoiceMode::Auto;
-
-  const std::string p_t1 = format_chat_messages(axd::model::Family::Gemma4, {sys_m, u1}, opts);
-  AXD_EXPECT(p_t1.starts_with("<|turn>system\n<|think|>\nBe concise.<|tool>declaration:get_weather{"),
-             "Gemma 4 system turn emits <|think|>\\n + trimmed system text + native <|tool>declaration:");
-  AXD_EXPECT(p_t1.find("city:{description:<|\"|>City name<|\"|>,type:<|\"|>STRING<|\"|>}") != std::string::npos &&
-                 p_t1.find("days:{nullable:true,type:<|\"|>INTEGER<|\"|>}") != std::string::npos &&
-                 p_t1.find("enum:[<|\"|>celsius<|\"|>,<|\"|>fahrenheit<|\"|>]") != std::string::npos &&
-                 p_t1.find("required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|>") != std::string::npos,
-             "Gemma 4 declaration sorts keys alphabetically, uppercases types, and uses <|\"|> string quotes");
-  AXD_EXPECT(p_t1.find("<|turn>user\n<|image|>Check Seoul weather and literal < |image|><turn|>\n<|turn>model\n") != std::string::npos,
-             "Gemma 4 replaces real image sentinel with <|image|>, escapes user <|image|>, and ends thinking prompt with <|turn>model\\n");
-
-  ChatMessage a1;
-  a1.role = "assistant";
-  a1.reasoning_content = "I will check Seoul weather.";
-  a1.tool_calls = {{"call_1", "get_weather", R"({"unit":"celsius","city":"Seoul"})"}};
-  ChatMessage tr1;
-  tr1.role = "tool";
-  tr1.tool_call_id = "call_1";
-  tr1.content = R"({"temp_c": 22, "condition": "sunny"})";
-
-  const std::string p_t2 = format_chat_messages(axd::model::Family::Gemma4, {sys_m, u1, a1, tr1}, opts);
-  const std::string expected_t2_suffix =
-      "<|channel>thought\nI will check Seoul weather.\n<channel|>"
-      "<|tool_call>call:get_weather{city:<|\"|>Seoul<|\"|>,unit:<|\"|>celsius<|\"|>}<tool_call|>"
-      "<|tool_response>response:get_weather{condition:<|\"|>sunny<|\"|>,temp_c:22}<tool_response|>";
-  AXD_EXPECT(p_t2 == p_t1 + expected_t2_suffix,
-             "Gemma 4 active tool loop preserves 100% exact KV prefix and keeps tool_response inside same model turn");
-
-  ChatMessage a2;
-  a2.role = "assistant";
-  a2.reasoning_content = "Now log it in SQL.";
-  a2.tool_calls = {{"call_2", "run_sql", R"({"query":"SELECT 1","limit":1})"}};
-  ChatMessage tr2;
-  tr2.role = "tool";
-  tr2.tool_call_id = "call_2";
-  tr2.content = "OK";
-  const std::string p_t3 = format_chat_messages(axd::model::Family::Gemma4, {sys_m, u1, a1, tr1, a2, tr2}, opts);
-  AXD_EXPECT(p_t3.starts_with(p_t2 + "<|channel>thought\nNow log it in SQL.\n<channel|><|tool_call>call:run_sql{") &&
-                 p_t3.ends_with("<|tool_response>response:run_sql{value:<|\"|>OK<|\"|>}<tool_response|>"),
-             "Gemma 4 multi-step tool loop suppresses duplicate <|turn>model\\n and formats scalar tool response as {value:...}");
-
-  const std::string tricky_call =
-      "call:run_sql{query:<|\"|>SELECT * FROM users WHERE name = \"김철수\\n박\" AND x > 1<|\"|>,"
-      "limit:5,opts:{dry_run:false,ratio:1.25e-1,tags:[<|\"|>prod<|\"|>,<|\"|>v2<|\"|>],note:null}}";
-  const auto parsed = parse_gemma4_tool_calls(tricky_call);
-  AXD_EXPECT(parsed.size() == 1 && parsed[0].name == "run_sql", "parse_gemma4_tool_calls parses complex nested call");
-  if (!parsed.empty()) {
-    const auto args = JsonValue::parse(parsed[0].arguments);
-    AXD_EXPECT(args.find("query")->as_string() == "SELECT * FROM users WHERE name = \"김철수\\n박\" AND x > 1",
-               "parse_gemma4_tool_calls preserves embedded double-quotes, backslashes, and Hangul verbatim");
-    AXD_EXPECT(args.find("limit")->is_int && args.find("limit")->as_int64() == 5, "Integer argument parsed accurately");
-    const auto* op = args.find("opts");
-    AXD_EXPECT(op && op->is_object() && op->find("dry_run")->as_bool(true) == false &&
-                   std::fabs(op->find("ratio")->as_double() - 0.125) < 1e-6 &&
-                   op->find("tags")->is_array() && op->find("tags")->arr.size() == 2 &&
-                   op->find("note")->is_null(),
-               "Nested object, float, array, boolean, and null arguments parsed accurately");
-  }
-  AXD_EXPECT(parse_gemma4_tool_calls("call:get_weather{}").size() == 1 &&
-                 parse_gemma4_tool_calls("call:get_weather{}")[0].arguments == "{}",
-             "Empty argument object {} parses cleanly");
-  AXD_EXPECT(parse_gemma4_tool_calls("call:run_sql{query:<|\"|>unterminated").empty(),
-             "Truncated <|\"|> string rejected cleanly");
-  AXD_EXPECT(parse_gemma4_tool_calls("call:run_sql{limit:5").empty(),
-             "Truncated missing closing brace rejected cleanly");
-  AXD_EXPECT(parse_gemma4_tool_calls(R"({"name":"get_weather","arguments":{"city":"Busan"}})").size() == 1,
-             "JSON tool call fallback inside Gemma 4 <|tool_call> works");
-
-  axd::tok::VocabConfig vc;
-  vc.model = "llama";
-  vc.tokens = {
-      "<pad>", "<eos>", "<bos>", "<unk>",
-      "<|channel>", "<channel|>", "<|tool_call>", "<tool_call|>",
-      "<|tool_response>", "<tool_response|>", "<|\"|>", "<turn|>",
-      "thought\n", "Plan 1", "call:get_weather{city:", "Seoul", "}",
-      "hallucinated", "Plan 2", "Final answer."
-  };
-  vc.scores.assign(vc.tokens.size(), -1.0f);
-  vc.types.assign(vc.tokens.size(), 1);
-  for (int i = 0; i <= 11; ++i) vc.types[static_cast<size_t>(i)] = 3;
-  vc.bos_id = 2;
-  vc.eos_id = 1;
-  vc.add_bos = false;
-  axd::tok::Tokenizer g4tok(vc);
-
-  axd::model::DenseModelSpec g4sp;
-  g4sp.family = axd::model::Family::Gemma4;
-  const auto g4_eos = collect_model_extra_eos(g4sp, g4tok);
-  AXD_EXPECT(std::find(g4_eos.begin(), g4_eos.end(), 11) != g4_eos.end() &&
-                 std::find(g4_eos.begin(), g4_eos.end(), 8) != g4_eos.end(),
-             "Gemma 4 collect_model_extra_eos registers both <turn|> and <|tool_response>");
-
-  Gemma4ControlTokens ctrl;
-  ctrl.channel_open_id = 4;
-  ctrl.channel_close_id = 5;
-  ctrl.tool_call_open_id = 6;
-  ctrl.tool_call_close_id = 7;
-  ctrl.tool_resp_open_id = 8;
-  ctrl.tool_resp_close_id = 9;
-  ctrl.quote_escape_id = 10;
-
-  {
-    Gemma4OutputStreamParser parser(&g4tok, ctrl, true, false, {weather_tool, sql_tool}, true);
-    const std::vector<int32_t> seq = {
-        4, 12, 13, 5,
-        6, 14, 10, 15, 10, 16, 7,
-        8, 17, 9,
-        4, 12, 18, 5,
-        19
     };
-    std::string all_r, all_c;
-    std::vector<ToolCall> all_tc;
-    for (int32_t id : seq) {
-      MuseParsedChunk ch;
-      parser.push_token(id, ch);
-      all_r += ch.reasoning_delta;
-      all_c += ch.content_delta;
-      all_tc.insert(all_tc.end(), ch.tool_calls.begin(), ch.tool_calls.end());
+    const fs::path gguf_dir = tmp_root / "my-muse-q4";
+    const fs::path fitq_dir = tmp_root / "my-muse-fitq";
+    fs::create_directories(gguf_dir, ec);
+    fs::create_directories(fitq_dir, ec);
+    {
+      write_mini_gguf(gguf_dir / "muse-Q4_K_M-00001-of-00002.gguf", {{"general.architecture", "muse_glimmer"}});
+      { std::ofstream(gguf_dir / "muse-Q4_K_M-00001-of-00002.gguf", std::ios::binary | std::ios::app) << std::string(900, 'A'); }
+      std::ofstream(gguf_dir / "muse-Q4_K_M-00002-of-00002.gguf", std::ios::binary) << std::string(2048, 'B');
+      std::ofstream(gguf_dir / "muse-dflash-draft.gguf", std::ios::binary) << std::string(256, 'D');
+      write_mini_gguf(gguf_dir / "muse-mmproj-f16.gguf", {{"general.architecture", "muse_glimmer_vision"}});
+      std::ofstream(fitq_dir / "muse-30b-FITQ_T3P5.fitq", std::ios::binary) << std::string(4096, 'F');
     }
-    MuseParsedChunk fin;
-    parser.finish(fin);
-    all_r += fin.reasoning_delta;
-    all_c += fin.content_delta;
-    all_tc.insert(all_tc.end(), fin.tool_calls.begin(), fin.tool_calls.end());
 
-    AXD_EXPECT(all_r == "Plan 1\n\nPlan 2", "Gemma4OutputStreamParser captures multiple thought blocks cleanly");
-    AXD_EXPECT(all_c == "Final answer.", "ZERO thought, tool_call, or hallucinated tool_response leaks into content");
-    AXD_EXPECT(all_tc.size() == 1 && all_tc[0].name == "get_weather" &&
-                   JsonValue::parse(all_tc[0].arguments).find("city")->as_string() == "Seoul",
-               "Special token <|\"|> preserved through push_token() and parsed into valid JSON arguments");
+    const auto b_gguf = axd::cli::discover_local_bundle(gguf_dir, false, false, tmp_root);
+    AXD_EXPECT(b_gguf.model_path.filename() == "muse-Q4_K_M-00001-of-00002.gguf", "split GGUF picks shard 1");
+    AXD_EXPECT(b_gguf.shard_count == 2 && b_gguf.total_bytes > 2048 && !b_gguf.is_fitq, "split GGUF sums shard sizes");
+    AXD_EXPECT(b_gguf.drafter_path.filename() == "muse-dflash-draft.gguf", "auto-discovers sibling drafter");
+    AXD_EXPECT(b_gguf.vision_path.filename() == "muse-mmproj-f16.gguf", "auto-discovers supported muse_glimmer_vision mmproj");
+
+    const auto b_no = axd::cli::discover_local_bundle(gguf_dir, /*disable_drafter=*/true, /*disable_vision=*/true, tmp_root);
+    AXD_EXPECT(b_no.drafter_path.empty() && b_no.vision_path.empty(), "--no-drafter and --no-vision suppress siblings");
+
+    const auto b_fitq = axd::cli::discover_local_bundle(fitq_dir, false, false, tmp_root);
+    AXD_EXPECT(b_fitq.is_fitq && b_fitq.model_path.filename() == "muse-30b-FITQ_T3P5.fitq" && b_fitq.total_bytes == 4096,
+               "discover_local_bundle resolves .fitq bundle");
+
+    const auto scanned = axd::cli::scan_models_dir(tmp_root);
+    AXD_EXPECT(scanned.size() == 2, "scan_models_dir discovers both GGUF and FITQ bundles without duplicating shards/companions");
+
+    const auto cached = axd::cli::list_cached_bundles(tmp_root);
+    AXD_EXPECT(cached.size() == 2, "list_cached_bundles returns both cached bundles");
+
+    std::string rem_id, rem_err;
+    AXD_EXPECT(!axd::cli::remove_cached_bundle("muse", rem_id, rem_err, tmp_root),
+               "remove_cached_bundle refuses ambiguous/fuzzy substring 'muse'");
+    AXD_EXPECT(axd::cli::remove_cached_bundle("muse-30b-FITQ_T3P5", rem_id, rem_err, tmp_root) &&
+                   rem_id == "my-muse-fitq/muse-30b-FITQ_T3P5",
+               "remove_cached_bundle deletes unique bare match and reports stable subdir-qualified ID");
+    AXD_EXPECT(axd::cli::list_cached_bundles(tmp_root).size() == 1, "one bundle remains after remove_cached_bundle");
+
+    // SHA-256 test vector ("abc" -> ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad)
+    const fs::path sha_f = tmp_root / "abc.bin";
+    { std::ofstream(sha_f, std::ios::binary) << "abc"; }
+    AXD_EXPECT(axd::cli::sha256_file_hex(sha_f) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+               "sha256_file_hex matches FIPS 180-4 vector");
+
+    // TOML + JSON config loader
+    const fs::path toml_f = tmp_root / "serve.toml";
+    const fs::path json_f = tmp_root / "serve.json";
+    {
+      std::ofstream(toml_f, std::ios::binary)
+          << "# comment\n[server]\nport = 9090\ncors_origin = \"https://app.local\"\nctx = \"auto\"\n";
+      std::ofstream(json_f, std::ios::binary)
+          << R"({"host":"127.0.0.1","port":8181,"no_drafter":true,"tensor_split":"70:30"})";
+    }
+    std::map<std::string, std::string> kv;
+    std::string cerr;
+    AXD_EXPECT(axd::cli::load_config_file(toml_f, kv, cerr) && kv["port"] == "9090" &&
+                   kv["cors-origin"] == "https://app.local" && kv["ctx"] == "auto",
+               "load_config_file parses TOML and normalizes keys");
+    AXD_EXPECT(axd::cli::load_config_file(json_f, kv, cerr) && kv["port"] == "8181" &&
+                   kv["no-drafter"] == "true" && kv["tensor-split"] == "70:30",
+               "load_config_file parses JSON and normalizes keys");
+
+    // HF spec, --ctx auto, --tensor-split (',' and ':' and 'auto'), Levenshtein
+    const auto hf1 = axd::cli::parse_hf_spec("hf:org/my-model:Q4_K_M");
+    AXD_EXPECT(hf1.valid && hf1.repo == "org/my-model" && hf1.quant_filter == "Q4_K_M", "parse_hf_spec parses hf:org/repo:quant");
+    AXD_EXPECT(!axd::cli::parse_hf_spec("C:/models/foo.gguf").valid, "parse_hf_spec rejects Windows drive path");
+
+    int ctx_v = 0;
+    bool ctx_auto = false;
+    std::string perr;
+    AXD_EXPECT(axd::cli::parse_ctx_flag("auto", ctx_v, ctx_auto, perr) && ctx_auto, "parse_ctx_flag accepts auto");
+    AXD_EXPECT(axd::cli::parse_ctx_flag("16384", ctx_v, ctx_auto, perr) && !ctx_auto && ctx_v == 16384, "parse_ctx_flag accepts integer");
+    AXD_EXPECT(!axd::cli::parse_ctx_flag("-5", ctx_v, ctx_auto, perr), "parse_ctx_flag rejects negative");
+
+    std::vector<double> w;
+    bool ts_auto = false;
+    AXD_EXPECT(axd::cli::parse_tensor_split_flag("70:30", w, ts_auto, perr) && !ts_auto && w.size() == 2 &&
+                   std::fabs(w[0] - 0.7) < 1e-6 && std::fabs(w[1] - 0.3) < 1e-6,
+               "parse_tensor_split_flag normalizes colon weights");
+    AXD_EXPECT(axd::cli::parse_tensor_split_flag("75,25", w, ts_auto, perr) && !ts_auto && w.size() == 2 &&
+                   std::fabs(w[0] - 0.75) < 1e-6,
+               "parse_tensor_split_flag normalizes comma weights");
+    AXD_EXPECT(axd::cli::parse_tensor_split_flag("auto", w, ts_auto, perr) && ts_auto && w.empty(),
+               "parse_tensor_split_flag accepts auto");
+
+    const std::vector<std::string> known_flags = {"--port", "--host", "--models-dir", "--cors-origin"};
+    AXD_EXPECT(axd::cli::suggest_closest_flag("--prot", known_flags) == "--port", "Levenshtein suggests --port for --prot");
+    AXD_EXPECT(axd::cli::suggest_closest_flag("--models-dri", known_flags) == "--models-dir", "Levenshtein suggests --models-dir");
+
+    fs::remove_all(tmp_root, ec);
   }
 
+  // 3) recommend_auto_context_length (`--ctx auto`)
   {
-    Gemma4OutputStreamParser parser(
-        nullptr, {}, true, false, {weather_tool, sql_tool}, true, ToolChoiceMode::Named, "get_weather", false);
-    const std::string raw =
-        "<|channel>thought\nStep 1<channel|>\n"
-        "<|tool_call>call:run_sql{query:<|\"|>SELECT 1<|\"|>}<tool_call|>"
-        "<|tool_call>call:get_weather{city:<|\"|>Busan<|\"|>}<tool_call|>"
-        "<|tool_call>call:get_weather{city:<|\"|>Second<|\"|>}<tool_call|>"
-        "<|tool_call>call:get_weather{city:<|\"|>Trunc";
-    std::string r, c;
-    std::vector<ToolCall> tcs;
-    for (size_t i = 0; i < raw.size(); ++i) {
-      MuseParsedChunk ch;
-      parser.push_text(std::string_view(raw).substr(i, 1), ch);
-      r += ch.reasoning_delta;
-      c += ch.content_delta;
-      tcs.insert(tcs.end(), ch.tool_calls.begin(), ch.tool_calls.end());
-    }
-    MuseParsedChunk fin;
-    parser.finish(fin);
-    r += fin.reasoning_delta;
-    c += fin.content_delta;
-    tcs.insert(tcs.end(), fin.tool_calls.begin(), fin.tool_calls.end());
-    AXD_EXPECT(r == "Step 1" && c.empty() && tcs.size() == 1 && tcs[0].name == "get_weather" &&
-                   JsonValue::parse(tcs[0].arguments).find("city")->as_string() == "Busan",
-               "1-byte Gemma4OutputStreamParser enforces Named tool_choice, parallel=false, 0% leak, and truncation discard");
-  }
-
-  // Default max_tokens = 4096 + AXD_DEFAULT_MAX_TOKENS override & clamp
-  {
-    auto save_env = [](const char* k) -> std::string {
-      const char* s = std::getenv(k);
-      return s ? std::string(s) : std::string();
-    };
-    const std::string sv_axd = save_env("AXD_DEFAULT_MAX_TOKENS");
-    const std::string sv_bxd = save_env("BXD_DEFAULT_MAX_TOKENS");
-    const std::string sv_vxd = save_env("VXD_DEFAULT_MAX_TOKENS");
-    set_test_env_var("AXD_DEFAULT_MAX_TOKENS", nullptr);
-    set_test_env_var("BXD_DEFAULT_MAX_TOKENS", nullptr);
-    set_test_env_var("VXD_DEFAULT_MAX_TOKENS", nullptr);
-    AXD_EXPECT(resolve_default_max_tokens() == 4096, "Default max_tokens is 4096 when unset");
-    set_test_env_var("AXD_DEFAULT_MAX_TOKENS", "8192");
-    AXD_EXPECT(resolve_default_max_tokens() == 8192, "AXD_DEFAULT_MAX_TOKENS overrides default max_tokens");
-    set_test_env_var("AXD_DEFAULT_MAX_TOKENS", "invalid");
-    AXD_EXPECT(resolve_default_max_tokens() == 4096, "Invalid AXD_DEFAULT_MAX_TOKENS falls back to 4096");
-    set_test_env_var("AXD_DEFAULT_MAX_TOKENS", "99999999");
-    AXD_EXPECT(resolve_default_max_tokens() == 1048576, "Huge AXD_DEFAULT_MAX_TOKENS clamps cleanly at 1048576");
-    set_test_env_var("AXD_DEFAULT_MAX_TOKENS", sv_axd.empty() ? nullptr : sv_axd.c_str());
-    set_test_env_var("BXD_DEFAULT_MAX_TOKENS", sv_bxd.empty() ? nullptr : sv_bxd.c_str());
-    set_test_env_var("VXD_DEFAULT_MAX_TOKENS", sv_vxd.empty() ? nullptr : sv_vxd.c_str());
-  }
-
-  std::printf(" [PASS] v0.7.5 Gemma 4 Native Chat Template (<|think|>, <|tool>, Loop), Parser, 0%%-Leak Streamer & Default max_tokens\n");
-}
-
-void test_v075_m32_spectree_dflash_unbiased_and_mm_chunking() {
-  // 1) Gemma 4 multimodal span chunking, DecodeGraphKey isolation, & 1,089-token SWA=1024 exact mask
-  {
-    std::vector<float> dummy_emb(2048 * 4, 0.25f);
-    const axd::engine::MultimodalEmbedSpan sp_266{6, 266, dummy_emb.data(), 4, 266 * 4};
-    bool threw_oversized = false;
-    try {
-      axd::engine::validate_prefill_mm_spans(
-          axd::model::Family::Gemma4, 4, 273, /*pf_chunk_cap=*/256,
-          std::span<const axd::engine::MultimodalEmbedSpan>(&sp_266, 1));
-    } catch (const std::exception&) {
-      threw_oversized = true;
-    }
-    AXD_EXPECT(threw_oversized, "Gemma 4 validate_prefill_mm_spans rejects image span > pf_chunk_cap cleanly");
-
-    const axd::engine::MultimodalEmbedSpan sp_cross512{301, 266, dummy_emb.data(), 4, 266 * 4};
-    const size_t c0_512 = axd::engine::plan_prefill_chunk_size(
-        axd::model::Family::Gemma4, 0, 568, 0, /*pf_chunk_cap=*/512, /*l2_adaptive=*/false,
-        std::span<const axd::engine::MultimodalEmbedSpan>(&sp_cross512, 1));
-    const size_t c1_512 = axd::engine::plan_prefill_chunk_size(
-        axd::model::Family::Gemma4, c0_512, 568, static_cast<int>(c0_512), /*pf_chunk_cap=*/512, /*l2_adaptive=*/false,
-        std::span<const axd::engine::MultimodalEmbedSpan>(&sp_cross512, 1));
-    AXD_EXPECT(c0_512 == 301 && c1_512 == 267,
-               "Gemma 4 pf_chunk_cap=512 trims preceding text chunk and keeps 266-token image unsplit");
-
-    const axd::engine::MultimodalEmbedSpan sp_1089{6, 1089, dummy_emb.data(), 4, 1089 * 4};
-    axd::engine::validate_prefill_mm_spans(
-        axd::model::Family::Gemma4, 4, 1096, /*pf_chunk_cap=*/2048,
-        std::span<const axd::engine::MultimodalEmbedSpan>(&sp_1089, 1));
-    const size_t c0_big = axd::engine::plan_prefill_chunk_size(
-        axd::model::Family::Gemma4, 0, 1096, 0, /*pf_chunk_cap=*/2048, /*l2_adaptive=*/true,
-        std::span<const axd::engine::MultimodalEmbedSpan>(&sp_1089, 1));
-    const size_t c1_big = axd::engine::plan_prefill_chunk_size(
-        axd::model::Family::Gemma4, c0_big, 1096, static_cast<int>(c0_big), /*pf_chunk_cap=*/2048, /*l2_adaptive=*/true,
-        std::span<const axd::engine::MultimodalEmbedSpan>(&sp_1089, 1));
-    AXD_EXPECT(c0_big == 6 && c1_big == 1090,
-               "l2_adaptive_pf_chunk promotes step_cap 1024->2048 at image boundary to keep 1,089-tok image intact");
-
-    AXD_EXPECT(!axd::engine::can_use_full_vram_decode_graph(false, true, false, false, 5, true),
-               "Intermediate prefill chunk (skip_lm_head=true) never enters decode CUDA Graph cache");
-    AXD_EXPECT(axd::engine::can_use_full_vram_decode_graph(false, false, false, false, 5, true),
-               "Final Full-VRAM M<=32 step (skip_lm_head=false) remains eligible for CUDA Graph capture");
-    const auto k_inter = axd::engine::make_decode_graph_key(
-        5, false, false, false, true, false, false, false, false, 0, true, false);
-    const auto k_final = axd::engine::make_decode_graph_key(
-        5, false, false, false, true, false, false, false, false, 0, false, false);
-    const auto k_vbid = axd::engine::make_decode_graph_key(
-        5, false, false, false, true, false, false, false, false, 0, false, true);
-    AXD_EXPECT(!(k_inter == k_final) && !(k_final == k_vbid),
-               "DecodeGraphKey distinguishes skip_lm_head and has_vision_bidir");
-
-    constexpr int kSeq = 1096;
-    constexpr int kWin = 1024;
-    std::vector<int> vbid(kSeq, -1);
-    for (int i = 6; i < 6 + 1089; ++i) vbid[static_cast<size_t>(i)] = 0;
-    int mask_mismatches = 0;
-    for (int pq = 0; pq < kSeq; ++pq) {
-      const int mp = std::max(0, pq - kWin + 1);
-      int cta_end = std::min(kSeq, pq + 1);
-      if (vbid[static_cast<size_t>(pq)] >= 0) {
-        const int win_end = std::min(kSeq, pq + kWin);
-        while (cta_end < win_end && vbid[static_cast<size_t>(cta_end)] == vbid[static_cast<size_t>(pq)]) ++cta_end;
-      }
-      for (int t = 0; t < kSeq; ++t) {
-        const bool got = axd::model::gemma4_flash_prefill_mask_allows(
-            t, pq, mp, cta_end, vbid[static_cast<size_t>(pq)], vbid[static_cast<size_t>(t)], true, kWin);
-        const bool same_img = (vbid[static_cast<size_t>(pq)] >= 0 && vbid[static_cast<size_t>(pq)] == vbid[static_cast<size_t>(t)]);
-        const bool in_swa = (t > pq - kWin) && (t < pq + kWin);
-        const bool expected = in_swa && ((t <= pq) || same_img);
-        if (got != expected) ++mask_mismatches;
-      }
-    }
-    AXD_EXPECT(mask_mismatches == 0,
-               "Gemma 4 1,089-tok image SWA=1024 mask matches AND(sliding_window, OR(causal, blockwise)) across 1,201,216 pairs");
-  }
-
-#if defined(AXD_HAVE_CUDA)
-  // 2) M=32 SpecTree structural invariants + DFlash-1 T=1.0 unbiasedness (160K trials)
-  static_assert(axd::engine::kMaxSpecWindow == 32, "kMaxSpecWindow must be 32");
-  static_assert(axd::spec::DFlashProposal::kMaxDraft == 31, "DFlashProposal::kMaxDraft must be 31");
-  static_assert(sizeof(axd::spec::DFlashProposal) <= 4096, "DFlashProposal D2H payload must fit in 4 KiB page");
-  {
-    constexpr int V = 8;
-    constexpr int kTopK = 2;
-    const float temp = 1.0f;
-    float logits[3 * V];
-    for (float& v : logits) v = -30.0f;
-    logits[0 * V + 1] = std::log(0.57f);
-    logits[0 * V + 2] = std::log(0.43f);
-    logits[1 * V + 3] = std::log(0.90f);
-    logits[1 * V + 4] = std::log(0.10f);
-    logits[2 * V + 5] = 0.0f;
-
-    const int32_t sparse_ids[2 * kTopK] = {1, 2, 3, 4};
-    const float sparse_probs[2 * kTopK] = {0.57f, 0.43f, 0.90f, 0.10f};
-    const float u0_pos0 = std::log(0.57f), u1_pos0 = std::log(0.43f);
-    const float u0_pos1 = std::log(0.90f), u1_pos1 = std::log(0.10f);
-    const float mass0 = 1.00f, mass1 = 0.20f;
-    const float p_best0 = 0.57f, p_best1 = 0.20f * 0.90f;
-
-    std::mt19937_64 rng(20261222ULL);
-    std::uniform_real_distribution<double> u01(0.0, 1.0);
-    const int trials = 160000;
-    int tok1_hits = 0;
-    int tok2_is_3 = 0;
-    bool all_chains_unpruned = true;
-
-    axd::engine::TreeWindow tree;
-    std::vector<axd::spec::JsonGrammarState> node_states;
-    std::vector<int32_t> node_stoch;
-    std::vector<int32_t> acc;
-
-    for (int t = 0; t < trials; ++t) {
-      const int c0 = (u01(rng) < 0.57) ? 0 : 1;
-      const int c1 = (u01(rng) < 0.90) ? 0 : 1;
-
-      axd::spec::DFlashProposal prop{};
-      for (int i = 0; i < axd::spec::DFlashProposal::kRootTopK; ++i) prop.root_rank_tok[i] = -1;
-      for (int i = 0; i < axd::spec::DFlashProposal::kStep1TopK; ++i) prop.step1_rank_tok[i] = -1;
-      for (int i = 0; i < axd::spec::DFlashProposal::kStep2TopK; ++i) prop.step2_rank_tok[i] = -1;
-      for (int i = 0; i < axd::spec::DFlashProposal::kStep3TopK; ++i) prop.step3_rank_tok[i] = -1;
-      for (int i = 0; i < axd::spec::DFlashProposal::kMaxDraft; ++i) {
-        prop.alt_tok[i] = -1;
-        prop.alt_cont1[i] = -1;
-        prop.alt_cont2[i] = -1;
-      }
-      prop.n_draft = 2;
-
-      const float u_c0 = (c0 == 0) ? u0_pos0 : u1_pos0;
-      const float u_s0 = (c0 == 0) ? u1_pos0 : u0_pos0;
-      prop.toks[0] = sparse_ids[c0];
-      prop.probs[0] = std::max(p_best0 * std::exp(u_c0 - u0_pos0), std::min(mass0, 0.85f * mass0));
-      prop.alt_tok[0] = sparse_ids[1 - c0];
-      prop.alt_prob[0] = p_best0 * std::exp(u_s0 - u0_pos0);
-      prop.root_rank_tok[0] = prop.toks[0];
-      prop.root_rank_prob[0] = prop.probs[0];
-      prop.root_rank_tok[1] = prop.alt_tok[0];
-      prop.root_rank_prob[1] = prop.alt_prob[0];
-
-      const float u_c1 = (c1 == 0) ? u0_pos1 : u1_pos1;
-      const float u_s1 = (c1 == 0) ? u1_pos1 : u0_pos1;
-      prop.toks[1] = sparse_ids[2 + c1];
-      prop.probs[1] = std::max(p_best1 * std::exp(u_c1 - u0_pos1), std::min(mass1, 0.85f * mass1));
-      prop.alt_tok[1] = sparse_ids[2 + (1 - c1)];
-      prop.alt_prob[1] = p_best1 * std::exp(u_s1 - u0_pos1);
-      prop.step1_rank_tok[0] = prop.toks[1];
-      prop.step1_rank_prob[0] = prop.probs[1];
-      prop.step1_rank_tok[1] = prop.alt_tok[1];
-      prop.step1_rank_prob[1] = prop.alt_prob[1];
-
-      axd::spec::DFlashTreeBuildInput tbi;
-      tbi.cur_tok = 0;
-      tbi.win_budget = 3;
-      tbi.greedy = false;
-      tbi.force_full_chain = false;
-      tbi.dms = 1.0;
-
-      int prim_len = 0, er_leaf = -1, er_step = -1;
-      axd::spec::build_dflash_verification_tree(
-          prop, tbi, [](int32_t) { return false; }, [](int) { return 1.0; },
-          tree, node_states, node_stoch, prim_len, er_leaf, er_step);
-      if (prim_len != 2 || tree.tokens.size() != 3 || node_stoch[1] != 0 || node_stoch[2] != 1) {
-        all_chains_unpruned = false;
-      }
-
-      float step_logits[3 * V];
-      std::memcpy(step_logits, logits, sizeof(logits));
-      if (tree.tokens[1] != 1) {
-        for (int v = 0; v < V; ++v) step_logits[1 * V + v] = -30.0f;
-        step_logits[1 * V + 6] = 0.0f;
-      }
-
-      int32_t bonus = -1;
-      axd::spec::verify_specinfer_tree_sample(
-          tree, step_logits, V, temp, node_stoch.data(),
-          sparse_ids, sparse_probs, kTopK, nullptr,
-          er_leaf, er_step, 10, [](int32_t) { return false; }, rng, acc, bonus);
-
-      const int32_t out1 = (acc.size() >= 2) ? tree.tokens[static_cast<size_t>(acc[1])] : bonus;
-      if (out1 == 1 && acc.size() >= 2 && acc[1] == 1) {
-        ++tok1_hits;
-        const int32_t out2 = (acc.size() >= 3) ? tree.tokens[static_cast<size_t>(acc[2])] : bonus;
-        if (out2 == 3) ++tok2_is_3;
-      }
-    }
-
-    const double emp_p3 = (tok1_hits > 0) ? (static_cast<double>(tok2_is_3) / tok1_hits) : 0.0;
-    AXD_EXPECT(all_chains_unpruned && tok1_hits > 80000 && std::fabs(emp_p3 - 0.90) < 0.007,
-               "DFlash-1 T=1.0 dynamic tree builder preserves unpruned chain & exact 0.90 target probability");
-    std::printf(" [PASS] v0.7.5 DFlash-1 T=1.0 Unbiasedness (160K trials: emp_P(3|1)=%.4f vs 0.9000, unpruned=%d)\n",
-                emp_p3, all_chains_unpruned ? 1 : 0);
-  }
-
-  // 3) Live GPU CUDA Graph Key Isolation & Gemma 4 Layer-0 Bidirectional Image SWA (M=10 < 16)
-  int n_cuda_dev = 0;
-  if (cudaGetDeviceCount(&n_cuda_dev) == cudaSuccess && n_cuda_dev > 0) {
-    const char* prev_mb = std::getenv("AXD_MAX_BATCH");
-    const char* prev_ng = std::getenv("AXD_DISABLE_CUDA_GRAPH");
-    const std::string saved_mb = prev_mb ? std::string(prev_mb) : std::string();
-    const std::string saved_ng = prev_ng ? std::string(prev_ng) : std::string();
-
-    const auto syn = axd::ref::make_synthetic_gemma4_fitq(
-        2, 256, 512, 64, static_cast<uint32_t>(vx::GgmlType::FITQ_T4), /*swa_window=*/64, /*use_gpu_encoder=*/false);
+    const auto g12 = axd::model::make_preset_spec("gemma4-12b");
     axd::plan::PlanOptions po;
-    po.max_context = 512;
-    po.spec_window_m = 16;
     po.kv_fp8_or_q8 = true;
-    const auto full_plan = axd::plan::build_split_plan(syn.spec, axd::plan::make_preset_card("rtx3090-24g"), po);
-
-    axd::engine::EngineConfig ecfg;
-    ecfg.device = 0;
-    ecfg.max_context = 512;
-
-    set_test_env_var("AXD_MAX_BATCH", "256");
-    set_test_env_var("AXD_DISABLE_CUDA_GRAPH", "1");
-    axd::engine::HybridDenseEngine eng_nograph(syn, full_plan, ecfg);
-
-    set_test_env_var("AXD_DISABLE_CUDA_GRAPH", nullptr);
-    axd::engine::HybridDenseEngine eng_graph(syn, full_plan, ecfg);
-
-    set_test_env_var("AXD_MAX_BATCH", saved_mb.empty() ? nullptr : saved_mb.c_str());
-    set_test_env_var("AXD_DISABLE_CUDA_GRAPH", saved_ng.empty() ? nullptr : saved_ng.c_str());
-
-    (void)cudaGetLastError();
-    const int32_t probe_toks[2] = {1, 2};
-    (void)eng_nograph.prefill(probe_toks, nullptr);
-    const cudaError_t probe_err = cudaGetLastError();
-    if (probe_err == cudaErrorNoKernelImageForDevice || probe_err == cudaErrorInvalidDeviceFunction) {
-      std::printf(" [SKIP] Live GPU kernel subtest skipped (no compatible kernel image for local device)\n");
-    } else {
-      AXD_EXPECT(probe_err == cudaSuccess, "Live GPU synthetic Gemma 4 prefill probe succeeded");
-
-      std::vector<int32_t> mm_prompt(5 + 252 + 1, 7);
-      for (int i = 0; i < 5; ++i) mm_prompt[static_cast<size_t>(i)] = 10 + i;
-      std::vector<float> img_emb(252 * 256, 0.05f);
-      for (size_t i = 0; i < img_emb.size(); ++i) {
-        img_emb[i] = 0.08f * std::sin(0.013f * static_cast<float>(i));
-      }
-      const axd::engine::MultimodalEmbedSpan mm_sp{5, 252, img_emb.data(), 256, img_emb.size()};
-      for (int rep = 0; rep < 2; ++rep) {
-        eng_nograph.reset_kv();
-        eng_graph.reset_kv();
-        const int32_t t_ng = eng_nograph.prefill(
-            mm_prompt, nullptr, std::span<const axd::engine::MultimodalEmbedSpan>(&mm_sp, 1));
-        const int32_t t_gr = eng_graph.prefill(
-            mm_prompt, nullptr, std::span<const axd::engine::MultimodalEmbedSpan>(&mm_sp, 1));
-        AXD_EXPECT(t_gr == t_ng, "Gemma 4 chunked multimodal prefill matches AXD_DISABLE_CUDA_GRAPH=1");
-      }
-
-      const int32_t txt_a[5] = {2, 19, 31, 44, 53};
-      const int32_t txt_b[5] = {61, 14, 27, 8, 39};
-      eng_nograph.reset_kv();
-      const int32_t ref_a = eng_nograph.prefill(txt_a, nullptr);
-      eng_nograph.reset_kv();
-      const int32_t ref_b = eng_nograph.prefill(txt_b, nullptr);
-
-      bool graph_matches_all = true;
-      for (int rep = 0; rep < 3; ++rep) {
-        eng_graph.reset_kv();
-        if (eng_graph.prefill(txt_a, nullptr) != ref_a) graph_matches_all = false;
-        eng_graph.reset_kv();
-        if (eng_graph.prefill(txt_b, nullptr) != ref_b) graph_matches_all = false;
-      }
-      AXD_EXPECT(graph_matches_all,
-                 "5-token final prefill never collides with 5-token skip_lm_head intermediate prefill CUDA Graph");
-
-      const int32_t tap_l0[1] = {0};
-      std::vector<uint16_t> tap_a(10 * 256, 0), tap_b(10 * 256, 0);
-      eng_nograph.configure_target_taps(tap_l0, [&](const uint16_t* d_taps, int, int cnt) {
-        (void)cudaMemcpy(tap_a.data(), d_taps, static_cast<size_t>(cnt) * 256 * sizeof(uint16_t), cudaMemcpyDeviceToHost);
-      });
-      const int32_t short_mm[10] = {3, 4, 9, 9, 9, 9, 9, 9, 5, 6};
-      std::vector<float> short_img_a(6 * 256, 0.0f);
-      for (size_t i = 0; i < short_img_a.size(); ++i) short_img_a[i] = 0.15f * std::cos(0.03f * static_cast<float>(i));
-      std::vector<float> short_img_b = short_img_a;
-      for (int d = 0; d < 256; ++d) short_img_b[5 * 256 + d] = -0.35f * std::sin(0.07f * static_cast<float>(d) + 1.0f);
-
-      const axd::engine::MultimodalEmbedSpan sp_a{2, 6, short_img_a.data(), 256, short_img_a.size()};
-      const axd::engine::MultimodalEmbedSpan sp_b{2, 6, short_img_b.data(), 256, short_img_b.size()};
-      eng_nograph.reset_kv();
-      (void)eng_nograph.prefill(short_mm, nullptr, std::span<const axd::engine::MultimodalEmbedSpan>(&sp_a, 1));
-
-      eng_nograph.configure_target_taps(tap_l0, [&](const uint16_t* d_taps, int, int cnt) {
-        (void)cudaMemcpy(tap_b.data(), d_taps, static_cast<size_t>(cnt) * 256 * sizeof(uint16_t), cudaMemcpyDeviceToHost);
-      });
-      eng_nograph.reset_kv();
-      (void)eng_nograph.prefill(short_mm, nullptr, std::span<const axd::engine::MultimodalEmbedSpan>(&sp_b, 1));
-      eng_nograph.configure_target_taps(tap_l0, {});
-
-      int diff_text_pos1 = 0;
-      int diff_img_pos2 = 0;
-      for (int d = 0; d < 256; ++d) {
-        if (tap_a[1 * 256 + d] != tap_b[1 * 256 + d]) ++diff_text_pos1;
-        if (tap_a[2 * 256 + d] != tap_b[2 * 256 + d]) ++diff_img_pos2;
-      }
-      AXD_EXPECT(diff_text_pos1 == 0 && diff_img_pos2 > 32,
-                 "Gemma 4 Layer-0 SWA attends bidirectionally inside image span [2,8) (even M<16) while keeping text pos 1 causal");
-      std::printf(" [PASS] v0.7.5 Live GPU CUDA Graph Isolation & Gemma 4 Bidir Image SWA (text_diff=%d, img0_diff=%d/256)\n",
-                  diff_text_pos1, diff_img_pos2);
-
-      // 4) Scheduler vision-safe chunk expansion (prefill_chunk=128 < image_tokens=256 <= engine max_batch=512)
-      {
-        const float dummy_e = 0.0f;
-        const axd::engine::MultimodalEmbedSpan sp_sched[2] = {
-            {10, 256, &dummy_e, 256, 256},
-            {270, 256, &dummy_e, 256, 256},
-        };
-        const size_t c0 = axd::engine::plan_prefill_chunk_size(
-            axd::model::Family::Gemma4, 0, 560, 0, 128, false, sp_sched, 512);
-        const size_t c1 = axd::engine::plan_prefill_chunk_size(
-            axd::model::Family::Gemma4, 10, 560, 10, 128, false, sp_sched, 512);
-        const size_t c2 = axd::engine::plan_prefill_chunk_size(
-            axd::model::Family::Gemma4, 270, 560, 270, 128, false, sp_sched, 512);
-        AXD_EXPECT(c0 == 10 && c1 == 260 && c2 == 290,
-                   "Continuous batching prefill chunk planner expands to engine max_batch at Gemma 4 image start without splitting either image");
-      }
-
-      // 5) Gemma 4 tools + enable_thinking + response_format=json_object channel separation (streaming + non-streaming)
-      {
-        axd::server::Gemma4ControlTokens ctrl{};
-        axd::server::ToolDef tool_fn;
-        tool_fn.name = "get_weather";
-        std::vector<axd::server::ToolDef> tools = {tool_fn};
-        const std::string raw = "<|channel>thought\nDeciding JSON response.<channel|>{\"answer\":42}";
-
-        // Non-streaming (single chunk)
-        axd::server::Gemma4OutputStreamParser p_batch(
-            nullptr, ctrl, /*parse_channels=*/true, /*initial_in_thought=*/false,
-            tools, /*tools_active=*/true, axd::server::ToolChoiceMode::Auto, "", true);
-        axd::server::MuseParsedChunk c_b1, c_b2;
-        p_batch.push_text(raw, c_b1);
-        p_batch.finish(c_b2);
-        const std::string r_b = c_b1.reasoning_delta + c_b2.reasoning_delta;
-        const std::string t_b = c_b1.content_delta + c_b2.content_delta;
-        AXD_EXPECT(r_b == "Deciding JSON response." && t_b == "{\"answer\":42}",
-                   "Gemma 4 non-streaming tools+JSON+thinking separates thought channel cleanly");
-
-        // Streaming (1 byte at a time)
-        axd::server::Gemma4OutputStreamParser p_stream(
-            nullptr, ctrl, /*parse_channels=*/true, /*initial_in_thought=*/false,
-            tools, /*tools_active=*/true, axd::server::ToolChoiceMode::Auto, "", true);
-        std::string r_s, t_s;
-        for (size_t i = 0; i < raw.size(); ++i) {
-          axd::server::MuseParsedChunk ck;
-          p_stream.push_text(std::string_view(raw.data() + i, 1), ck);
-          r_s += ck.reasoning_delta;
-          t_s += ck.content_delta;
-        }
-        axd::server::MuseParsedChunk ck_fin;
-        p_stream.finish(ck_fin);
-        r_s += ck_fin.reasoning_delta;
-        t_s += ck_fin.content_delta;
-        AXD_EXPECT(r_s == "Deciding JSON response." && t_s == "{\"answer\":42}",
-                   "Gemma 4 1-byte streaming tools+JSON+thinking separates thought channel with 0% marker leak");
-      }
-
-      // 6) Multi-GPU 2-stage pipeline preserves Gemma 4 bidirectional vision mask on subsequent stages!
-      {
-        const auto syn4 = axd::ref::make_synthetic_gemma4_fitq(
-            4, 256, 512, 64, static_cast<uint32_t>(vx::GgmlType::FITQ_T4), /*swa_window=*/64, /*use_gpu_encoder=*/false);
-        axd::plan::PlanOptions po1;
-        po1.max_context = 512;
-        po1.spec_window_m = 16;
-        po1.kv_fp8_or_q8 = true;
-        po1.devices = {0};
-        const auto plan1 = axd::plan::build_split_plan(syn4.spec, axd::plan::make_preset_card("rtx3090-24g"), po1);
-
-        axd::plan::PlanOptions po2 = po1;
-        po2.devices = {0, 0};
-        po2.device_vram_free_bytes = {24ull << 30, 24ull << 30};
-        const auto plan2 = axd::plan::build_split_plan(syn4.spec, axd::plan::make_preset_card("rtx3090-24g"), po2);
-
-        axd::engine::EngineConfig ec1;
-        ec1.device = 0;
-        ec1.devices = {0};
-        ec1.max_context = 512;
-        axd::engine::EngineConfig ec2 = ec1;
-        ec2.devices = {0, 0};
-
-        axd::engine::HybridDenseEngine eng1(syn4, plan1, ec1);
-        axd::engine::HybridDenseEngine eng2(syn4, plan2, ec2);
-
-        std::vector<float> logits1(syn4.spec.n_vocab, 0.0f), logits2(syn4.spec.n_vocab, 0.0f);
-        (void)eng1.prefill(short_mm, logits1.data(), std::span<const axd::engine::MultimodalEmbedSpan>(&sp_a, 1));
-        (void)eng2.prefill(short_mm, logits2.data(), std::span<const axd::engine::MultimodalEmbedSpan>(&sp_a, 1));
-        float max_diff = 0.0f;
-        for (size_t i = 0; i < logits1.size(); ++i) {
-          max_diff = std::max(max_diff, std::fabs(logits1[i] - logits2[i]));
-        }
-        AXD_EXPECT(max_diff < 1e-3f,
-                   "2-stage multi-GPU pipeline preserves Gemma 4 bidirectional vision mask across later stages");
-        std::printf(" [PASS] v0.7.5 Multi-GPU 2-Stage Gemma 4 Bidir Vision Parity (max_logit_diff=%.2e)\n", max_diff);
-      }
-
-      // 7) Live ContinuousBatchScheduler + GGUF & 2-stage Pipeline `max_batch_tokens() == 1024` with
-      //    `prefill_chunk=128` and a 529-token (`23x23`) Gemma 4 image span (no 512-cap rejection & no split!)
-      {
-        const char* prev_mb2 = std::getenv("AXD_MAX_BATCH");
-        const std::string saved_mb2 = prev_mb2 ? std::string(prev_mb2) : std::string();
-        set_test_env_var("AXD_MAX_BATCH", "1024");
-
-        const auto syn_sched = axd::ref::make_synthetic_gemma4_fitq(
-            2, 256, 512, 64, static_cast<uint32_t>(vx::GgmlType::FITQ_T4), /*swa_window=*/128, /*use_gpu_encoder=*/false);
-        axd::plan::PlanOptions po_s;
-        po_s.max_context = 1024;
-        po_s.max_slots = 2;
-        po_s.spec_window_m = 1;
-        po_s.kv_fp8_or_q8 = true;
-        po_s.devices = {0};
-        const auto plan_s = axd::plan::build_split_plan(syn_sched.spec, axd::plan::make_preset_card("rtx3090-24g"), po_s);
-
-        axd::engine::EngineConfig ec_s;
-        ec_s.device = 0;
-        ec_s.devices = {0};
-        ec_s.max_context = 1024;
-        ec_s.max_slots = 2;
-        axd::engine::HybridDenseEngine eng_s(syn_sched, plan_s, ec_s);
-
-        axd::plan::PlanOptions po_p = po_s;
-        po_p.max_slots = 1;
-        po_p.devices = {0, 0};
-        po_p.device_vram_free_bytes = {24ull << 30, 24ull << 30};
-        const auto plan_p = axd::plan::build_split_plan(syn_sched.spec, axd::plan::make_preset_card("rtx3090-24g"), po_p);
-        axd::engine::EngineConfig ec_p = ec_s;
-        ec_p.max_slots = 1;
-        ec_p.devices = {0, 0};
-        axd::engine::HybridDenseEngine eng_p(syn_sched, plan_p, ec_p);
-
-        set_test_env_var("AXD_MAX_BATCH", saved_mb2.empty() ? nullptr : saved_mb2.c_str());
-
-        AXD_EXPECT(eng_s.stats().max_batch == 1024 && eng_s.max_batch_tokens() == 1024 &&
-                       eng_p.stats().max_batch == 1024 && eng_p.max_batch_tokens() == 1024,
-                   "GGUF and Multi-GPU Pipeline backends expose max_batch_tokens() == stats().max_batch (1024)");
-
-        std::vector<int32_t> prompt_529(5 + 529 + 6, 7);
-        for (int i = 0; i < 5; ++i) prompt_529[static_cast<size_t>(i)] = 10 + i;
-        std::vector<float> img_529(529 * 256, 0.0f);
-        for (size_t i = 0; i < img_529.size(); ++i) {
-          img_529[i] = 0.07f * std::sin(0.017f * static_cast<float>(i));
-        }
-        const axd::engine::MultimodalEmbedSpan sp_529{5, 529, img_529.data(), 256, img_529.size()};
-        const int32_t ref_tok = eng_s.prefill(
-            prompt_529, nullptr, std::span<const axd::engine::MultimodalEmbedSpan>(&sp_529, 1));
-        eng_s.reset_slot_kv(0);
-
-        axd::spec::ContinuousBatchScheduler sched(eng_s, nullptr, nullptr, /*prefill_chunk_size=*/128);
-        axd::spec::BatchRequest breq{};
-        breq.prompt_tokens = prompt_529;
-        breq.max_new_tokens = 1;
-        breq.eos_id = -1;
-        breq.cfg.window_size = 1;
-        breq.cfg.temperature = 0.0f;
-        breq.cfg.mm_spans.push_back(sp_529);
-        auto h = sched.submit(std::move(breq));
-        const auto bres = h->wait();
-        AXD_EXPECT(bres.error.empty() && !bres.spec.tokens.empty() && bres.spec.tokens[0] == ref_tok,
-                   "ContinuousBatchScheduler (prefill_chunk=128) accepts 529-token Gemma 4 image and matches intact prefill");
-        std::printf(" [PASS] v0.7.5 ContinuousBatchScheduler 529-tok Gemma 4 Image (max_batch=%d, chunk=128, tok=%d==%d)\n",
-                    eng_s.max_batch_tokens(), bres.spec.tokens.empty() ? -1 : bres.spec.tokens[0], ref_tok);
-      }
-    }
+    const auto rec_12g = axd::plan::recommend_auto_context_length(g12, axd::plan::make_preset_card("rtx3060-12g"), po);
+    const auto rec_24g = axd::plan::recommend_auto_context_length(g12, axd::plan::make_preset_card("rtx3090-24g"), po);
+    AXD_EXPECT(rec_12g.recommended_context >= 4096 && rec_24g.recommended_context >= rec_12g.recommended_context,
+               "recommend_auto_context_length scales cleanly with VRAM");
   }
+
+  // 4) protocol_adapters: Anthropic Messages, OpenAI Responses + ResponseStateStore LRU erase hygiene, Ollama, WebUI branding
+  {
+    axd::server::ResponseStateStore store(2);
+    store.put(axd::server::StoredResponse{"resp_1", "m", 100, R"({"id":"resp_1"})", {{"user", "hi", "", "", "", {}, {}}}});
+    store.put(axd::server::StoredResponse{"resp_2", "m", 101, R"({"id":"resp_2"})", {}});
+    AXD_EXPECT(store.size() == 2 && store.get("resp_1").has_value(), "ResponseStateStore stores up to capacity");
+    AXD_EXPECT(store.erase("resp_1") && !store.get("resp_1").has_value() && store.size() == 1,
+               "ResponseStateStore::erase removes cleanly from both map and LRU order");
+    store.put(axd::server::StoredResponse{"resp_3", "m", 102, R"({"id":"resp_3"})", {}});
+    AXD_EXPECT(store.size() == 2 && store.get("resp_2").has_value() && store.get("resp_3").has_value(),
+               "ResponseStateStore does not over-evict after clean erase");
+    store.put(axd::server::StoredResponse{"resp_4", "m", 103, R"({"id":"resp_4"})", {}});
+    AXD_EXPECT(store.size() == 2 && !store.get("resp_2").has_value() && store.get("resp_4").has_value(),
+               "ResponseStateStore LRU evicts oldest entry cleanly");
+
+    // Anthropic Messages parse & response format
+    const auto anth_j = axd::server::JsonValue::parse(
+        R"({"model":"gemma4","max_tokens":128,"system":"Be brief","messages":[{"role":"user","content":"Hi"}]})");
+    axd::server::CanonicalChatRequest creq;
+    std::string aerr;
+    AXD_EXPECT(axd::server::parse_anthropic_messages_request(anth_j, creq, aerr) && creq.messages.size() == 2 &&
+                   creq.messages[0].role == "system" && creq.messages[1].content == "Hi",
+               "parse_anthropic_messages_request parses system + user message");
+    axd::server::CanonicalChatResult cres;
+    cres.content = "Hello!";
+    cres.reasoning = "thought";
+    cres.prompt_tokens = 1000;
+    cres.reused_prefix_tokens = 800;
+    cres.completion_tokens = 5;
+    const std::string anth_out = axd::server::format_anthropic_messages_response("msg_1", "gemma4", cres);
+    AXD_EXPECT(anth_out.find("\"type\":\"message\"") != std::string::npos &&
+                   anth_out.find("\"thinking\":\"thought\"") != std::string::npos &&
+                   anth_out.find("\"text\":\"Hello!\"") != std::string::npos &&
+                   anth_out.find("\"input_tokens\":200") != std::string::npos &&
+                   anth_out.find("\"cache_read_input_tokens\":800") != std::string::npos &&
+                   anth_out.find("\"output_tokens\":5") != std::string::npos,
+               "format_anthropic_messages_response formats thinking + text blocks and subtracts cached input tokens");
+    const auto clamped_u = axd::server::split_anthropic_usage(50, 999, -3);
+    AXD_EXPECT(clamped_u.input_tokens == 0 && clamped_u.cache_read_input_tokens == 50 &&
+                   clamped_u.output_tokens == 0 && clamped_u.cache_creation_input_tokens == 0,
+               "split_anthropic_usage clamps out-of-range reused/output counts safely");
+
+    // OpenAI Responses parse with previous_response_id + format
+    store.put(axd::server::StoredResponse{"resp_prev", "gemma4", 200, R"({"id":"resp_prev"})",
+                                          {{"user", "first", "", "", "", {}, {}}, {"assistant", "reply1", "", "", "", {}, {}}}});
+    const auto resp_j = axd::server::JsonValue::parse(
+        R"({"model":"gemma4","previous_response_id":"resp_prev","input":"second"})");
+    axd::server::CanonicalChatRequest rreq;
+    std::string rerr;
+    AXD_EXPECT(axd::server::parse_openai_responses_request(resp_j, &store, rreq, rerr) &&
+                   rreq.messages.size() == 3 && rreq.messages[0].content == "first" && rreq.messages[2].content == "second",
+               "parse_openai_responses_request chains previous_response_id history");
+    const std::string resp_out = axd::server::format_openai_responses_object("resp_new", "gemma4", 201, cres);
+    AXD_EXPECT(resp_out.find("\"object\":\"response\"") != std::string::npos &&
+                   resp_out.find("\"output_text\":\"Hello!\"") != std::string::npos,
+               "format_openai_responses_object produces canonical Responses JSON");
+
+    // Ollama chat & tags
+    const auto oll_j = axd::server::JsonValue::parse(
+        R"({"model":"gemma4","messages":[{"role":"user","content":"ping"}],"stream":false})");
+    axd::server::CanonicalChatRequest oreq;
+    std::string oerr;
+    AXD_EXPECT(axd::server::parse_ollama_chat_request(oll_j, oreq, oerr) && !oreq.stream && oreq.messages.size() == 1,
+               "parse_ollama_chat_request parses Ollama payload");
+    const std::string tags = axd::server::format_ollama_tags({}, "gemma4", 1024, "Q4_K_M", "gemma4");
+    AXD_EXPECT(tags.find("\"models\"") != std::string::npos && tags.find("gemma4") != std::string::npos,
+               "format_ollama_tags lists active model");
+
+    // Zero-CDN Bilingual KO/EN WebUI branding + R2/R12 non-destructive edit & storage-full warning
+    const std::string& html = axd::server::webui_playground_html();
+    AXD_EXPECT(html.find("CUDAXceed WebUI") != std::string::npos && html.find("I18N") != std::string::npos &&
+                   html.find("https://cdn") == std::string::npos && html.find("http://cdn") == std::string::npos,
+               "Dense WebUI is branded CUDAXceed WebUI, bilingual KO/EN, and zero-CDN");
+    AXD_EXPECT(html.find("editingState") != std::string::npos && html.find("editBanner") != std::string::npos &&
+                   html.find("clearEditMode") != std::string::npos && html.find("showEditMode") != std::string::npos &&
+                   html.find("deletingEdited") != std::string::npos &&
+                   html.find("Browser storage is full") != std::string::npos &&
+                   html.find("chats.slice(0, 40)") == std::string::npos,
+               "Dense WebUI includes R2/R12 non-destructive editingState + #editBanner + storage-full warning");
+  }
+
+  // 5) Codex R1-R12 Hardening Regressions (Part A):
+  //    - planner extra_fit_check + Pass-3 compact tiers
+  //    - ResponsesSseFormatter independent next_tool_call_idx_
+  //    - Ollama tool_name / tool_call_id reverse lookup + iso8601_utc_now strftime format
+  //    - bundle_hub split expansion, SHA conflict, verifiable identity, atomic commit rollback
+  //    - local incomplete split rejection, (stem, total) coexistence, invariant shard-1 stem IDs, strict rm disambiguation
+  {
+    // 5a. Planner extra_fit_check + Pass-3 compact tiers
+    const auto g12 = axd::model::make_preset_spec("gemma4-12b");
+    axd::plan::PlanOptions po;
+    po.kv_fp8_or_q8 = true;
+    const auto rec_p3 = axd::plan::recommend_auto_context_length(
+        g12, axd::plan::make_preset_card("rtx3090-24g"), po, [](int cand) { return cand <= 512; });
+    AXD_EXPECT(rec_p3.recommended_context == 512,
+               "R12: recommend_auto_context_length probes Pass-3 compact tiers under extra_fit_check");
+
+    // 5b. ResponsesSseFormatter independent next_tool_call_idx_ matching format_openai_responses_object
+    {
+      axd::server::ResponsesSseFormatter fmt("resp_t1", "gemma4", 123456);
+      const std::string ev_r = fmt.emit_reasoning_delta("think");
+      const std::string ev_t = fmt.emit_text_delta("hello");
+      axd::server::ToolCall tc0{"call_a", "lookup", R"({"q":"x"})"};
+      axd::server::ToolCall tc1{"call_b", "calc", R"({"n":2})"};
+      const std::string ev_f0 = fmt.emit_tool_call(tc0);
+      const std::string ev_f1 = fmt.emit_tool_call(tc1);
+      axd::server::CanonicalChatResult cres;
+      cres.reasoning = "think";
+      cres.content = "hello";
+      cres.tool_calls = {tc0, tc1};
+      const std::string obj = axd::server::format_openai_responses_object("resp_t1", "gemma4", 123456, cres);
+      const std::string ev_done = fmt.emit_completed(cres, obj);
+      AXD_EXPECT(ev_r.find("response.reasoning_summary_text.delta") != std::string::npos &&
+                     ev_t.find("response.output_text.delta") != std::string::npos &&
+                     ev_f0.find("\"id\":\"fc_resp_t1_0\"") != std::string::npos &&
+                     ev_f1.find("\"id\":\"fc_resp_t1_1\"") != std::string::npos &&
+                     obj.find("\"id\":\"fc_resp_t1_0\"") != std::string::npos &&
+                     obj.find("\"id\":\"fc_resp_t1_1\"") != std::string::npos &&
+                     ev_done.find("event: response.completed") != std::string::npos,
+                 "R12: ResponsesSseFormatter uses next_tool_call_idx_ matching format_openai_responses_object");
+    }
+
+    // 5c. Ollama tool_name/tool_call_id reverse lookup + iso8601_utc_now strftime format
+    {
+      const std::string ts = axd::server::iso8601_utc_now();
+      AXD_EXPECT(ts.size() == 20 && ts[4] == '-' && ts[10] == 'T' && ts[19] == 'Z',
+                 "R12: iso8601_utc_now formats strict UTC ISO-8601 timestamp");
+      const auto oll_tool = axd::server::JsonValue::parse(
+          R"({"model":"gemma4","stream":false,"messages":[)"
+          R"({"role":"user","content":"weather?"},)"
+          R"({"role":"assistant","content":"","tool_calls":[{"id":"tc_42","function":{"name":"get_weather","arguments":{"city":"Seoul"}}}]},)"
+          R"({"role":"tool","tool_call_id":"tc_42","content":"22C"},)"
+          R"({"role":"tool","tool_name":"explicit_tool","call_id":"tc_99","content":"ok"}]})");
+      axd::server::CanonicalChatRequest oreq;
+      std::string oerr;
+      AXD_EXPECT(axd::server::parse_ollama_chat_request(oll_tool, oreq, oerr) && oreq.messages.size() == 4 &&
+                     oreq.messages[2].tool_call_id == "tc_42" && oreq.messages[2].name == "get_weather" &&
+                     oreq.messages[3].tool_call_id == "tc_99" && oreq.messages[3].name == "explicit_tool",
+                 "R12: parse_ollama_chat_request preserves tool_name/tool_call_id and reverse-resolves missing tool name");
+    }
+
+    // 5d. bundle_hub pull primitives (split expansion, SHA conflict, identity guard, atomic commit + rollback)
+    {
+      const std::vector<std::string> repo_files = {
+          "m-00001-of-00002.gguf", "m-00002-of-00002.gguf",
+          "m-00001-of-00003.gguf", "m-00002-of-00003.gguf", "m-00003-of-00003.gguf"};
+      const auto exp2 = axd::cli::expand_and_validate_split_selection(repo_files, {"m-00001-of-00002.gguf"});
+      AXD_EXPECT(exp2.size() == 2 && exp2[0] == "m-00001-of-00002.gguf" && exp2[1] == "m-00002-of-00002.gguf",
+                 "R12: expand_and_validate_split_selection isolates exact (stem, shard_total) group");
+      bool threw_incomplete = false;
+      try {
+        (void)axd::cli::expand_and_validate_split_selection({"m-00001-of-00002.gguf"}, {"m-00001-of-00002.gguf"});
+      } catch (const std::exception&) {
+        threw_incomplete = true;
+      }
+      AXD_EXPECT(threw_incomplete, "R12: expand_and_validate_split_selection rejects incomplete remote split");
+
+      const std::string sha_a(64, 'a');
+      const std::string sha_b(64, 'b');
+      AXD_EXPECT(axd::cli::resolve_verified_expected_sha(sha_a, sha_a, true, "m.gguf") == sha_a,
+                 "R12: resolve_verified_expected_sha accepts matching SHA256SUMS + LFS OID");
+      bool threw_sha_conflict = false;
+      try {
+        (void)axd::cli::resolve_verified_expected_sha(sha_a, sha_b, true, "m.gguf");
+      } catch (const std::exception&) {
+        threw_sha_conflict = true;
+      }
+      AXD_EXPECT(threw_sha_conflict, "R12: resolve_verified_expected_sha rejects conflicting SHA256SUMS vs LFS OID");
+
+      bool threw_no_id = false;
+      try {
+        axd::cli::require_verifiable_pull_identity("", "", "m.gguf");
+      } catch (const std::exception&) {
+        threw_no_id = true;
+      }
+      AXD_EXPECT(threw_no_id, "R12: require_verifiable_pull_identity refuses unverified pull");
+      axd::cli::require_verifiable_pull_identity(sha_a, "", "m.gguf");
+      axd::cli::require_verifiable_pull_identity("", "rev40|oid|1024", "m.gguf");
+
+      // Atomic commit + sidecar removal + rollback on failure
+      const fs::path at_dir = fs::temp_directory_path() / ("axd_r12_atomic_" + std::to_string(vx::platform::now_ns()));
+      std::error_code ec;
+      fs::remove_all(at_dir, ec);
+      fs::create_directories(at_dir, ec);
+      const fs::path f1 = at_dir / "s1.gguf";
+      const fs::path f2 = at_dir / "s2.gguf";
+      const fs::path rev1 = at_dir / "s1.gguf.vx_rev";
+      const fs::path t1 = at_dir / "s1.gguf.vx_dl";
+      const fs::path t2 = at_dir / "s2.gguf.vx_dl";
+      {
+        std::ofstream(f1, std::ios::binary) << "OLD1";
+        std::ofstream(f2, std::ios::binary) << "OLD2";
+        std::ofstream(rev1, std::ios::binary) << "old_rev";
+        std::ofstream(t1, std::ios::binary) << "NEW1";
+        std::ofstream(t2, std::ios::binary) << "NEW2";
+      }
+      // Missing staged file fails before mutating any live file
+      bool threw_missing = false;
+      try {
+        axd::cli::commit_staged_files_atomic({{t1, f1}, {at_dir / "missing.vx_dl", f2}}, {rev1});
+      } catch (const std::exception&) {
+        threw_missing = true;
+      }
+      auto read_str = [](const fs::path& p) {
+        std::ifstream in(p, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+      };
+      AXD_EXPECT(threw_missing && read_str(f1) == "OLD1" && read_str(f2) == "OLD2" && fs::exists(rev1, ec),
+                 "R12: commit_staged_files_atomic preserves live files + .vx_rev on pre-commit failure");
+      // Successful atomic commit replaces both files and removes stale .vx_rev
+      axd::cli::commit_staged_files_atomic({{t1, f1}, {t2, f2}}, {rev1});
+      AXD_EXPECT(read_str(f1) == "NEW1" && read_str(f2) == "NEW2" && !fs::exists(rev1, ec) &&
+                     !fs::exists(at_dir / "s1.gguf.vx_bak", ec),
+                 "R12: commit_staged_files_atomic commits swaps + removals atomically and cleans backups");
+      fs::remove_all(at_dir, ec);
+    }
+
+    // 5e. Local split completeness, (stem, total) coexistence, invariant shard-1 IDs, strict rm disambiguation
+    {
+      const fs::path rdir = fs::temp_directory_path() / ("axd_r12_rm_" + std::to_string(vx::platform::now_ns()));
+      std::error_code ec;
+      fs::remove_all(rdir, ec);
+      fs::create_directories(rdir / "org__demo", ec);
+      fs::create_directories(rdir / "org__multi", ec);
+      {
+        // Incomplete split (shard 2 missing) must be ignored
+        std::ofstream(rdir / "broken-00001-of-00002.gguf", std::ios::binary) << "BAD";
+        // Coexisting (m, 2) and (m, 3) split groups
+        std::ofstream(rdir / "coex-00001-of-00002.gguf", std::ios::binary) << "A1";
+        std::ofstream(rdir / "coex-00002-of-00002.gguf", std::ios::binary) << "A2";
+        std::ofstream(rdir / "coex-00001-of-00003.gguf", std::ios::binary) << "B1";
+        std::ofstream(rdir / "coex-00002-of-00003.gguf", std::ios::binary) << "B2";
+        std::ofstream(rdir / "coex-00003-of-00003.gguf", std::ios::binary) << "B3";
+        // Single `m.gguf` colliding with split `m.gguf-00001-of-00002.gguf`
+        std::ofstream(rdir / "m.gguf", std::ios::binary) << "SINGLE";
+        std::ofstream(rdir / "m.gguf-00001-of-00002.gguf", std::ios::binary) << "SP1";
+        std::ofstream(rdir / "m.gguf-00002-of-00002.gguf", std::ios::binary) << "SP2";
+        // Repo-slug vs root model conflict (`org__demo/` + `org__demo.gguf`)
+        std::ofstream(rdir / "org__demo.gguf", std::ios::binary) << "ROOT_DEMO";
+        std::ofstream(rdir / "org__demo" / "inner.gguf", std::ios::binary) << "INNER_DEMO";
+        // Multi-model subdir (`org__multi/a.gguf` + `a.gguf.vx_rev` + `b.gguf`)
+        std::ofstream(rdir / "org__multi" / "a.gguf", std::ios::binary) << "MA";
+        std::ofstream(rdir / "org__multi" / "a.gguf.vx_rev", std::ios::binary) << "revA";
+        std::ofstream(rdir / "org__multi" / "b.gguf", std::ios::binary) << "MB";
+      }
+
+      const auto scanned = axd::cli::scan_models_dir(rdir);
+      auto has_id = [&](std::string_view id) {
+        return std::any_of(scanned.begin(), scanned.end(), [&](const auto& b) { return b.model_id == id; });
+      };
+      AXD_EXPECT(!has_id("broken-00001-of-00002") && !has_id("broken"),
+                 "R12: incomplete local split GGUF is rejected by scan_models_dir");
+      AXD_EXPECT(has_id("coex-00001-of-00002") && has_id("coex-00001-of-00003"),
+                 "R12: coexisting (stem, 2) and (stem, 3) splits get distinct invariant shard-1 stem IDs");
+
+      // Explicit :filter that matches nothing returns empty instead of picking an unrelated model
+      const auto no_match = axd::cli::discover_local_bundle(rdir, false, false, rdir, "nonexistent-quant");
+      AXD_EXPECT(no_match.model_path.empty(),
+                 "R12: discover_local_bundle with unmatched explicit :filter does not silently fall back");
+
+      std::string rem_id, rem_err;
+      // Bare `m.gguf` collides with split `m.gguf-00001-of-00002.gguf` display_name -> MUST refuse!
+      AXD_EXPECT(!axd::cli::remove_cached_bundle("m.gguf", rem_id, rem_err, rdir) &&
+                     rem_err.find("ambiguous") != std::string::npos,
+                 "R12: remove_cached_bundle refuses bare m.gguf colliding with split m.gguf-00001-of-00002");
+      // Repo-slug vs model-ID conflict -> MUST refuse bare `org__demo` and `org/demo`, accept explicit `hf:org/demo`!
+      AXD_EXPECT(!axd::cli::remove_cached_bundle("org__demo", rem_id, rem_err, rdir) &&
+                     rem_err.find("hf:org/repo") != std::string::npos,
+                 "R12: remove_cached_bundle refuses ambiguous org__demo matching both repo dir and root model");
+      AXD_EXPECT(axd::cli::remove_cached_bundle("hf:org/demo", rem_id, rem_err, rdir) &&
+                     !fs::exists(rdir / "org__demo", ec) && fs::exists(rdir / "org__demo.gguf", ec),
+                 "R12: explicit hf:org/demo deletes repo dir without touching root org__demo.gguf");
+
+      // Trailing-slash and `.` cache dir paths resolve via OS canonical path
+      const fs::path trailing_slash = rdir / "";
+      const fs::path dot_root = rdir / ".";
+      AXD_EXPECT(axd::cli::remove_cached_bundle("coex-00001-of-00002", rem_id, rem_err, trailing_slash) &&
+                     !fs::exists(rdir / "coex-00001-of-00002.gguf", ec) &&
+                     !fs::exists(rdir / "coex-00002-of-00002.gguf", ec) &&
+                     fs::exists(rdir / "coex-00001-of-00003.gguf", ec),
+                 "R12: trailing-slash rm removes only target (stem, 2) split shards");
+      // Remaining (coex, 3) split keeps invariant ID `coex-00001-of-00003` (never shifts to `coex`)
+      const auto after_del = axd::cli::scan_models_dir(rdir);
+      AXD_EXPECT(std::any_of(after_del.begin(), after_del.end(),
+                             [](const auto& b) { return b.model_id == "coex-00001-of-00003"; }),
+                 "R12: deleting coexisting split leaves sibling's invariant shard-1 stem ID unchanged");
+
+      // Multi-model subdir: deleting `a` deletes ONLY `a.gguf` + `a.gguf.vx_rev`, preserving `b.gguf`; deleting `b` prunes empty subdir
+      AXD_EXPECT(axd::cli::remove_cached_bundle("a", rem_id, rem_err, dot_root) &&
+                     !fs::exists(rdir / "org__multi" / "a.gguf", ec) &&
+                     !fs::exists(rdir / "org__multi" / "a.gguf.vx_rev", ec) &&
+                     fs::exists(rdir / "org__multi" / "b.gguf", ec),
+                 "R12: removing single model in multi-model subdir preserves sibling models and cleans .vx_rev");
+      AXD_EXPECT(axd::cli::remove_cached_bundle("org__multi/b", rem_id, rem_err, rdir) &&
+                     !fs::exists(rdir / "org__multi", ec),
+                 "R12: removing last model in subdir prunes empty directory");
+
+      fs::remove_all(rdir, ec);
+    }
+
+    // 6) Codex R1 P0/P1 Hardening Regressions (Part A):
+    //    - P0-1: Cache-external symlink/junction deletion guard
+    //    - AXD P0-2: Stable directory-qualified IDs + bare rm ambiguity rules
+    //    - AXD P0-3: Duplicate split shard index rejection
+    //    - P1-2 & P1-3: --ctx auto throw recovery (llama3-70b 12GB, qwen3-32b 32-slot FP16, manual 75:25 split, gemma4-12b paged pool)
+    //    - P1-4 & P1-5: FITQ tokenizer.json + HF @revision parsing & offline mismatch refusal
+    //    - AXD P1-6: Vision projector auto-discovery strict architecture match (reject clip / gemma4_vision)
+    //    - VXD P1-6 + AXD P1-9 + AXD P1-10 + P1-10: parallel_tool_calls:false, response.incomplete SSE, interleaved Text->Tool->Text, WebUI multi-tab + auto-load
+    {
+      const fs::path p0dir = fs::temp_directory_path() / ("axd_codex_r1_" + std::to_string(vx::platform::now_ns()));
+      const fs::path cache_d = p0dir / "cache";
+      const fs::path outside_d = p0dir / "outside_secret";
+      std::error_code ec;
+      fs::remove_all(p0dir, ec);
+      fs::create_directories(cache_d, ec);
+      fs::create_directories(outside_d, ec);
+      { std::ofstream(outside_d / "secret.gguf", std::ios::binary) << "DO_NOT_DELETE"; }
+
+      // P0-1: Symlink / Windows NTFS Junction escape guard
+      const fs::path link_repo = cache_d / "ext__repo";
+      bool link_created = false;
+#if defined(_WIN32)
+      {
+        const std::string cmd = "cmd /c mklink /J \"" + vx::platform::path_to_utf8(link_repo) + "\" \"" +
+                                vx::platform::path_to_utf8(outside_d) + "\" >NUL 2>&1";
+        link_created = (std::system(cmd.c_str()) == 0);
+      }
+#else
+      fs::create_directory_symlink(outside_d, link_repo, ec);
+      link_created = !ec;
+#endif
+      if (link_created) {
+        std::string rid, rerr;
+        AXD_EXPECT(!axd::cli::remove_cached_bundle("hf:ext/repo", rid, rerr, cache_d) &&
+                       fs::exists(outside_d / "secret.gguf", ec),
+                   "P0-1: remove_cached_bundle(hf:ext/repo) refuses cache-external symlink/junction");
+        AXD_EXPECT(!axd::cli::remove_cached_bundle("ext__repo/secret", rid, rerr, cache_d) &&
+                       fs::exists(outside_d / "secret.gguf", ec),
+                   "P0-1: remove_cached_bundle(ext__repo/secret) refuses deleting file inside external symlink/junction");
+        fs::remove(link_repo, ec);
+      }
+
+      // AXD P0-2: Stable directory-qualified IDs (b__repo/m never shifts when a__repo/m is added)
+      fs::create_directories(cache_d / "b__repo", ec);
+      { std::ofstream(cache_d / "b__repo" / "m.gguf", std::ios::binary) << "MB"; }
+      const auto scan1 = axd::cli::scan_models_dir(cache_d);
+      AXD_EXPECT(scan1.size() == 1 && scan1[0].model_id == "b__repo/m",
+                 "AXD P0-2: lone subdir model gets stable directory-qualified ID 'b__repo/m'");
+      fs::create_directories(cache_d / "a__repo", ec);
+      { std::ofstream(cache_d / "a__repo" / "m.gguf", std::ios::binary) << "MA"; }
+      const auto scan2 = axd::cli::scan_models_dir(cache_d);
+      AXD_EXPECT(scan2.size() == 2 &&
+                     std::any_of(scan2.begin(), scan2.end(), [](const auto& b) { return b.model_id == "a__repo/m"; }) &&
+                     std::any_of(scan2.begin(), scan2.end(), [](const auto& b) { return b.model_id == "b__repo/m"; }),
+                 "AXD P0-2: adding a__repo/m.gguf never shifts b__repo/m's ID");
+      std::string rid, rerr;
+      AXD_EXPECT(!axd::cli::remove_cached_bundle("m", rid, rerr, cache_d) &&
+                     rerr.find("ambiguous") != std::string::npos,
+                 "AXD P0-2: bare rm 'm' refuses when ambiguous across subdirs");
+      { std::ofstream(cache_d / "m.gguf", std::ios::binary) << "MROOT"; }
+      AXD_EXPECT(axd::cli::remove_cached_bundle("m", rid, rerr, cache_d) && rid == "m" &&
+                     !fs::exists(cache_d / "m.gguf", ec) &&
+                     fs::exists(cache_d / "a__repo" / "m.gguf", ec) &&
+                     fs::exists(cache_d / "b__repo" / "m.gguf", ec),
+                 "AXD P0-2: bare rm 'm' deletes ONLY exact root match when root m.gguf exists");
+      AXD_EXPECT(axd::cli::remove_cached_bundle("b__repo/m", rid, rerr, cache_d) && rid == "b__repo/m" &&
+                     !fs::exists(cache_d / "b__repo" / "m.gguf", ec) &&
+                     fs::exists(cache_d / "a__repo" / "m.gguf", ec),
+                 "AXD P0-2: qualified rm 'b__repo/m' deletes only b__repo/m");
+      AXD_EXPECT(axd::cli::remove_cached_bundle("m", rid, rerr, cache_d) && rid == "a__repo/m" &&
+                     !fs::exists(cache_d / "a__repo" / "m.gguf", ec),
+                 "AXD P0-2: bare rm 'm' succeeds when strictly unique across cache");
+
+      // AXD P0-3: Duplicate split shard index detection (remote selection + local case-sensitive FS)
+      bool threw_dup_split = false;
+      try {
+        (void)axd::cli::expand_and_validate_split_selection(
+            {"m-00001-of-00002.gguf", "m-00002-of-00002.gguf", "m-00002-of-00002.GGUF"},
+            {"m-00001-of-00002.gguf"});
+      } catch (const std::exception&) {
+        threw_dup_split = true;
+      }
+      AXD_EXPECT(threw_dup_split, "AXD P0-3: expand_and_validate_split_selection rejects duplicate shard index");
+#if !defined(_WIN32)
+      {
+        const fs::path dup_d = p0dir / "dup_split";
+        fs::create_directories(dup_d, ec);
+        std::ofstream(dup_d / "d-00001-of-00002.gguf", std::ios::binary) << "1";
+        std::ofstream(dup_d / "d-00002-of-00002.gguf", std::ios::binary) << "2a";
+        std::ofstream(dup_d / "d-00002-of-00002.GGUF", std::ios::binary) << "2b";
+        AXD_EXPECT(axd::cli::scan_models_dir(dup_d).empty(),
+                   "AXD P0-3: local scan_models_dir rejects duplicate split shard index");
+        AXD_EXPECT(!axd::cli::remove_cached_bundle("d-00001-of-00002", rid, rerr, dup_d),
+                   "AXD P0-3: remove_cached_bundle refuses duplicate split shard group");
+      }
 #endif
 
-  std::printf(" [PASS] v0.7.5 M=32 SpecTree, Gemma 4 Multimodal Chunking/SWA-1089 Mask & DFlash T>0 Unbiasedness\n");
-}
-
-void test_v080_tp2_topology_and_hyper_policies() {
-  // 1) ExecTopologyDesc & CollectivePolicy across 1x / 2x NVLink / 2x PCIe P2P / 2x Host-Ring / Bulk Prefill
-  {
-    using namespace axd::multi;
-    std::vector<TopologyCardSpec> cards(2);
-    cards[0] = TopologyCardSpec{0, 82, 86, 0, false, false, 24.0, 24.5, 1.0};
-    cards[1] = TopologyCardSpec{1, 82, 86, 0, false, false, 24.0, 24.5, 1.0};
-
-    vx::probe::PairTopologyInfo p2p_pair{};
-    p2p_pair.dev_a = 0; p2p_pair.dev_b = 1;
-    p2p_pair.topo = vx::probe::PairTopo::Pix;
-    p2p_pair.p2p_supported = true;
-    p2p_pair.p2p_bi_gbs = 24.0;
-    const auto d_p2p = build_exec_topology_desc(cards, {p2p_pair}, 0, ParallelMode::TensorParallel);
-    AXD_EXPECT(d_p2p.link_kind == CommLinkKind::PcieP2P &&
-                   classify_topology(d_p2p) == TopologyClass::DualPcieP2P &&
-                   d_p2p.supports_p2p_ll128() && !d_p2p.is_fast_p2p(),
-               "2x RTX 3090 PCIe P2P classified as DualPcieP2P");
-    const auto cp_p2p_t1 = plan_dense_collective(d_p2p, 1, 6656, false, false, false);
-    AXD_EXPECT(cp_p2p_t1.path == CollectivePath::PcieP2pLl128 && cp_p2p_t1.use_direct_push && cp_p2p_t1.cta_cap == 1,
-               "PCIe P2P M=1 D=6656 (<=16K elems) dispatches Tier-1 1-CTA direct-push");
-    const auto cp_p2p = plan_dense_collective(d_p2p, 16, 6656, false, false, false);
-    AXD_EXPECT(cp_p2p.path == CollectivePath::PcieP2pLl128 && cp_p2p.use_low_precision_wire &&
-                   cp_p2p.use_direct_push && cp_p2p.cta_cap >= 2 && cp_p2p.cta_cap <= 16,
-               "PCIe P2P M=16 D=6656 dispatches Tier-2 bounded PcieP2pLl128 with CTA cap <= 16");
-    const auto cp_p2p_dma = plan_dense_collective(d_p2p, 32, 6656, false, false, false);
-    AXD_EXPECT(cp_p2p_dma.path == CollectivePath::BulkRowScaledF16 && cp_p2p_dma.use_direct_push,
-               "PCIe P2P M=32 D=6656 (>128K elems) switches to Tier-3 P2P Hardware DMA");
-
-    vx::probe::PairTopologyInfo host_pair = p2p_pair;
-    host_pair.p2p_supported = false;
-    host_pair.acs_warning = true;
-    const auto d_host = build_exec_topology_desc(cards, {host_pair}, 0, ParallelMode::TensorParallel);
-    AXD_EXPECT(d_host.link_kind == CommLinkKind::HostMailbox &&
-                   classify_topology(d_host) == TopologyClass::DualHostMailbox,
-               "ACS-blocked 2x RTX 3090 falls back to DualHostMailbox");
-    const auto cp_host_small = plan_dense_collective(d_host, 4, 6656, false, false, false);
-    AXD_EXPECT(cp_host_small.path == CollectivePath::HostRingLl128 && !cp_host_small.use_direct_push &&
-                   cp_host_small.use_low_precision_wire && cp_host_small.cta_cap == 1,
-               "HostMailbox M=4 D=6656 (<= 28672 elems) dispatches Tier-1 1-CTA HostRingLl128");
-    const auto cp_host_dma = plan_dense_collective(d_host, 16, 6656, false, false, false);
-    AXD_EXPECT(cp_host_dma.path == CollectivePath::BulkRowScaledF16 && !cp_host_dma.use_direct_push &&
-                   cp_host_dma.use_low_precision_wire,
-               "HostMailbox M=16 D=6656 (> 28672 elems) dispatches Tier-2/3 Host-DMA BulkRowScaledF16");
-
-    const auto cp_bulk = plan_dense_collective(d_p2p, 512, 6656, false, false, false);
-    AXD_EXPECT(cp_bulk.path == CollectivePath::BulkRowScaledF16 && cp_bulk.use_direct_push,
-               "Prefill M=512 D=6656 (>128K elems) dispatches Tier-3 Bulk P2P DMA");
-
-    vx::probe::PairTopologyInfo nvl_pair = p2p_pair;
-    nvl_pair.topo = vx::probe::PairTopo::NvLink;
-    nvl_pair.nvlink_active = true;
-    nvl_pair.p2p_bi_gbs = 100.0;
-    const auto d_nvl = build_exec_topology_desc(cards, {nvl_pair}, 0, ParallelMode::TensorParallel);
-    AXD_EXPECT(d_nvl.link_kind == CommLinkKind::NvLinkMesh && d_nvl.is_fast_p2p() &&
-                   classify_topology(d_nvl) == TopologyClass::DualNvLink,
-               "2x RTX 3090 NVLink classified as DualNvLink");
-    const auto cp_nvl_t1 = plan_dense_collective(d_nvl, 1, 6656, false, false, false);
-    AXD_EXPECT(cp_nvl_t1.path == CollectivePath::NvLinkLl128Push && cp_nvl_t1.use_direct_push && cp_nvl_t1.cta_cap == 1,
-               "NVLink M=1 D=6656 dispatches Tier-1 1-CTA direct-push");
-    const auto cp_nvl = plan_dense_collective(d_nvl, 64, 6656, false, false, false);
-    AXD_EXPECT(cp_nvl.path == CollectivePath::NvLinkLl128Push && cp_nvl.use_direct_push && cp_nvl.cta_cap == 32,
-               "NVLink M=64 D=6656 (<=512K elems) dispatches Tier-2 bounded NvLinkLl128Push (32 CTAs)");
-    const auto cp_nvl_dma = plan_dense_collective(d_nvl, 128, 6656, false, false, false);
-    AXD_EXPECT(cp_nvl_dma.path == CollectivePath::BulkRowScaledF16 && cp_nvl_dma.use_direct_push,
-               "NVLink M=128 D=6656 (>512K elems) switches to Tier-3 NVLink Hardware DMA");
-
-    // 1b) Process-wide PeerAccessLedger ref-counting (overlapping engines A/B + external pre-enabled + rollback)
-    {
-      PeerAccessLedger ledger;
-      int enable_calls = 0, disable_calls = 0;
-      auto en_ok = [&](int, int) { ++enable_calls; return PeerEnableOutcome::EnabledNow; };
-      auto dis_fn = [&](int, int) { ++disable_calls; };
-      AXD_EXPECT(ledger.acquire(0, 1, en_ok) && enable_calls == 1 && ledger.ref_count(0, 1) == 1,
-                 "Engine A acquires (0->1) peer access once");
-      AXD_EXPECT(ledger.acquire(0, 1, en_ok) && enable_calls == 1 && ledger.ref_count(0, 1) == 2,
-                 "Engine B reuses active (0->1) peer lease without duplicate enable");
-      ledger.release(0, 1, dis_fn);
-      AXD_EXPECT(disable_calls == 0 && ledger.ref_count(0, 1) == 1,
-                 "Destroying Engine A first MUST NOT disable peer access still held by Engine B");
-      ledger.release(0, 1, dis_fn);
-      AXD_EXPECT(disable_calls == 1 && ledger.ref_count(0, 1) == 0,
-                 "Destroying last Engine B cleanly disables pool-owned peer access");
-
-      // External pre-enabled peer access must NEVER be disabled by our pool
-      auto en_already = [&](int, int) { ++enable_calls; return PeerEnableOutcome::AlreadyEnabled; };
-      AXD_EXPECT(ledger.acquire(1, 0, en_already) && ledger.acquire(1, 0, en_ok) && ledger.ref_count(1, 0) == 2,
-                 "Externally enabled peer pair is ref-counted cleanly");
-      ledger.release(1, 0, dis_fn);
-      ledger.release(1, 0, dis_fn);
-      AXD_EXPECT(disable_calls == 1 && ledger.ref_count(1, 0) == 0,
-                 "Externally enabled peer pair is never disabled on final pool release");
-
-      // Failed acquire must leave ref_count == 0
-      auto en_fail = [&](int, int) { return PeerEnableOutcome::Failed; };
-      AXD_EXPECT(!ledger.acquire(0, 2, en_fail) && ledger.ref_count(0, 2) == 0,
-                 "Failed peer acquire leaves zero ref_count");
-    }
-  }
-
-  // 2) select_optimal_gpu_topology & build_split_plan TP=2 for Muse-Glimmer-30B on 2x RTX 3090
-  {
-    auto mspec = axd::model::make_preset_spec("muse-glimmer-30b");
-    mspec.is_fitq1_container = true;
-    const auto hw3090 = axd::plan::make_preset_card("rtx3090-24g");
-
-    axd::plan::PlanOptions po{};
-    po.max_context = 32768;
-    po.spec_window_m = 16;
-    po.kv_fp8_or_q8 = true;
-    po.drafter_vram_bytes = 1500ull << 20;
-    po.devices = {0, 1};
-    po.device_vram_free_bytes = {23000ull << 20, 23000ull << 20};
-    po.parallel_pref = axd::plan::ParallelPref::Auto;
-    po.tp_keep_full_head_on_rank0 = true;
-
-    const auto sp_tp2 = axd::plan::build_split_plan(mspec, hw3090, po);
-    AXD_EXPECT(sp_tp2.tp_world == 2 && sp_tp2.ffn_vram_ratio > 0.999 &&
-                   sp_tp2.host_pinned_dma_bytes == 0 && sp_tp2.host_avx2_ram_bytes == 0,
-               "2x RTX 3090 FITQ1 Muse-Glimmer 32K + DFlash auto-selects Full-VRAM TP=2");
-    const std::string fmt = axd::plan::format_split_plan(mspec, sp_tp2);
-    AXD_EXPECT(fmt.find("TP=2") != std::string::npos, "format_split_plan reports TP=2 mode");
-
-    // Forced --tp-link host overrides physical NVLink/P2P flags in split plan cost model
-    {
-      auto po_nvl = po;
-      po_nvl.tp_nvlink = true;
-      po_nvl.tp_p2p = true;
-      po_nvl.tp_link_mode = axd::plan::TpLinkMode::Auto;
-      const auto sp_nvl = axd::plan::build_split_plan(mspec, hw3090, po_nvl);
-      auto po_force_host = po_nvl;
-      po_force_host.tp_link_mode = axd::plan::TpLinkMode::Host;
-      const auto sp_host = axd::plan::build_split_plan(mspec, hw3090, po_force_host);
-      AXD_EXPECT(sp_nvl.tp_nvlink && sp_nvl.tp_p2p && sp_nvl.tp_link_label == "NVLink-P2P" &&
-                     !sp_host.tp_nvlink && !sp_host.tp_p2p && sp_host.tp_link_label == "PCIe-Host-DMA" &&
-                     sp_host.est_ar_tok_s < sp_nvl.est_ar_tok_s,
-                 "Forced --tp-link host clears tp_nvlink/tp_p2p and reflects Host-DMA comm cost");
-    }
-
-    std::vector<axd::plan::GpuCandidate> gpus = {
-        {0, "RTX 3090", 8, 6, 82, 24ull << 30, 23000ull << 20, 850.0, false},
-        {1, "RTX 3090", 8, 6, 82, 24ull << 30, 23000ull << 20, 850.0, false},
-    };
-    axd::plan::GpuPairLink lk{0, 1, false, false, false, 0, 0.0, vx::probe::PairTopo::Phb};
-    const auto sel_host = axd::plan::select_optimal_gpu_topology(
-        mspec, gpus, {lk}, po, 1500ull << 20, 0, true, axd::plan::DrafterTopologyKind::DFlashTp1, false);
-    AXD_EXPECT(sel_host.tp_world == 2 && sel_host.devices.size() == 2 && sel_host.link_label == "PCIe-Host-LL128",
-               "select_optimal_gpu_topology picks 2x TP=2 Host-LL128 when P2P unavailable and not forced");
-    const auto sel_force_p2p = axd::plan::select_optimal_gpu_topology(
-        mspec, gpus, {lk}, po, 1500ull << 20, 0, true, axd::plan::DrafterTopologyKind::DFlashTp1, true);
-    AXD_EXPECT(sel_force_p2p.tp_world == 1,
-               "select_optimal_gpu_topology falls back to single GPU when P2P forced but unsupported");
-
-    // Asymmetric 12G + 24G rejected for TP=2
-    gpus[0].vram_free_bytes = 11500ull << 20;
-    const auto sel_asym = axd::plan::select_optimal_gpu_topology(
-        mspec, gpus, {lk}, po, 1500ull << 20, 0, true, axd::plan::DrafterTopologyKind::DFlashTp1, false);
-    AXD_EXPECT(sel_asym.tp_world == 1 && sel_asym.devices.size() == 1 && sel_asym.devices[0] == 1,
-               "Asymmetric 12G+24G skips TP=2 and picks stronger 24G single card");
-
-    // 2b) Explicit --parallel tp device validation (#8): must require 2 distinct GPUs
-    auto expect_throws = [](auto&& fn) -> bool {
-      try {
-        fn();
-        return false;
-      } catch (...) {
-        return true;
-      }
-    };
-    const std::vector<int> d_empty = {};
-    const std::vector<int> d_one = {0};
-    const std::vector<int> d_dup = {0, 0};
-    const std::vector<int> d_three = {0, 1, 2};
-    const std::vector<int> d_pair = {0, 1};
-    AXD_EXPECT(expect_throws([&]() { axd::plan::validate_parallel_devices(axd::plan::ParallelPref::TensorParallel, d_empty, "test"); }),
-               "--parallel tp rejects empty device list");
-    AXD_EXPECT(expect_throws([&]() { axd::plan::validate_parallel_devices(axd::plan::ParallelPref::TensorParallel, d_one, "test"); }),
-               "--parallel tp rejects single GPU");
-    AXD_EXPECT(expect_throws([&]() { axd::plan::validate_parallel_devices(axd::plan::ParallelPref::TensorParallel, d_dup, "test"); }),
-               "--parallel tp rejects duplicate GPU pair 0,0");
-    AXD_EXPECT(expect_throws([&]() { axd::plan::validate_parallel_devices(axd::plan::ParallelPref::TensorParallel, d_three, "test"); }),
-               "--parallel tp rejects 3 GPUs 0,1,2");
-    AXD_EXPECT(!expect_throws([&]() { axd::plan::validate_parallel_devices(axd::plan::ParallelPref::TensorParallel, d_pair, "test"); }),
-               "--parallel tp accepts distinct GPU pair 0,1");
-
-    // 2c) Explicit TP=2 Full-VRAM residency enforcement (#7) & Auto PP fallback (#6)
-    const auto hw3070 = axd::plan::make_preset_card("rtx3070-8g");
-    axd::plan::PlanOptions po_small = po;
-    po_small.device_vram_free_bytes.clear();
-    po_small.drafter_vram_bytes = 1380ull << 20;
-    po_small.parallel_pref = axd::plan::ParallelPref::TensorParallel;
-    AXD_EXPECT(expect_throws([&]() { (void)axd::plan::build_split_plan(mspec, hw3070, po_small); }),
-               "Explicit --parallel tp rejects 2x RTX 3070 8GB when Full-VRAM per GPU does not fit");
-    po_small.parallel_pref = axd::plan::ParallelPref::Auto;
-    const auto sp_small_auto = axd::plan::build_split_plan(mspec, hw3070, po_small);
-    AXD_EXPECT(sp_small_auto.tp_world == 1,
-               "Auto parallel mode falls back to PP (tp_world=1) when per-GPU Full-VRAM does not fit");
-
-    // Asymmetric 6GiB + 22GiB in Auto mode must plan PP (tp_world=1), never TP=2
-    axd::plan::PlanOptions po_asym = po;
-    po_asym.device_vram_free_bytes = {6ull << 30, 22ull << 30};
-    po_asym.parallel_pref = axd::plan::ParallelPref::Auto;
-    const auto sp_asym = axd::plan::build_split_plan(mspec, hw3090, po_asym);
-    AXD_EXPECT(sp_asym.tp_world == 1, "Asymmetric 6G+22G in Auto mode plans PP (tp_world=1)");
-
-    // 2d) Odd n_head_kv > 1 GQA mapping guard (#3)
-    auto mspec_odd_kv = mspec;
-    mspec_odd_kv.layers[0].n_head = 24;
-    mspec_odd_kv.layers[0].n_head_kv = 3;
-    AXD_EXPECT(!axd::plan::model_heads_tp2_compatible(mspec_odd_kv),
-               "model_heads_tp2_compatible rejects n_head=24, n_head_kv=3");
-    axd::plan::PlanOptions po_odd_tp = po;
-    po_odd_tp.parallel_pref = axd::plan::ParallelPref::TensorParallel;
-    AXD_EXPECT(expect_throws([&]() { (void)axd::plan::build_split_plan(mspec_odd_kv, hw3090, po_odd_tp); }),
-               "Explicit --parallel tp rejects odd n_head_kv > 1");
-    po_odd_tp.parallel_pref = axd::plan::ParallelPref::Auto;
-    const auto sp_odd_auto = axd::plan::build_split_plan(mspec_odd_kv, hw3090, po_odd_tp);
-    AXD_EXPECT(sp_odd_auto.tp_world == 1, "Auto parallel mode plans PP for odd n_head_kv > 1");
-    auto mspec_mqa = mspec;
-    for (auto& ls : mspec_mqa.layers) ls.n_head_kv = 1;
-    AXD_EXPECT(axd::plan::model_heads_tp2_compatible(mspec_mqa),
-               "model_heads_tp2_compatible allows MQA n_head_kv=1");
-  }
-
-  // 3) PagedAttn SWA Ring Safety (Codex R4 M>=1 fix!), TopK-64 Online-LSE Shard Merge, & Batch Cohort Policy
-  {
-    // Exact boundary: swa=2048, ring_cap=2048, prefix=2047 -> live_hist=2047.
-    // M=1 needs 2047 + 1 = 2048 <= 2048 (safe); M=2 needs 2047 + 2 = 2049 > 2048 (UNSAFE for BOTH linear and tree!).
-    AXD_EXPECT(axd::spec::paged_attn_swa_tree_ring_safe(false, false, false, true, 2048, 2048, 1, 2047),
-               "SWA ring safety accepts M=1 when ring_cap == sliding_window");
-    AXD_EXPECT(!axd::spec::paged_attn_swa_tree_ring_safe(false, false, false, true, 2048, 2048, 2, 2047),
-               "SWA ring safety catches linear M=2 ring overwrite (Codex R4 fix)");
-    AXD_EXPECT(!axd::spec::paged_attn_swa_tree_ring_safe(true, false, false, true, 2048, 2048, 16, 2047),
-               "SWA ring safety catches tree M=16 ring overwrite");
-    AXD_EXPECT(axd::spec::paged_attn_swa_tree_ring_safe(true, false, false, true, 2048, 2048 + 16, 16, 2047),
-               "SWA ring safety accepts M=16 with >= 16 ring slack");
-
-    // Distributed online-LSE shard merge exactness
-    using namespace axd::spec::ds;
-    const float logits[4] = {1.5f, 3.0f, -0.5f, 2.25f};
-    TopKLseStats s0{3.0f, 2u, std::exp(1.5 - 3.0) + 1.0};
-    TopKLseStats s1{2.25f, 2u, std::exp(-0.5 - 2.25) + 1.0};
-    const TopKLseStats shards[2] = {s0, s1};
-    const auto merged = merge_online_lse_shards(shards, 2);
-    double ref_sum = 0.0;
-    for (float x : logits) ref_sum += std::exp(static_cast<double>(x) - 3.0);
-    AXD_EXPECT(merged.nfin == 4u && std::fabs(merged.max_sc - 3.0f) < 1e-6f &&
-                   std::fabs(merged.sum_exp - ref_sum) < 1e-12,
-               "merge_online_lse_shards matches global log-sum-exp to 1e-12");
-
-    const uint64_t pk_hi = topk_pack_key(2.5f, 100);
-    const uint64_t pk_lo = topk_pack_key(2.5f, 200);
-    AXD_EXPECT(pk_hi > pk_lo && std::fabs(topk_unpack_score(pk_hi) - 2.5f) < 1e-6f &&
-                   topk_unpack_tok_id(pk_hi) == 100 && topk_unpack_tok_id(pk_lo) == 200,
-               "topk_pack_key breaks equal-score ties in favor of lower token_id and roundtrips cleanly");
-
-    const auto buckets = axd::spec::build_vram_aware_graph_buckets(128, 16, 4ull << 30);
-    AXD_EXPECT(!buckets.empty() && buckets.front() == 1 && buckets.back() == 128 && buckets.size() >= 10,
-               "build_vram_aware_graph_buckets generates dense rich CB buckets on VRAM-rich GPU");
-
-    const std::vector<axd::spec::SlotDraftBudget> sb = {{0, 4}, {1, 6}, {2, 16}, {3, 14}};
-    const auto cohorts = axd::spec::partition_mixed_k_cohorts(sb, true, 4);
-    AXD_EXPECT(cohorts.size() == 2 && cohorts[0].block_b == 6 && cohorts[1].block_b == 16 &&
-                   cohorts[0].slot_indices.size() == 2 && cohorts[1].slot_indices.size() == 2,
-               "partition_mixed_k_cohorts splits wide-spread slots into 2 tight cohorts");
-  }
-
-#if defined(AXD_HAVE_CUDA)
-  // 4) DualRankExecutor Dekker seq_cst wakeup stress (#10) & Paged KV multi-slot isolation (#2)
-  {
-    int n_cuda_dev = 0;
-    if (cudaGetDeviceCount(&n_cuda_dev) == cudaSuccess && n_cuda_dev > 0) {
-      // 4a) DualRankExecutor spin + sleep wakeup stress test (no lost wakeups across 1000 rounds)
-      axd::engine::DualRankExecutor exec(0, 0);
-      int sum0 = 0, sum1 = 0;
-      for (int it = 0; it < 1000; ++it) {
-        if ((it % 50) == 25) std::this_thread::sleep_for(std::chrono::microseconds(250));
-        exec.run_both([&](int r) {
-          if (r == 0) sum0 += 1;
-          else sum1 += 1;
-        });
-      }
-      AXD_EXPECT(sum0 == 1000 && sum1 == 1000,
-                 "DualRankExecutor executes 1000 spin+sleep wakeup rounds with zero lost wakeups");
-
-      // 4b) Paged KV multi-slot isolation: decode_one() & evaluate_tree()/commit_tree_path() on slot 0
-      // must NEVER overwrite physical KV blocks belonging to slot 1!
-      const auto syn = axd::ref::make_synthetic_gemma4_fitq(
-          2, 256, 512, 64, static_cast<uint32_t>(vx::GgmlType::FITQ_T4), /*swa_window=*/64, /*use_gpu_encoder=*/false);
-      axd::plan::PlanOptions po;
-      po.max_context = 128;
-      po.max_slots = 2;
-      po.paged_kv_pool_tokens = 64;
-      po.spec_window_m = 16;
-      po.kv_fp8_or_q8 = true;
-      const auto sp = axd::plan::build_split_plan(syn.spec, axd::plan::make_preset_card("rtx3090-24g"), po);
-
-      axd::engine::EngineConfig ecfg;
-      ecfg.device = 0;
-      ecfg.max_context = 128;
-      ecfg.max_slots = 2;
-      ecfg.paged_kv_pool_tokens = 64;
-      axd::engine::HybridDenseEngine eng(syn, sp, ecfg);
-      axd::engine::HybridDenseEngine ref_eng(syn, sp, ecfg);
-
-      (void)cudaGetLastError();
-      const std::vector<int32_t> s1_toks = {11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26};
-      const std::vector<int32_t> s0_toks = {3};
-      (void)ref_eng.prefill_slot(1, s1_toks, nullptr);
-      const cudaError_t probe_err = cudaGetLastError();
-      if (probe_err != cudaErrorNoKernelImageForDevice && probe_err != cudaErrorInvalidDeviceFunction) {
-        AXD_EXPECT(probe_err == cudaSuccess, "Paged KV multi-slot isolation prefill probe succeeded");
-
-        (void)eng.prefill_slot(1, s1_toks, nullptr);  // occupies physical block 0 (rows 0..15)
-        (void)eng.prefill_slot(0, s0_toks, nullptr);  // occupies physical block 1 (row 16)
-        (void)eng.decode_one(4, nullptr, false);      // must write row 17 (block 1), NOT row 1 (block 0)!
-
-        axd::engine::TreeWindow tw;
-        tw.tokens = {5, 6, 7};
-        tw.parent = {0, 0, 1};
-        int32_t am[3] = {};
-        eng.evaluate_tree(tw, am, nullptr, nullptr, false);
-        const int32_t acc[2] = {0, 1};
-        eng.commit_tree_path(acc);                    // must commit to rows 18..19 (block 1), NOT rows 2..3!
-
-        axd::engine::BatchSeqWindow w1;
-        w1.slot_id = 1;
-        w1.tokens = {27};
-        int32_t next_eng = -1, next_ref = -2;
-        eng.evaluate_batch(std::span<const axd::engine::BatchSeqWindow>(&w1, 1), &next_eng, true);
-        ref_eng.evaluate_batch(std::span<const axd::engine::BatchSeqWindow>(&w1, 1), &next_ref, true);
-        std::vector<float> l_eng(static_cast<size_t>(syn.spec.n_vocab), 0.0f);
-        std::vector<float> l_ref(static_cast<size_t>(syn.spec.n_vocab), 0.0f);
-        eng.copy_logit_row(0, l_eng.data());
-        ref_eng.copy_logit_row(0, l_ref.data());
-        float max_diff = 0.0f;
-        for (size_t i = 0; i < l_eng.size(); ++i) {
-          max_diff = std::max(max_diff, std::fabs(l_eng[i] - l_ref[i]));
+      // AXD P1-6: Vision projector auto-discovery rejects unsupported clip & gemma4_vision mmproj
+      auto write_mini_gguf2 = [](const fs::path& path, const std::vector<std::pair<std::string, std::string>>& kvs) {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        auto wu32 = [&](uint32_t v) { out.write(reinterpret_cast<const char*>(&v), 4); };
+        auto wu64 = [&](uint64_t v) { out.write(reinterpret_cast<const char*>(&v), 8); };
+        auto wstr = [&](const std::string& s) {
+          wu64(static_cast<uint64_t>(s.size()));
+          out.write(s.data(), static_cast<std::streamsize>(s.size()));
+        };
+        out.write("GGUF", 4);
+        wu32(3);
+        wu64(0);
+        wu64(static_cast<uint64_t>(kvs.size()));
+        for (const auto& [k, v] : kvs) {
+          wstr(k);
+          wu32(8);
+          wstr(v);
         }
-        AXD_EXPECT(next_eng == next_ref && max_diff == 0.0f && eng.slot_seq_len(0) == 4 && eng.slot_seq_len(1) == 16,
-                   "Paged KV single-sequence decode_one + evaluate_tree/commit_tree_path never corrupts slot 1 KV");
+      };
+      {
+        const fs::path v_clip = p0dir / "v_clip";
+        const fs::path v_g4 = p0dir / "v_g4";
+        fs::create_directories(v_clip, ec);
+        fs::create_directories(v_g4, ec);
+        write_mini_gguf2(v_clip / "llama-8b.gguf", {{"general.architecture", "llama"}});
+        write_mini_gguf2(v_clip / "mmproj-clip.gguf", {{"general.architecture", "clip"}});
+        write_mini_gguf2(v_g4 / "gemma4-12b.gguf", {{"general.architecture", "gemma4"}});
+        write_mini_gguf2(v_g4 / "mmproj-gemma4.gguf", {{"general.architecture", "gemma4_vision"}});
+        const auto bc = axd::cli::discover_local_bundle(v_clip);
+        const auto bg = axd::cli::discover_local_bundle(v_g4);
+        AXD_EXPECT(bc.vision_path.empty() && bg.vision_path.empty(),
+                   "AXD P1-6: Dense auto-discovery rejects unsupported clip & gemma4_vision mmproj architectures");
+      }
 
-        // 4c) PipelineEngineBackend must report supports_dflash() == false and DFlashDrafter must reject it cleanly
-        AXD_EXPECT(eng.supports_dflash(), "Single-GPU GgufEngineBackend supports DFlash");
-        axd::plan::PlanOptions pp_po = po;
-        pp_po.devices = {0, 0};
-        pp_po.parallel_pref = axd::plan::ParallelPref::Pipeline;
-        const auto pp_sp = axd::plan::build_split_plan(syn.spec, axd::plan::make_preset_card("rtx3090-24g"), pp_po);
-        axd::engine::EngineConfig pp_ecfg = ecfg;
-        pp_ecfg.devices = {0, 0};
-        pp_ecfg.parallel_pref = axd::plan::ParallelPref::Pipeline;
-        axd::engine::HybridDenseEngine pp_eng(syn, pp_sp, pp_ecfg);
-        AXD_EXPECT(!pp_eng.supports_dflash(), "Multi-stage PipelineEngineBackend reports supports_dflash() == false");
-        AXD_EXPECT(pp_eng.tap_buffer_bf16() == nullptr && pp_eng.tap_concat_dim() == 0,
-                   "PipelineEngineBackend exposes no target tap buffer");
-        vx::gguf::ModelFiles empty_mf;
-        bool pp_dflash_rejected = false;
+      // P1-4 & P1-5: HF @revision parsing + offline revision mismatch guard + FITQ tokenizer.json guard
+      {
+        const auto hr = axd::cli::parse_hf_spec("hf:org/revtest@v1.0:Q4_K_M");
+        const auto hd = axd::cli::parse_hf_spec("hf:org/revtest");
+        AXD_EXPECT(hr.valid && hr.explicit_revision && hr.revision == "v1.0" && hr.quant_filter == "Q4_K_M",
+                   "P1-5: parse_hf_spec marks explicit @revision cleanly");
+        AXD_EXPECT(hd.valid && !hd.explicit_revision && hd.revision == "main",
+                   "P1-5: parse_hf_spec leaves default revision non-explicit");
+
+        const fs::path rev_repo = cache_d / "org__revtest";
+        fs::create_directories(rev_repo, ec);
+        {
+          std::ofstream(rev_repo / "m-Q4_K_M.gguf", std::ios::binary) << "MODEL";
+          std::ofstream(rev_repo / "m-Q4_K_M.gguf.vx_rev", std::ios::binary)
+              << "0123456789abcdef0123456789abcdef01234567|oid|5\nref=v1.0\n";
+        }
+        axd::cli::PullOptions popts;
+        popts.cache_dir = cache_d;
+        popts.api_base = "http://127.0.0.1:1";  // Force offline path
+        popts.quiet = true;
+        const auto p_ok = axd::cli::pull_hf_model("hf:org/revtest@v1.0", popts);
+        const auto p_sha = axd::cli::pull_hf_model("hf:org/revtest@0123456789abcdef0123456789abcdef01234567", popts);
+        const auto p_bad = axd::cli::pull_hf_model("hf:org/revtest@v2.0", popts);
+        AXD_EXPECT(p_ok.ok && p_sha.ok && !p_bad.ok,
+                   "P1-5: offline fallback honors explicit @revision/@sha and rejects mismatched revision");
+
+        const fs::path fitq_repo = cache_d / "org__fitqtest";
+        fs::create_directories(fitq_repo, ec);
+        { std::ofstream(fitq_repo / "m-FITQ_T3P5.fitq", std::ios::binary) << "FITQDATA"; }
+        const auto f_miss = axd::cli::pull_hf_model("hf:org/fitqtest", popts);
+        AXD_EXPECT(!f_miss.ok, "P1-4: FITQ offline fallback refuses bundle missing tokenizer.json");
+        { std::ofstream(fitq_repo / "tokenizer.json", std::ios::binary) << "{}"; }
+        const auto f_ok = axd::cli::pull_hf_model("hf:org/fitqtest", popts);
+        AXD_EXPECT(f_ok.ok && f_ok.bundle.is_fitq, "P1-4: FITQ offline fallback succeeds when tokenizer.json is present");
+      }
+
+      // P1-2 & P1-3: Planner --ctx auto throw recovery, compact tiers, manual 75:25 split, and paged KV pool coupling
+      {
+        // llama3-70b on RTX 3060 12GB (drafter=0) -> catches >10.61 GiB throw and succeeds with >=4096 (16384)
+        const auto l70 = axd::model::make_preset_spec("llama3-70b");
+        const auto rtx3060 = axd::plan::make_preset_card("rtx3060-12g");
+        axd::plan::PlanOptions po70;
+        po70.kv_fp8_or_q8 = true;
+        po70.drafter_vram_bytes = 0;
+        const auto rec70 = axd::plan::recommend_auto_context_length(l70, rtx3060, po70);
+        po70.max_context = rec70.recommended_context;
+        const auto sp70 = axd::plan::build_split_plan(l70, rtx3060, po70);
+        AXD_EXPECT(rec70.recommended_context >= 4096 && sp70.attn_layers_in_vram == l70.n_layer &&
+                       sp70.total_vram_used_bytes <= sp70.usable_vram_budget,
+                   "P1-2: llama3-70b on RTX 3060 12GB --ctx auto recovers from oversized-tier throw and fits VRAM");
+
+        // qwen3-32b on RTX 3090 24GB, 32 slots, FP16 KV -> picks compact Full-VRAM ctx=512 (even with null extra_fit_check!)
+        const auto q32 = axd::model::make_preset_spec("qwen3-32b");
+        const auto rtx3090 = axd::plan::make_preset_card("rtx3090-24g");
+        axd::plan::PlanOptions po32;
+        po32.max_slots = 32;
+        po32.kv_fp8_or_q8 = false;
+        po32.kv_fp4 = false;
+        const auto rec32 = axd::plan::recommend_auto_context_length(q32, rtx3090, po32);
+        po32.max_context = rec32.recommended_context;
+        const auto sp32 = axd::plan::build_split_plan(q32, rtx3090, po32);
+        AXD_EXPECT(rec32.recommended_context == 512 && sp32.ffn_vram_ratio >= 0.999 &&
+                       sp32.total_vram_used_bytes <= sp32.usable_vram_budget,
+                   "P1-2: qwen3-32b 32-slot FP16 on RTX 3090 24GB --ctx auto selects compact Full-VRAM ctx=512");
+
+        // qwen3-32b on RTX 3060 12GB, 32 slots, FP16 KV -> picks compact hybrid ctx=512 (no Full-VRAM tier exists)
+        const auto rec32_12g = axd::plan::recommend_auto_context_length(q32, rtx3060, po32);
+        po32.max_context = rec32_12g.recommended_context;
+        const auto sp32_12g = axd::plan::build_split_plan(q32, rtx3060, po32);
+        AXD_EXPECT(rec32_12g.recommended_context == 512 && sp32_12g.attn_layers_in_vram == q32.n_layer &&
+                       sp32_12g.total_vram_used_bytes <= sp32_12g.usable_vram_budget,
+                   "P1-2: qwen3-32b 32-slot FP16 on RTX 3060 12GB --ctx auto selects compact hybrid ctx=512");
+
+        // Manual 75:25 --tensor-split on 2x 12GB -> GPU 0 never exceeds per-GPU usable VRAM!
+        axd::plan::PlanOptions po_split;
+        po_split.kv_fp8_or_q8 = true;
+        po_split.drafter_vram_bytes = 0;
+        po_split.devices = {0, 1};
+        po_split.gpu_share = {0.75, 0.25};
+        po_split.device_vram_free_bytes = {rtx3060.vram_free_bytes, rtx3060.vram_free_bytes};
+        const auto rec_sp = axd::plan::recommend_auto_context_length(l70, rtx3060, po_split);
+        po_split.max_context = rec_sp.recommended_context;
+        const auto sp_man = axd::plan::build_split_plan(l70, rtx3060, po_split);
+        bool all_gpus_ok = (sp_man.per_device_budgets.size() == 2);
+        for (const auto& b : sp_man.per_device_budgets) {
+          if (b.kv_vram_bytes + b.workspace_vram_bytes + b.weight_vram_bytes > b.usable_vram_bytes) all_gpus_ok = false;
+        }
+        AXD_EXPECT(all_gpus_ok && sp_man.attn_layers_in_vram == l70.n_layer,
+                   "P1-2: manual 75:25 split on 2x12GB respects per-GPU usable VRAM on both GPUs");
+
+        // Impossible VRAM envelope throws cleanly instead of silently returning broken fallback
+        axd::plan::HardwareEnvelope tiny_hw = rtx3060;
+        tiny_hw.vram_total_bytes = 1024ull * 1024 * 1024;
+        tiny_hw.vram_free_bytes = 1024ull * 1024 * 1024;
+        bool threw_impossible = false;
         try {
-          axd::spec::DFlashDrafter bad_df(empty_mf, pp_eng, 0, 128, 2);
-          (void)bad_df;
-        } catch (const std::exception& e) {
-          pp_dflash_rejected = (std::string(e.what()).find("does not support DFlash") != std::string::npos);
+          (void)axd::plan::recommend_auto_context_length(l70, tiny_hw, po70);
+        } catch (const std::exception&) {
+          threw_impossible = true;
         }
-        AXD_EXPECT(pp_dflash_rejected,
-                   "DFlashDrafter rejects multi-GPU PipelineEngineBackend before accessing cross-GPU head/taps");
+        AXD_EXPECT(threw_impossible, "P1-2: --ctx auto throws cleanly when no context down to 128 fits");
 
-        // 4d) PipelineEngineBackend with max_slots == 1 (axd run --parallel pp regression test):
-        // must allocate batch descriptors for multi-stage PP even when max_slots == 1, execute prefill +
-        // decode_one + evaluate_tree/commit_tree_path without segfault, and match single-GPU logits!
-        axd::plan::PlanOptions pp1_po = po;
-        pp1_po.max_slots = 1;
-        pp1_po.paged_kv_pool_tokens = 0;
-        pp1_po.devices = {0, 0};
-        pp1_po.parallel_pref = axd::plan::ParallelPref::Pipeline;
-        const auto pp1_sp = axd::plan::build_split_plan(syn.spec, axd::plan::make_preset_card("rtx3090-24g"), pp1_po);
-        axd::engine::EngineConfig pp1_ecfg = ecfg;
-        pp1_ecfg.max_slots = 1;
-        pp1_ecfg.paged_kv_pool_tokens = 0;
-        pp1_ecfg.devices = {0, 0};
-        pp1_ecfg.parallel_pref = axd::plan::ParallelPref::Pipeline;
-        axd::engine::HybridDenseEngine pp1_eng(syn, pp1_sp, pp1_ecfg);
+        // P1-3: Unified Dense server --ctx auto + paged_kv_pool_tokens coupling (gemma4-12b, RTX 3060 12GB, 5 slots)
+        const auto g12 = axd::model::make_preset_spec("gemma4-12b");
+        axd::plan::PlanOptions po_g12;
+        po_g12.kv_fp8_or_q8 = true;
+        po_g12.max_slots = 6;
+        po_g12.drafter_vram_bytes = 0;
+        const auto res_pool = axd::plan::resolve_auto_context_and_paged_pool(
+            g12, rtx3060, po_g12, /*user_slots=*/5, /*ctx_is_auto=*/true, /*explicit_ctx=*/4096,
+            /*has_explicit_pool=*/false, /*explicit_pool=*/0);
+        po_g12.max_context = res_pool.context;
+        po_g12.paged_kv_pool_tokens = res_pool.paged_kv_pool_tokens;
+        const auto sp_g12 = axd::plan::build_split_plan(g12, rtx3060, po_g12);
+        AXD_EXPECT(sp_g12.total_vram_used_bytes <= sp_g12.usable_vram_budget &&
+                       sp_g12.attn_layers_in_vram == g12.n_layer && res_pool.paged_kv_pool_tokens >= res_pool.context,
+                   "P1-3: resolve_auto_context_and_paged_pool picks a (ctx, paged_pool) pair that fits usable VRAM");
 
-        axd::plan::PlanOptions ref1_po = po;
-        ref1_po.max_slots = 1;
-        ref1_po.paged_kv_pool_tokens = 0;
-        const auto ref1_sp = axd::plan::build_split_plan(syn.spec, axd::plan::make_preset_card("rtx3090-24g"), ref1_po);
-        axd::engine::EngineConfig ref1_ecfg = ecfg;
-        ref1_ecfg.max_slots = 1;
-        ref1_ecfg.paged_kv_pool_tokens = 0;
-        axd::engine::HybridDenseEngine ref1_eng(syn, ref1_sp, ref1_ecfg);
-
-        const std::vector<int32_t> p1_toks = {2, 5, 9, 14};
-        const int32_t pp1_p = pp1_eng.prefill(p1_toks, nullptr);
-        const int32_t ref1_p = ref1_eng.prefill(p1_toks, nullptr);
-        const int32_t pp1_d1 = pp1_eng.decode_one(pp1_p, nullptr, false);
-        const int32_t ref1_d1 = ref1_eng.decode_one(ref1_p, nullptr, false);
-        axd::engine::TreeWindow pp1_tw;
-        pp1_tw.tokens = {pp1_d1, 6, 7};
-        pp1_tw.parent = {0, 0, 1};
-        int32_t pp1_am[3] = {}, ref1_am[3] = {};
-        pp1_eng.evaluate_tree(pp1_tw, pp1_am, nullptr, nullptr, false);
-        ref1_eng.evaluate_tree(pp1_tw, ref1_am, nullptr, nullptr, false);
-        const int32_t pp1_acc[2] = {0, 1};
-        pp1_eng.commit_tree_path(pp1_acc);
-        ref1_eng.commit_tree_path(pp1_acc);
-        const int32_t pp1_d2 = pp1_eng.decode_one(8, nullptr, false);
-        const int32_t ref1_d2 = ref1_eng.decode_one(8, nullptr, false);
-        AXD_EXPECT(pp1_p == ref1_p && pp1_d1 == ref1_d1 && pp1_am[0] == ref1_am[0] &&
-                       pp1_am[1] == ref1_am[1] && pp1_d2 == ref1_d2 &&
-                       pp1_eng.seq_len() == 8 && ref1_eng.seq_len() == 8,
-                   "PipelineEngineBackend max_slots=1 prefill + decode_one + evaluate_tree/commit_tree_path matches 1-GPU ref");
+        // R2 P1-2: gemma4-12b on A100 80GB, 5 slots -> ctx=131072 MUST have pool >= 131072 with zero std::clamp UB!
+        const auto a100 = axd::plan::make_preset_card("a100-80g");
+        AXD_EXPECT(axd::plan::compute_auto_paged_kv_pool_tokens(5, 131072) == 131072 &&
+                       axd::plan::compute_auto_paged_kv_pool_tokens(5, 8192) == 40960 &&
+                       axd::plan::compute_auto_paged_kv_pool_tokens(5, 16384) == 65536,
+                   "R2 P1-2: compute_auto_paged_kv_pool_tokens handles ctx=131072 without lo>hi clamp UB");
+        axd::plan::PlanOptions po_a100;
+        po_a100.kv_fp8_or_q8 = true;
+        po_a100.max_slots = 6;
+        po_a100.drafter_vram_bytes = 0;
+        const auto res_a100 = axd::plan::resolve_auto_context_and_paged_pool(
+            g12, a100, po_a100, /*user_slots=*/5, /*ctx_is_auto=*/true, /*explicit_ctx=*/4096,
+            /*has_explicit_pool=*/false, /*explicit_pool=*/0);
+        po_a100.max_context = res_a100.context;
+        po_a100.paged_kv_pool_tokens = res_a100.paged_kv_pool_tokens;
+        const auto sp_a100 = axd::plan::build_split_plan(g12, a100, po_a100);
+        AXD_EXPECT(res_a100.context == 131072 && res_a100.paged_kv_pool_tokens == 131072 &&
+                       sp_a100.total_vram_used_bytes <= sp_a100.usable_vram_budget &&
+                       sp_a100.attn_layers_in_vram == g12.n_layer &&
+                       sp_a100.pinned_head_vram_bytes >= g12.bytes_head + g12.bytes_norms,
+                   "R2 P1-2: gemma4-12b on A100 80GB 5-slot --ctx auto selects ctx=131072 with pool=131072 parity");
       }
-    }
 
-    // 4e) ContinuousBatchScheduler KvInvalidatedError multi-slot consistency regression:
-    // When request B's prefill (or an embedding) hits a TP=2 collective watchdog timeout and wipes
-    // ALL KV slots on the backend, active decoding request A MUST ALSO fail cleanly (NEVER resume
-    // decoding from pos=0 with lost context!), while queued request Q is preserved and succeeds!
-    {
-      class FaultInjectingTp2Backend final : public axd::engine::EngineBackend {
-       public:
-        FaultInjectingTp2Backend() {
-          spec_.name = "fault-inject-mock";
-          spec_.n_layer = 1;
-          spec_.n_embd = 16;
-          spec_.n_vocab = 64;
-          plan_.opts.max_context = 256;
-          plan_.opts.max_slots = 2;
-          stats_.max_batch = 64;
+      // R2 P1-3: Online /revision/main resolves SHA B -> /tree/SHA_B fails -> offline fallback MUST reject cached SHA A!
+      // Also verifies mismatched companion (drafter) revision is rejected!
+      {
+        const std::string sha_a = "0123456789abcdef0123456789abcdef01234567";
+        const std::string sha_b = "fedcba9876543210fedcba9876543210fedcba98";
+        const fs::path r2_cache = p0dir / "r2_p13_cache";
+        const fs::path r2_repo = r2_cache / "org__shatest";
+        fs::create_directories(r2_repo, ec);
+        {
+          std::ofstream(r2_repo / "main-Q4_K_M.gguf", std::ios::binary) << "GGUF_MAIN";
+          std::ofstream(r2_repo / "main-Q4_K_M.gguf.vx_rev", std::ios::binary) << sha_a << "|deadbeef\nref=main\n";
+          std::ofstream(r2_repo / "main-dflash-Q8_0.gguf", std::ios::binary) << "GGUF_DRAFT";
+          std::ofstream(r2_repo / "main-dflash-Q8_0.gguf.vx_rev", std::ios::binary) << sha_a << "|cafebabe\nref=main\n";
         }
+#if defined(_WIN32)
+        WSADATA wsa_data{};
+        (void)WSAStartup(MAKEWORD(2, 2), &wsa_data);
+        using SockT = SOCKET;
+        const SockT kInvalid = INVALID_SOCKET;
+        auto close_sock = [](SockT s) { closesocket(s); };
+#else
+        using SockT = int;
+        const SockT kInvalid = -1;
+        auto close_sock = [](SockT s) { ::close(s); };
+#endif
+        SockT srv = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (srv != kInvalid) {
+          sockaddr_in addr{};
+          addr.sin_family = AF_INET;
+          addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+          addr.sin_port = 0;
+          int bind_ok = ::bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+          socklen_t alen = sizeof(addr);
+          int sn_ok = (bind_ok == 0) ? ::getsockname(srv, reinterpret_cast<sockaddr*>(&addr), &alen) : -1;
+          int lis_ok = (sn_ok == 0) ? ::listen(srv, 16) : -1;
+          if (lis_ok == 0) {
+            const uint16_t port = ntohs(addr.sin_port);
+            std::atomic<bool> stop_mock{false};
+            std::mutex sha_mu;
+            std::string served_sha = sha_b;
+            std::thread mock_th([&]() {
+              while (!stop_mock.load(std::memory_order_acquire)) {
+                fd_set rfds;
+                FD_ZERO(&rfds);
+                FD_SET(srv, &rfds);
+                timeval tv{0, 50000};
+                const int sel = ::select(static_cast<int>(srv) + 1, &rfds, nullptr, nullptr, &tv);
+                if (sel <= 0) continue;
+                SockT cs = ::accept(srv, nullptr, nullptr);
+                if (cs == kInvalid) continue;
+                char rbuf[2048]{};
+                const int n = static_cast<int>(::recv(cs, rbuf, sizeof(rbuf) - 1, 0));
+                std::string req_str(rbuf, n > 0 ? static_cast<size_t>(n) : 0u);
+                std::string resp;
+                if (req_str.find("/revision/main") != std::string::npos) {
+                  std::string cur_sha;
+                  { std::lock_guard<std::mutex> lk(sha_mu); cur_sha = served_sha; }
+                  const std::string body = "{\"sha\":\"" + cur_sha + "\"}";
+                  resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                         std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+                } else {
+                  const std::string body = "tree unavailable";
+                  resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: " +
+                         std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+                }
+                (void)::send(cs, resp.data(), static_cast<int>(resp.size()), 0);
+                close_sock(cs);
+              }
+            });
 
-        bool fail_prefill_slot1_once = false;
-        bool fail_embedding_once = false;
-        bool decoded_with_zero_kv = false;
-        std::array<int, 2> kv_len = {0, 0};
+            axd::cli::PullOptions popts_r2;
+            popts_r2.cache_dir = r2_cache;
+            popts_r2.api_base = "http://127.0.0.1:" + std::to_string(port);
+            popts_r2.quiet = true;
 
-        void reset_kv() override { kv_len = {0, 0}; }
-        void truncate_kv(int n) override { kv_len[0] = std::min(kv_len[0], std::max(0, n)); }
-        bool can_reuse_kv_prefix(int p) const override { return p > 0 && p <= kv_len[0]; }
-        int seq_len() const override { return kv_len[0]; }
-        int max_slots() const override { return 2; }
-        void reset_slot_kv(int s) override { kv_len[static_cast<size_t>(s)] = 0; }
-        void truncate_slot_kv(int s, int n) override { kv_len[static_cast<size_t>(s)] = std::min(kv_len[static_cast<size_t>(s)], std::max(0, n)); }
-        bool can_reuse_slot_kv_prefix(int s, int p) const override { return p > 0 && p <= kv_len[static_cast<size_t>(s)]; }
-        int slot_seq_len(int s) const override { return kv_len[static_cast<size_t>(s)]; }
-        int max_logit_rows() const override { return 32; }
-        int device() const override { return 0; }
-        bool uses_int8_kv() const override { return true; }
-        bool uses_paged_kv() const override { return true; }
-        bool supports_batched_prefill() const override { return true; }
-        int prepare_slot_prefix(int s, std::span<const int32_t>, bool) override {
-          kv_len[static_cast<size_t>(s)] = 0;
-          return 0;
-        }
-        void extract_embedding(std::span<const int32_t>, float* out_embd, bool, bool) override {
-          if (fail_embedding_once) {
-            fail_embedding_once = false;
-            reset_kv();
-            vx::fail_kv_invalidated("simulated TP=2 embedding watchdog timeout");
-          }
-          std::fill_n(out_embd, spec_.n_embd, 0.25f);
-        }
-        const axd::model::DenseModelSpec& spec() const override { return spec_; }
-        const axd::plan::SplitPlan& split_plan() const override { return plan_; }
-        const axd::engine::EngineStats& stats() const override { return stats_; }
-        int32_t prefill(std::span<const int32_t> t, float*, std::span<const axd::engine::MultimodalEmbedSpan>, bool) override {
-          return prefill_slot(0, t, nullptr, {}, false);
-        }
-        int32_t prefill_slot(int s, std::span<const int32_t> t, float*, std::span<const axd::engine::MultimodalEmbedSpan>, bool) override {
-          if (s == 1 && fail_prefill_slot1_once) {
-            fail_prefill_slot1_once = false;
-            reset_kv();
-            vx::fail_kv_invalidated("simulated TP=2 prefill watchdog timeout");
-          }
-          kv_len[static_cast<size_t>(s)] += static_cast<int>(t.size());
-          return static_cast<int32_t>((t.back() + 1) % 30 + 1);
-        }
-        int32_t decode_one(int32_t tok, float*, bool) override {
-          if (kv_len[0] == 0) decoded_with_zero_kv = true;
-          kv_len[0] += 1;
-          return static_cast<int32_t>((tok + 1) % 30 + 1);
-        }
-        void evaluate_tree(const axd::engine::TreeWindow&, int32_t*, float*, axd::engine::Top20Row*, bool) override {}
-        void evaluate_batch(std::span<const axd::engine::BatchSeqWindow> ws, int32_t* am, bool) override {
-          int off = 0;
-          for (const auto& w : ws) {
-            if (kv_len[static_cast<size_t>(w.slot_id)] == 0) decoded_with_zero_kv = true;
-            for (size_t j = 0; j < w.tokens.size(); ++j) {
-              am[off++] = static_cast<int32_t>((w.tokens[j] + 1) % 30 + 1);
+            // Case 1: /revision/main -> SHA_B, /tree/SHA_B -> 500 -> MUST reject cached SHA_A even though ref=main!
+            const auto p_stale = axd::cli::pull_hf_model("hf:org/shatest@main", popts_r2);
+            AXD_EXPECT(!p_stale.ok,
+                       "R2 P1-3: offline fallback rejects cached SHA_A when /revision/main already resolved SHA_B");
+
+            // Case 2: /revision/main -> SHA_A, /tree/SHA_A -> 500 -> succeeds when BOTH main and drafter match SHA_A!
+            { std::lock_guard<std::mutex> lk(sha_mu); served_sha = sha_a; }
+            const auto p_match = axd::cli::pull_hf_model("hf:org/shatest@main", popts_r2);
+            AXD_EXPECT(p_match.ok && !p_match.bundle.drafter_path.empty(),
+                       "R2 P1-3: offline fallback succeeds when main + companion drafter both match resolved SHA_A");
+
+            // Case 3: companion drafter has mismatched SHA -> MUST reject!
+            { std::ofstream(r2_repo / "main-dflash-Q8_0.gguf.vx_rev", std::ios::binary | std::ios::trunc) << sha_b << "|cafebabe\nref=main\n"; }
+            const auto p_bad_comp = axd::cli::pull_hf_model("hf:org/shatest@main", popts_r2);
+            AXD_EXPECT(!p_bad_comp.ok,
+                       "R2 P1-3: offline fallback rejects bundle when auto-selected companion drafter has mismatched SHA");
+
+            // Case 4 (R3 P1-7): Even when /revision/main fails completely offline (`require_exact_sha=false`),
+            // mixed-commit bundle (main SHA_A + drafter SHA_B, both ref=main) MUST STILL BE REJECTED!
+            axd::cli::PullOptions popts_offline = popts_r2;
+            popts_offline.api_base = "http://127.0.0.1:1";
+            const auto p_mixed_offline = axd::cli::pull_hf_model("hf:org/shatest@main", popts_offline);
+            AXD_EXPECT(!p_mixed_offline.ok,
+                       "R3 P1-7: offline fallback rejects mixed-commit bundle (SHA_A main + SHA_B drafter) even when /revision/main fails");
+
+            // Case 5 (R3 P1-7): Online verified SHA cache hit when commit moves SHA_A -> SHA_B (same file blob SHA-256)
+            // MUST refresh `.vx_rev` line 1 to SHA_B instead of leaving stale SHA_A!
+            const fs::path r3_cache = p0dir / "r3_p17_refresh";
+            const fs::path r3_repo = r3_cache / "org__refresh";
+            fs::create_directories(r3_repo, ec);
+            const std::string blob_content = "GGUF_REFRESH_TEST_PAYLOAD";
+            const fs::path main_f = r3_repo / "m-Q4_K_M.gguf";
+            { std::ofstream(main_f, std::ios::binary) << blob_content; }
+            // SHA-256 of "GGUF_REFRESH_TEST_PAYLOAD" computed via sha256_hex
+            // Write stale SHA_A with matching ref=main first!
+            const auto blob_sha = vx::core::sha256_hex(blob_content.data(), blob_content.size());
+            { std::ofstream(r3_repo / "m-Q4_K_M.gguf.vx_rev", std::ios::binary) << sha_a << "|" << blob_sha << "\nref=main\n"; }
+
+            stop_mock.store(true, std::memory_order_release);
+            mock_th.join();
+            close_sock(srv);
+            srv = kInvalid;
+
+            // Mini mock for Case 5 returning /revision/main -> SHA_B and /tree/SHA_B -> [m-Q4_K_M.gguf with blob_sha]
+            SockT srv2 = ::socket(AF_INET, SOCK_STREAM, 0);
+            if (srv2 != kInvalid) {
+              sockaddr_in a2{};
+              a2.sin_family = AF_INET;
+              a2.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+              a2.sin_port = 0;
+              socklen_t a2len = sizeof(a2);
+              if (::bind(srv2, reinterpret_cast<sockaddr*>(&a2), sizeof(a2)) == 0 &&
+                  ::getsockname(srv2, reinterpret_cast<sockaddr*>(&a2), &a2len) == 0 &&
+                  ::listen(srv2, 16) == 0) {
+                const uint16_t port2 = ntohs(a2.sin_port);
+                std::atomic<bool> stop2{false};
+                std::thread th2([&]() {
+                  while (!stop2.load(std::memory_order_acquire)) {
+                    fd_set rfds;
+                    FD_ZERO(&rfds);
+                    FD_SET(srv2, &rfds);
+                    timeval tv{0, 50000};
+                    if (::select(static_cast<int>(srv2) + 1, &rfds, nullptr, nullptr, &tv) <= 0) continue;
+                    SockT cs = ::accept(srv2, nullptr, nullptr);
+                    if (cs == kInvalid) continue;
+                    char rb[2048]{};
+                    const int rn = static_cast<int>(::recv(cs, rb, sizeof(rb) - 1, 0));
+                    std::string rs(rb, rn > 0 ? static_cast<size_t>(rn) : 0u);
+                    std::string body;
+                    if (rs.find("/revision/main") != std::string::npos) {
+                      body = "{\"sha\":\"" + sha_b + "\"}";
+                    } else if (rs.find("/tree/" + sha_b) != std::string::npos) {
+                      body = "[{\"type\":\"file\",\"path\":\"m-Q4_K_M.gguf\",\"size\":" +
+                             std::to_string(blob_content.size()) +
+                             ",\"lfs\":{\"oid\":\"" + blob_sha + "\",\"size\":" +
+                             std::to_string(blob_content.size()) + "}}]";
+                    } else {
+                      body = "[]";
+                    }
+                    const std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                                             std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+                    (void)::send(cs, resp.data(), static_cast<int>(resp.size()), 0);
+                    close_sock(cs);
+                  }
+                });
+                axd::cli::PullOptions popts_r3;
+                popts_r3.cache_dir = r3_cache;
+                popts_r3.api_base = "http://127.0.0.1:" + std::to_string(port2);
+                popts_r3.quiet = true;
+                const auto p_ref = axd::cli::pull_hf_model("hf:org/refresh@main", popts_r3);
+                stop2.store(true, std::memory_order_release);
+                th2.join();
+                std::string rev_line1;
+                { std::ifstream rf(r3_repo / "m-Q4_K_M.gguf.vx_rev"); std::getline(rf, rev_line1); }
+                AXD_EXPECT(p_ref.ok && rev_line1.find(sha_b + "|" + blob_sha) == 0,
+                           "R3 P1-7: verified SHA cache hit refreshes .vx_rev commit SHA from SHA_A to SHA_B atomically");
+
+                // Case 6 (R4 P1-5): FITQ main cache-hit + tokenizer.json download failure MUST NOT
+                // mutate model.fitq.vx_rev from SHA_A to SHA_B — existing offline SHA_A cache stays usable!
+                const fs::path r4_p15_cache = p0dir / "r4_p15_fitq";
+                const fs::path r4_p15_repo = r4_p15_cache / "org__fitqatom";
+                fs::create_directories(r4_p15_repo, ec);
+                const std::string fitq_blob = "FITQ_ATOMIC_WEIGHTS_BLOB";
+                const std::string tok_a_blob = "{\"version\":\"1.0\",\"rev\":\"A\"}";
+                const std::string tok_b_blob = "{\"version\":\"1.0\",\"rev\":\"B_NEW\"}";
+                const std::string fitq_sha = vx::core::sha256_hex(fitq_blob.data(), fitq_blob.size());
+                const std::string tok_a_sha = vx::core::sha256_hex(tok_a_blob.data(), tok_a_blob.size());
+                const std::string tok_b_sha = vx::core::sha256_hex(tok_b_blob.data(), tok_b_blob.size());
+                { std::ofstream(r4_p15_repo / "model.fitq", std::ios::binary) << fitq_blob; }
+                { std::ofstream(r4_p15_repo / "model.fitq.vx_rev", std::ios::binary) << sha_a << "|" << fitq_sha << "\nref=main\n"; }
+                { std::ofstream(r4_p15_repo / "tokenizer.json", std::ios::binary) << tok_a_blob; }
+                { std::ofstream(r4_p15_repo / "tokenizer.json.vx_rev", std::ios::binary) << sha_a << "|" << tok_a_sha << "\nref=main\n"; }
+
+                SockT srv3 = ::socket(AF_INET, SOCK_STREAM, 0);
+                if (srv3 != kInvalid) {
+                  sockaddr_in a3{};
+                  a3.sin_family = AF_INET;
+                  a3.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                  a3.sin_port = 0;
+                  socklen_t a3len = sizeof(a3);
+                  if (::bind(srv3, reinterpret_cast<sockaddr*>(&a3), sizeof(a3)) == 0 &&
+                      ::getsockname(srv3, reinterpret_cast<sockaddr*>(&a3), &a3len) == 0 &&
+                      ::listen(srv3, 16) == 0) {
+                    const uint16_t port3 = ntohs(a3.sin_port);
+                    std::atomic<bool> stop3{false};
+                    std::thread th3([&]() {
+                      while (!stop3.load(std::memory_order_acquire)) {
+                        fd_set rfds;
+                        FD_ZERO(&rfds);
+                        FD_SET(srv3, &rfds);
+                        timeval tv{0, 50000};
+                        if (::select(static_cast<int>(srv3) + 1, &rfds, nullptr, nullptr, &tv) <= 0) continue;
+                        SockT cs = ::accept(srv3, nullptr, nullptr);
+                        if (cs == kInvalid) continue;
+                        char rb[2048]{};
+                        const int rn = static_cast<int>(::recv(cs, rb, sizeof(rb) - 1, 0));
+                        std::string rs(rb, rn > 0 ? static_cast<size_t>(rn) : 0u);
+                        std::string resp;
+                        if (rs.find("/revision/main") != std::string::npos) {
+                          const std::string body = "{\"sha\":\"" + sha_b + "\"}";
+                          resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                                 std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+                        } else if (rs.find("/tree/" + sha_b) != std::string::npos) {
+                          const std::string body =
+                              "[{\"type\":\"file\",\"path\":\"model.fitq\",\"size\":" + std::to_string(fitq_blob.size()) +
+                              ",\"lfs\":{\"oid\":\"" + fitq_sha + "\",\"size\":" + std::to_string(fitq_blob.size()) + "}},"
+                              "{\"type\":\"file\",\"path\":\"tokenizer.json\",\"size\":" + std::to_string(tok_b_blob.size()) +
+                              ",\"lfs\":{\"oid\":\"" + tok_b_sha + "\",\"size\":" + std::to_string(tok_b_blob.size()) + "}}]";
+                          resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                                 std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+                        } else {
+                          resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found";
+                        }
+                        (void)::send(cs, resp.data(), static_cast<int>(resp.size()), 0);
+                        close_sock(cs);
+                      }
+                    });
+                    axd::cli::PullOptions popts_p15;
+                    popts_p15.cache_dir = r4_p15_cache;
+                    popts_p15.api_base = "http://127.0.0.1:" + std::to_string(port3);
+                    popts_p15.quiet = true;
+                    const auto p_fail = axd::cli::pull_hf_model("hf:org/fitqatom@main", popts_p15);
+                    stop3.store(true, std::memory_order_release);
+                    th3.join();
+                    std::string m_rev1, t_rev1;
+                    { std::ifstream rf(r4_p15_repo / "model.fitq.vx_rev"); std::getline(rf, m_rev1); }
+                    { std::ifstream rf(r4_p15_repo / "tokenizer.json.vx_rev"); std::getline(rf, t_rev1); }
+                    axd::cli::PullOptions popts_p15_off = popts_p15;
+                    popts_p15_off.api_base = "http://127.0.0.1:1";
+                    const auto p_off = axd::cli::pull_hf_model("hf:org/fitqatom@main", popts_p15_off);
+                    AXD_EXPECT(!p_fail.ok &&
+                                   m_rev1.find(sha_a + "|" + fitq_sha) == 0 &&
+                                   t_rev1.find(sha_a + "|" + tok_a_sha) == 0 &&
+                                   !fs::exists(r4_p15_repo / "model.fitq.vx_rev.vx_dl", ec) &&
+                                   p_off.ok,
+                               "R4 P1-5: failed tokenizer download preserves SHA_A model.fitq.vx_rev atomically so offline cache stays usable");
+                  }
+                  close_sock(srv3);
+                }
+
+                // Case 7 (R4 P1-6): File replaced while Pull C waits on RepoPullLock MUST force
+                // re-validation & download inside lock instead of stamping SHA_C onto Rev B bytes!
+                const fs::path r4_p16_cache = p0dir / "r4_p16_lockrace";
+                const fs::path r4_p16_repo = r4_p16_cache / "org__lockrace";
+                fs::create_directories(r4_p16_repo, ec);
+                const std::string sha_c = "cccccccccccccccccccccccccccccccccccccccc";
+                const std::string blob_c = "GGUF_REV_C_BYTES_ORIGINAL";
+                const std::string blob_b = "GGUF_REV_B_DIFFERENT_BYTES_REPLACED";
+                const std::string sha_c_blob = vx::core::sha256_hex(blob_c.data(), blob_c.size());
+                const std::string sha_b_blob = vx::core::sha256_hex(blob_b.data(), blob_b.size());
+                { std::ofstream(r4_p16_repo / "m-Q4_K_M.gguf", std::ios::binary) << blob_c; }
+                { std::ofstream(r4_p16_repo / "m-Q4_K_M.gguf.vx_rev", std::ios::binary) << sha_a << "|" << sha_c_blob << "\nref=main\n"; }
+
+                SockT srv4 = ::socket(AF_INET, SOCK_STREAM, 0);
+                if (srv4 != kInvalid) {
+                  sockaddr_in a4{};
+                  a4.sin_family = AF_INET;
+                  a4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                  a4.sin_port = 0;
+                  socklen_t a4len = sizeof(a4);
+                  if (::bind(srv4, reinterpret_cast<sockaddr*>(&a4), sizeof(a4)) == 0 &&
+                      ::getsockname(srv4, reinterpret_cast<sockaddr*>(&a4), &a4len) == 0 &&
+                      ::listen(srv4, 16) == 0) {
+                    const uint16_t port4 = ntohs(a4.sin_port);
+                    std::atomic<bool> stop4{false};
+                    std::atomic<bool> tree_served{false};
+                    std::atomic<int> resolve_hits{0};
+                    std::thread th4([&]() {
+                      while (!stop4.load(std::memory_order_acquire)) {
+                        fd_set rfds;
+                        FD_ZERO(&rfds);
+                        FD_SET(srv4, &rfds);
+                        timeval tv{0, 50000};
+                        if (::select(static_cast<int>(srv4) + 1, &rfds, nullptr, nullptr, &tv) <= 0) continue;
+                        SockT cs = ::accept(srv4, nullptr, nullptr);
+                        if (cs == kInvalid) continue;
+                        char rb[2048]{};
+                        const int rn = static_cast<int>(::recv(cs, rb, sizeof(rb) - 1, 0));
+                        std::string rs(rb, rn > 0 ? static_cast<size_t>(rn) : 0u);
+                        std::string body;
+                        std::string ctype = "application/json";
+                        if (rs.find("/revision/main") != std::string::npos) {
+                          body = "{\"sha\":\"" + sha_c + "\"}";
+                        } else if (rs.find("/tree/" + sha_c) != std::string::npos) {
+                          body = "[{\"type\":\"file\",\"path\":\"m-Q4_K_M.gguf\",\"size\":" + std::to_string(blob_c.size()) +
+                                 ",\"lfs\":{\"oid\":\"" + sha_c_blob + "\",\"size\":" + std::to_string(blob_c.size()) + "}}]";
+                          tree_served.store(true, std::memory_order_release);
+                        } else if (rs.find("/resolve/" + sha_c + "/m-Q4_K_M.gguf") != std::string::npos) {
+                          resolve_hits.fetch_add(1, std::memory_order_acq_rel);
+                          body = blob_c;
+                          ctype = "application/octet-stream";
+                        } else {
+                          body = "[]";
+                        }
+                        const std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: " + ctype + "\r\nContent-Length: " +
+                                                 std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+                        (void)::send(cs, resp.data(), static_cast<int>(resp.size()), 0);
+                        close_sock(cs);
+                      }
+                    });
+
+                    // Hold real OS-level `.vx_pull.lock` while Pull C runs pre-lock check and blocks on lock!
+                    const fs::path lk_path = r4_p16_repo / ".vx_pull.lock";
+#if defined(_WIN32)
+                    HANDLE lk_h = CreateFileW(lk_path.c_str(), GENERIC_READ | GENERIC_WRITE,
+                                              FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+                                              FILE_ATTRIBUTE_NORMAL, nullptr);
+                    OVERLAPPED lk_ov{};
+                    const bool lk_ok = (lk_h != INVALID_HANDLE_VALUE) &&
+                                       (LockFileEx(lk_h, LOCKFILE_EXCLUSIVE_LOCK, 0, MAXDWORD, MAXDWORD, &lk_ov) != 0);
+#else
+                    int lk_fd = ::open(lk_path.c_str(), O_CREAT | O_RDWR, 0644);
+                    const bool lk_ok = (lk_fd >= 0) && (::flock(lk_fd, LOCK_EX) == 0);
+#endif
+                    AXD_EXPECT(lk_ok, "R4 P1-6: test acquired OS RepoPullLock");
+                    axd::cli::PullOptions popts_p16;
+                    popts_p16.cache_dir = r4_p16_cache;
+                    popts_p16.api_base = "http://127.0.0.1:" + std::to_string(port4);
+                    popts_p16.quiet = true;
+                    axd::cli::PullResult p_c{};
+                    std::thread pull_c_th([&]() {
+                      p_c = axd::cli::pull_hf_model("hf:org/lockrace@main", popts_p16);
+                    });
+                    for (int w = 0; w < 200 && !tree_served.load(std::memory_order_acquire); ++w) {
+                      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    }
+                    // Give Pull C time to finish pre-lock SHA check on blob_c and block waiting on RepoPullLock
+                    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+                    // Simulate Pull B replacing the live file with Rev B bytes before releasing lock!
+                    { std::ofstream(r4_p16_repo / "m-Q4_K_M.gguf", std::ios::binary | std::ios::trunc) << blob_b; }
+                    { std::ofstream(r4_p16_repo / "m-Q4_K_M.gguf.vx_rev", std::ios::binary | std::ios::trunc)
+                          << sha_b << "|" << sha_b_blob << "\nref=main\n"; }
+#if defined(_WIN32)
+                    if (lk_h != INVALID_HANDLE_VALUE) {
+                      (void)UnlockFileEx(lk_h, 0, MAXDWORD, MAXDWORD, &lk_ov);
+                      CloseHandle(lk_h);
+                    }
+#else
+                    if (lk_fd >= 0) {
+                      (void)::flock(lk_fd, LOCK_UN);
+                      ::close(lk_fd);
+                    }
+#endif
+                    pull_c_th.join();
+                    stop4.store(true, std::memory_order_release);
+                    th4.join();
+
+                    std::string final_bytes, final_rev1;
+                    {
+                      std::ifstream bf(r4_p16_repo / "m-Q4_K_M.gguf", std::ios::binary);
+                      final_bytes.assign(std::istreambuf_iterator<char>(bf), std::istreambuf_iterator<char>());
+                    }
+                    { std::ifstream rf(r4_p16_repo / "m-Q4_K_M.gguf.vx_rev"); std::getline(rf, final_rev1); }
+                    AXD_EXPECT(p_c.ok &&
+                                   resolve_hits.load(std::memory_order_acquire) >= 1 &&
+                                   final_bytes == blob_c &&
+                                   final_rev1.find(sha_c + "|" + sha_c_blob) == 0,
+                               "R4 P1-6: concurrent lock-holder replacement forces in-lock re-validation & download instead of stamping SHA_C onto Rev B bytes");
+                  }
+                  close_sock(srv4);
+                }
+              }
+              close_sock(srv2);
             }
           }
+          if (srv != kInvalid) close_sock(srv);
         }
-        void commit_batch_paths(std::span<const axd::engine::BatchSlotCommit> cs) override {
-          for (const auto& c : cs) {
-            kv_len[static_cast<size_t>(c.slot_id)] += static_cast<int>(c.accepted_nodes.size());
+      }
+
+      // VXD P1-6 + AXD P1-9 + AXD P1-10 + R2 P1-6 + R2 P0-2/P1-1 WebUI
+      {
+        const auto anth_no_par = axd::server::JsonValue::parse(
+            R"({"model":"m","max_tokens":64,"tool_choice":{"type":"auto","disable_parallel_tool_use":true},"messages":[{"role":"user","content":"hi"}]})");
+        axd::server::CanonicalChatRequest creq_a;
+        std::string aerr;
+        AXD_EXPECT(axd::server::parse_anthropic_messages_request(anth_no_par, creq_a, aerr) && !creq_a.parallel_tool_calls,
+                   "VXD P1-6: Anthropic disable_parallel_tool_use=true sets parallel_tool_calls=false");
+
+        const auto resp_no_par = axd::server::JsonValue::parse(
+            R"({"model":"m","parallel_tool_calls":false,"input":"hi"})");
+        axd::server::CanonicalChatRequest creq_r;
+        std::string rerr;
+        AXD_EXPECT(axd::server::parse_openai_responses_request(resp_no_par, nullptr, creq_r, rerr) && !creq_r.parallel_tool_calls,
+                   "VXD P1-6: OpenAI Responses parallel_tool_calls=false propagates cleanly");
+
+        // AXD P1-9 + R2 P1-6: Truncated Responses SSE emits event: response.incomplete (even with non-empty tool_calls!)
+        {
+          axd::server::ResponsesSseFormatter fmt_inc("resp_inc1", "m", 100);
+          (void)fmt_inc.emit_text_delta("partial");
+          axd::server::CanonicalChatResult cr_inc;
+          cr_inc.content = "partial";
+          cr_inc.finish_reason = "length";
+          cr_inc.hit_max_tokens = true;
+          const std::string ev_inc = fmt_inc.emit_completed(cr_inc);
+          AXD_EXPECT(ev_inc.find("event: response.incomplete\n") != std::string::npos &&
+                         ev_inc.find("\"type\":\"response.incomplete\"") != std::string::npos &&
+                         ev_inc.find("\"status\":\"incomplete\"") != std::string::npos &&
+                         ev_inc.find("\"reason\":\"max_output_tokens\"") != std::string::npos,
+                     "AXD P1-9: ResponsesSseFormatter emits response.incomplete + incomplete_details on truncation");
+
+          // Hitting max_output_tokens AFTER emitting a tool call (`finish_reason == "tool_calls"` + `hit_max_tokens == true`)
+          axd::server::ResponsesSseFormatter fmt_tc_inc("resp_tc_inc", "m", 101);
+          (void)fmt_tc_inc.emit_tool_call(axd::server::ToolCall{"call_t1", "lookup", R"({"q":"x"})"});
+          (void)fmt_tc_inc.emit_text_delta("cut");
+          axd::server::CanonicalChatResult cr_tc_inc;
+          cr_tc_inc.content = "cut";
+          cr_tc_inc.tool_calls = {axd::server::ToolCall{"call_t1", "lookup", R"({"q":"x"})"}};
+          cr_tc_inc.finish_reason = "tool_calls";
+          cr_tc_inc.hit_max_tokens = true;
+          const std::string ev_tc_inc = fmt_tc_inc.emit_completed(cr_tc_inc);
+          AXD_EXPECT(ev_tc_inc.find("event: response.incomplete\n") != std::string::npos &&
+                         ev_tc_inc.find("\"status\":\"incomplete\"") != std::string::npos &&
+                         ev_tc_inc.find("\"reason\":\"max_output_tokens\"") != std::string::npos,
+                     "R2 P1-6: hit_max_tokens=true after tool call still emits response.incomplete");
+        }
+
+        // R2 P1-6: End-to-end streaming MuseOutputStreamParser -> dispatch_muse_chunk_inline -> ResponsesSseFormatter
+        // Verifies live token streaming emits Text A (index 0) -> Tool (index 1) -> Text B (index 2) inline!
+        {
+          axd::tok::VocabConfig vc;
+          vc.model = "gpt2";
+          vc.tokens = {
+              "<|start|>", "<|eom|>", "<|message|>",
+              "Hello ",
+              "<atem:function_calls><atem:invoke name=\"get_weather\">",
+              "<atem:parameter name=\"city\">Seoul</atem:parameter>",
+              "</atem:invoke></atem:function_calls>",
+              "AfterTool"
+          };
+          vc.types = {3, 3, 3, 1, 1, 1, 1, 1};
+          axd::tok::Tokenizer mtok(vc);
+          axd::server::ToolDef wtool;
+          wtool.name = "get_weather";
+          axd::server::MuseOutputStreamParser mp(
+              mtok, 0, 1, 2, axd::server::MuseInitialChannel::User, "", {wtool}, true,
+              axd::server::ToolChoiceMode::Auto, "", /*parallel_tool_calls=*/true);
+          axd::server::StopSequenceFilter sf({});
+          axd::server::CanonicalChatResult cres;
+          axd::server::ResponsesSseFormatter fmt_live("resp_live_il", "m", 205);
+          std::string sse_wire;
+          auto emit_p = [&](std::string_view c_d, std::string_view r_d) -> bool {
+            if (!r_d.empty()) { cres.reasoning.append(r_d); sse_wire += fmt_live.emit_reasoning_delta(r_d); }
+            if (!c_d.empty()) { cres.content.append(c_d); sse_wire += fmt_live.emit_text_delta(c_d); }
+            return true;
+          };
+          auto emit_t = [&](const axd::server::ToolCall& tc) -> bool {
+            sse_wire += fmt_live.emit_tool_call(tc);
+            return true;
+          };
+          for (int32_t tid : {3, 4, 5, 6, 7}) {
+            axd::server::MuseParsedChunk ch;
+            mp.push_token(tid, ch);
+            (void)axd::server::dispatch_muse_chunk_inline(ch, sf, true, cres, emit_p, emit_t, false);
+          }
+          axd::server::MuseParsedChunk tail;
+          mp.finish(tail);
+          (void)axd::server::dispatch_muse_chunk_inline(tail, sf, true, cres, emit_p, emit_t, true);
+          const std::string held = sf.flush();
+          if (!held.empty()) (void)emit_p(held, "");
+          sse_wire += fmt_live.close_open_items_for_completion(cres);
+          const std::string fin_json = fmt_live.build_final_response_json(cres);
+          sse_wire += fmt_live.emit_completed(cres, fin_json);
+
+          const auto fj = axd::server::JsonValue::parse(fin_json);
+          const auto* out_arr = fj.find("output");
+          const size_t pos_a = sse_wire.find("\"delta\":\"Hello \"");
+          const size_t pos_tc = sse_wire.find("\"type\":\"function_call\"");
+          const size_t pos_b = sse_wire.find("\"delta\":\"AfterTool\"");
+          AXD_EXPECT(pos_a != std::string::npos && pos_tc != std::string::npos && pos_b != std::string::npos &&
+                         pos_a < pos_tc && pos_tc < pos_b &&
+                         out_arr && out_arr->is_array() && out_arr->arr.size() == 3 &&
+                         out_arr->arr[0].find("type")->as_string() == "message" &&
+                         out_arr->arr[0].find("id")->as_string() == "msg_resp_live_il" &&
+                         out_arr->arr[1].find("type")->as_string() == "function_call" &&
+                         out_arr->arr[2].find("type")->as_string() == "message" &&
+                         out_arr->arr[2].find("id")->as_string() == "msg_resp_live_il_1" &&
+                         sse_wire.find("\"text\":\"Hello AfterTool\"") == std::string::npos,
+                     "R2 P1-6: live MuseOutputStreamParser->dispatch_muse_chunk_inline->ResponsesSseFormatter emits Text A -> Tool -> Text B inline");
+
+          // R3 P1-6 (Real derivation): parallel_tool_calls=false with ample max_output_tokens=2048 MUST derive
+          // hit_max_tokens=false and emit event: response.completed (NEVER response.incomplete / max_output_tokens)!
+          {
+            axd::server::MuseOutputStreamParser mp_single(
+                mtok, 0, 1, 2, axd::server::MuseInitialChannel::User, "", {wtool}, true,
+                axd::server::ToolChoiceMode::Auto, "", /*parallel_tool_calls=*/false);
+            axd::server::StopSequenceFilter sf_s({});
+            axd::server::CanonicalChatResult cres_s;
+            axd::server::ResponsesSseFormatter fmt_s("resp_single_tc", "m", 206);
+            std::string sse_s;
+            bool stopped_single = false;
+            bool stopped_cb = false;
+            int n_gen = 0;
+            auto ep_s = [&](std::string_view c_d, std::string_view r_d) -> bool {
+              if (!r_d.empty()) { cres_s.reasoning.append(r_d); sse_s += fmt_s.emit_reasoning_delta(r_d); }
+              if (!c_d.empty()) { cres_s.content.append(c_d); sse_s += fmt_s.emit_text_delta(c_d); }
+              return true;
+            };
+            auto et_s = [&](const axd::server::ToolCall& tc) -> bool {
+              sse_s += fmt_s.emit_tool_call(tc);
+              return true;
+            };
+            for (int32_t tid : {3, 4, 5, 6, 7}) {
+              ++n_gen;
+              axd::server::MuseParsedChunk ch;
+              mp_single.push_token(tid, ch);
+              if (!axd::server::dispatch_muse_chunk_inline(ch, sf_s, false, cres_s, ep_s, et_s, false, &stopped_single)) {
+                stopped_cb = true;
+                break;
+              }
+            }
+            axd::server::finalize_canonical_stop_reason(
+                cres_s, n_gen, /*max_new_tokens=*/2048, /*hit_stop_token=*/false, sf_s.hit_stop(),
+                stopped_single, stopped_cb);
+            sse_s += fmt_s.emit_completed(cres_s);
+            AXD_EXPECT(stopped_single && stopped_cb && !cres_s.hit_max_tokens &&
+                           cres_s.finish_reason == "tool_calls" &&
+                           sse_s.find("event: response.completed\n") != std::string::npos &&
+                           sse_s.find("event: response.incomplete\n") == std::string::npos,
+                       "R3 P1-6: normal single tool call under parallel_tool_calls=false emits response.completed (NOT max_output_tokens)");
+
+            // Contrast: hitting max_new_tokens=5 after tool call (no clean stop) MUST derive hit_max_tokens=true -> response.incomplete!
+            axd::server::CanonicalChatResult cres_lim;
+            cres_lim.tool_calls = {axd::server::ToolCall{"c1", "get_weather", R"({"city":"Seoul"})"}};
+            axd::server::finalize_canonical_stop_reason(
+                cres_lim, /*generated_tokens=*/5, /*max_new_tokens=*/5, /*hit_stop_token=*/false,
+                /*hit_stop_sequence=*/false, /*stopped_on_single_tool=*/false, /*stopped_by_callback=*/false);
+            axd::server::ResponsesSseFormatter fmt_lim("resp_lim_tc", "m", 207);
+            (void)fmt_lim.emit_tool_call(cres_lim.tool_calls[0]);
+            const std::string sse_lim = fmt_lim.emit_completed(cres_lim);
+            AXD_EXPECT(cres_lim.hit_max_tokens && cres_lim.finish_reason == "tool_calls" &&
+                           sse_lim.find("event: response.incomplete\n") != std::string::npos &&
+                           sse_lim.find("\"reason\":\"max_output_tokens\"") != std::string::npos,
+                       "R3 P1-6: genuine token-limit exhaustion after tool call derives hit_max_tokens=true -> response.incomplete");
           }
         }
-        void copy_logit_row(int, float*) override {}
-        axd::engine::RowLogprobsResult query_gpu_row_top_logprobs(int, int32_t, int) override { return {}; }
-        void query_gpu_tree_probs(int, float, float, const axd::engine::GpuLogitQuery&, axd::engine::GpuRowProbStats&, const uint64_t* const*, int) override {}
-        void query_gpu_tree_probs_offset(int, int, float, float, const axd::engine::GpuLogitQuery&, axd::engine::GpuRowProbStats&, const uint64_t* const*, int) override {}
-        void query_gpu_row_tok_probs(int, float, float, float, double, const int32_t*, int, float*, const uint64_t*, int) override {}
-        int32_t sample_gpu_residual_row(int, float, float, float, double, const axd::engine::GpuSparseSub&, double, const uint64_t*, int) override { return 1; }
-        void commit_tree_path(std::span<const int32_t>) override {}
-        void prefetch_layer0_dma() override {}
-        void configure_target_taps(std::span<const int32_t>, axd::engine::PrefillTapCallback, int) override {}
-        const uint16_t* tap_buffer_bf16() const override { return nullptr; }
-        int tap_concat_dim() const override { return 0; }
-        axd::engine::SharedHeadView shared_output_head() const override { return {}; }
-        void dequant_token_embedding(int32_t, float*, float) const override {}
 
-       private:
-        axd::model::DenseModelSpec spec_{};
-        axd::plan::SplitPlan plan_{};
-        axd::engine::EngineStats stats_{};
-      };
-
-      auto mock_ptr = std::make_unique<FaultInjectingTp2Backend>();
-      auto* mock = mock_ptr.get();
-      axd::engine::HybridDenseEngine mock_eng(std::move(mock_ptr));
-      axd::spec::ContinuousBatchScheduler sched(mock_eng, nullptr, nullptr, /*prefill_chunk_size=*/64);
-
-      // Scenario A: A decoding in Slot 0 + B prefill in Slot 1 throws KvInvalidatedError + Q queued in pending_jobs_
-      mock->fail_prefill_slot1_once = true;
-      std::shared_ptr<axd::spec::BatchJobHandle> hB, hQ;
-      int a_toks_seen = 0;
-      axd::spec::BatchRequest reqA;
-      reqA.prompt_tokens = {1, 2, 3, 4};
-      reqA.max_new_tokens = 20;
-      reqA.cfg.window_size = 1;
-      reqA.cfg.temperature = 0.0f;
-      reqA.on_token = [&](int32_t, const axd::spec::TokenLogprobInfo*) -> bool {
-        if (++a_toks_seen == 1) {
-          axd::spec::BatchRequest reqB;
-          reqB.prompt_tokens = {10, 11, 12, 13};
-          reqB.max_new_tokens = 4;
-          reqB.cfg.window_size = 1;
-          reqB.cfg.temperature = 0.0f;
-          axd::spec::BatchRequest reqQ;
-          reqQ.prompt_tokens = {20, 21, 22, 23};
-          reqQ.max_new_tokens = 3;
-          reqQ.cfg.window_size = 1;
-          reqQ.cfg.temperature = 0.0f;
-          hB = sched.submit(std::move(reqB));
-          hQ = sched.submit(std::move(reqQ));
+        // R3 P0-3: Secondary exception inside fatal worker cleanup MUST NOT escape to std::terminate(),
+        // MUST still complete handles, and stop()/concurrent join MUST reclaim worker thread cleanly!
+        {
+          std::mutex join_mu;
+          std::atomic<bool> stop_flag{false};
+          std::atomic<bool> handle_completed{false};
+          std::string handle_err;
+          std::thread worker([&]() {
+            std::string fatal_msg;
+            try {
+              throw std::runtime_error("primary CUDA illegal memory access");
+            } catch (const std::exception& e) {
+              fatal_msg = e.what();
+            }
+            if (!fatal_msg.empty()) {
+              stop_flag.store(true, std::memory_order_release);
+              // Secondary exception thrown during GPU slot/DFlash stream sync cleanup!
+              axd::spec::isolate_cleanup_step([&]() {
+                throw std::runtime_error("secondary CUDA sync_stream failure during fatal cleanup");
+              });
+              axd::spec::isolate_cleanup_step([&]() {
+                handle_err = fatal_msg;
+                handle_completed.store(true, std::memory_order_release);
+              });
+            }
+          });
+          while (!stop_flag.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+          }
+          // Concurrent stop/reclaim even though stop_flag is already true (previously skipped join -> std::terminate!)
+          std::thread j1([&]() { axd::spec::reclaim_worker_thread_once(join_mu, worker); });
+          std::thread j2([&]() { axd::spec::reclaim_worker_thread_once(join_mu, worker); });
+          j1.join();
+          j2.join();
+          AXD_EXPECT(!worker.joinable() && handle_completed.load() &&
+                         handle_err.find("primary CUDA") != std::string::npos,
+                     "R3 P0-3: secondary cleanup exception isolated, handle completed, and worker reclaimed without std::terminate()");
         }
-        return true;
-      };
-      auto hA = sched.submit(std::move(reqA));
-      const auto resA = hA->wait();
-      const auto resB = hB->wait();
-      const auto resQ = hQ->wait();
-      AXD_EXPECT(!resB.error.empty() && !resA.error.empty() && resA.spec.tokens.size() < 20 &&
-                     !mock->decoded_with_zero_kv && resQ.error.empty() && resQ.spec.tokens.size() == 3,
-                 "KvInvalidatedError on B prefill fails active decoding A cleanly (no pos=0 decode) while queued Q succeeds");
 
-      // Scenario B: A2 decoding in Slot 1 + Embedding E on idle Slot 0 throws KvInvalidatedError + queued Q2 succeeds
-      mock->fail_embedding_once = true;
-      std::shared_ptr<axd::spec::EmbeddingJobHandle> hE;
-      std::shared_ptr<axd::spec::BatchJobHandle> hQ2;
-      int a2_toks_seen = 0;
-      axd::spec::BatchRequest reqD;
-      reqD.prompt_tokens = {3, 4, 5};
-      reqD.max_new_tokens = 1;  // Finishes immediately on Slot 0 so Slot 0 becomes Idle while A2 decodes on Slot 1!
-      reqD.cfg.window_size = 1;
-      reqD.cfg.temperature = 0.0f;
-      axd::spec::BatchRequest reqA2;
-      reqA2.prompt_tokens = {6, 7, 8, 9};
-      reqA2.max_new_tokens = 20;
-      reqA2.cfg.window_size = 1;
-      reqA2.cfg.temperature = 0.0f;
-      reqA2.on_token = [&](int32_t, const axd::spec::TokenLogprobInfo*) -> bool {
-        if (++a2_toks_seen == 1) {
-          axd::spec::EmbeddingRequest er;
-          er.tokens = {1, 2, 3};
-          hE = sched.submit_embedding(std::move(er));
-          axd::spec::BatchRequest reqQ2;
-          reqQ2.prompt_tokens = {15, 16, 17};
-          reqQ2.max_new_tokens = 3;
-          reqQ2.cfg.window_size = 1;
-          reqQ2.cfg.temperature = 0.0f;
-          hQ2 = sched.submit(std::move(reqQ2));
-        }
-        return true;
-      };
-      std::vector<axd::spec::BatchRequest> batch2;
-      batch2.push_back(std::move(reqD));
-      batch2.push_back(std::move(reqA2));
-      auto hs2 = sched.submit_batch(std::move(batch2));
-      const auto resD = hs2[0]->wait();
-      const auto resA2 = hs2[1]->wait();
-      const auto resE = hE->wait();
-      const auto resQ2 = hQ2->wait();
-      AXD_EXPECT(resD.error.empty() && !resE.error.empty() && !resA2.error.empty() &&
-                     resA2.spec.tokens.size() < 20 && !mock->decoded_with_zero_kv &&
-                     resQ2.error.empty() && resQ2.spec.tokens.size() == 3,
-                 "KvInvalidatedError on embedding fails active decoding A2 on slot 1 cleanly while queued Q2 succeeds");
-      sched.stop();
+        // P1-10 + R3 P0-1/P0-2/P1-5 + BX P1-2/P0-5: Dense WebUI includes Web Lock serialization, tombstones, safe max_tokens, non-destructive Regen
+        const std::string& html = axd::server::webui_playground_html();
+        AXD_EXPECT(html.find("loadedModels") != std::string::npos &&
+                       html.find("needsLoad") != std::string::npos &&
+                       html.find("cx_chat_migrated_v2") != std::string::npos &&
+                       html.find("withStorageLock") != std::string::npos &&
+                       html.find("navigator.locks") != std::string::npos &&
+                       html.find("deletedMsgIds") != std::string::npos &&
+                       html.find("parentUserMsgId") != std::string::npos &&
+                       html.find("sameChatContent") != std::string::npos &&
+                       html.find("Number.isFinite(d.default_max_tokens) && d.default_max_tokens > 0") != std::string::npos &&
+                       html.find("parsedMaxTok >= 1") != std::string::npos &&
+                       html.find("replaceMsgId") != std::string::npos &&
+                       html.find("sawDone && sawFinishReason") != std::string::npos &&
+                       html.find("hasFinalOutput") != std::string::npos &&
+                       html.find("buildEffectiveChat") != std::string::npos &&
+                       html.find("sendingPending") != std::string::npos &&
+                       html.find("activeSendToken") != std::string::npos &&
+                       html.find("baseDiskRev") != std::string::npos &&
+                       html.find("chatDrafts") != std::string::npos &&
+                       html.find("storageWarnBanner") != std::string::npos &&
+                       html.find("recoveredDraftBanner") != std::string::npos &&
+                       html.find("recoveredDrafts") != std::string::npos &&
+                       html.find("_saveFailed") != std::string::npos &&
+                       html.find("draftEpoch") != std::string::npos &&
+                       html.find("showEditConflictBanner") != std::string::npos &&
+                       html.find("edit_conflict") != std::string::npos &&
+                       html.find("pinnedChatId") != std::string::npos &&
+                       html.find("cm.text.length > ex.text.length") == std::string::npos &&
+                       html.find("chosenModel !== \"default\"") == std::string::npos &&
+                       html.find("zh: {") != std::string::npos &&
+                       html.find("detectDefaultLang") != std::string::npos &&
+                       html.find("indexedDB") == std::string::npos,
+                   "R3/R4/R5 + BX + Wave3 WebUI: Dense WebUI includes EN/KO/ZH-CN i18n, Web Lock serialization, tombstones, final-output Regen guard, _dirty merge, send guard, draftEpoch, foreign-edit block, quota fallback, and zero IDB CRDT bloat");
+      }
+
+      fs::remove_all(p0dir, ec);
     }
   }
-#endif
 
-  std::printf(" [PASS] v0.8.0 TP=2 Topology/Collective Policy, Planner Ledger, SWA Ring Safety, TopK-LSE & Batch Cohorts\n");
+  std::printf(" [PASS] v0.4.0 Dense Usability Suite + Codex R1-R12 Hardening\n");
+}
+
+void test_engram_adapter_vxeg_and_tree_gather() {
+  namespace fs = std::filesystem;
+  axd::model::DenseModelSpec spec;
+  spec.n_layer = 12;
+  spec.n_embd = 16;
+
+  axd::model::EngramAdapter src;
+  src.hidden_size = 16;
+  src.table_size = 97;
+  src.per_hash_dim = 4;
+  src.num_hashes = 4;
+  src.alpha = 0.25f;
+  src.ngram_orders = {2, 3};
+  src.prev_ngram_orders = {3};
+  src.inject_layers = {3, 7};
+  src.num_groups = 3;
+  src.num_tables = 12;
+  src.concat_dim = 48;
+  src.occ_row_bytes = (src.table_size + 7) / 8;
+  src.max_history_need = 3;
+  src.occ_bits.assign(static_cast<size_t>(src.num_tables) * static_cast<size_t>(src.occ_row_bytes), 0u);
+  src.tables_fp16.assign(static_cast<size_t>(src.num_tables) * static_cast<size_t>(src.table_size) *
+                             static_cast<size_t>(src.per_hash_dim),
+                         0u);
+
+  const uint16_t kF16Vals[4] = {0x3C00u, 0x3800u, 0xBC00u, 0x4000u};
+  for (size_t i = 0; i < src.tables_fp16.size(); ++i) {
+    src.tables_fp16[i] = kF16Vals[(i * 7u + 3u) & 3u];
+  }
+
+  for (int l : src.inject_layers) {
+    axd::model::EngramLayerWeights lw;
+    lw.layer = l;
+    lw.w_proj_fp16.assign(static_cast<size_t>(src.hidden_size) * static_cast<size_t>(src.concat_dim),
+                          (l == 3) ? uint16_t{0x3800u} : uint16_t{0x3C00u});
+    lw.w_m_f32.assign(static_cast<size_t>(src.concat_dim), 0.1f * static_cast<float>(l));
+    lw.w_u_f32.assign(static_cast<size_t>(src.hidden_size), -0.05f * static_cast<float>(l));
+    src.layers.push_back(std::move(lw));
+  }
+
+  // 1) Bit-exact hash_ngram parity against Python compute_engram_hashes_np
+  const int32_t rev2[2] = {42, 17};
+  const int32_t expected_h0 = static_cast<int32_t>((42LL * 1000003LL + 17LL * 1000100LL + 20000LL) % 97LL);
+  const int32_t expected_h3 = static_cast<int32_t>((42LL * 1000003LL + 17LL * 1000100LL + 20000LL + 3LL * 97LL) % 97LL);
+  AXD_EXPECT(src.hash_ngram(rev2, 2, 0, false) == expected_h0, "Engram hash_ngram matches Python int64 formula (h=0)");
+  AXD_EXPECT(src.hash_ngram(rev2, 2, 3, false) == expected_h3, "Engram hash_ngram matches Python int64 formula (h=3)");
+
+  const int32_t rev3[3] = {99, 42, 17};
+  const int32_t expected_prev =
+      static_cast<int32_t>((99LL * 1000003LL + 42LL * 1000100LL + 17LL * 1000197LL + 1000000LL + 30000LL + 194LL) % 97LL);
+  AXD_EXPECT(src.hash_ngram(rev3, 3, 2, true) == expected_prev, "Engram prev hash_ngram matches Python int64 formula");
+
+  // 2) Zero-occupancy OOD transparency
+  {
+    const std::vector<int32_t> hist = {10, 17};
+    const int32_t toks[2] = {42, 99};
+    std::vector<float> c(2u * static_cast<size_t>(src.concat_dim), 7.5f);
+    uint8_t act[2] = {1u, 1u};
+    const int n_act = src.gather_linear(hist, toks, 2, c.data(), act);
+    AXD_EXPECT(n_act == 0 && act[0] == 0u && act[1] == 0u, "Engram empty occupancy yields 0 active tokens");
+    bool all_zero = true;
+    for (float v : c) if (v != 0.0f) all_zero = false;
+    AXD_EXPECT(all_zero, "Engram inactive tokens zero output buffer");
+  }
+
+  auto mark_bucket = [&](int table_idx, int32_t bucket) {
+    src.occ_bits[static_cast<size_t>(table_idx) * static_cast<size_t>(src.occ_row_bytes) +
+                 static_cast<size_t>(bucket >> 3)] |= static_cast<uint8_t>(1u << (bucket & 7));
+  };
+  auto mark_group = [&](int g, const int32_t* rev, int n, bool is_prev) {
+    for (int h = 0; h < src.num_hashes; ++h) {
+      mark_bucket(g * src.num_hashes + h, src.hash_ngram(rev, n, h, is_prev));
+    }
+  };
+
+  // 3) Joint occupancy AND check: 3 of 4 hashes must stay inactive; 4 of 4 activates
+  for (int h = 0; h < 3; ++h) mark_bucket(h, src.hash_ngram(rev2, 2, h, false));
+  {
+    const std::vector<int32_t> hist = {10, 17};
+    const int32_t tok = 42;
+    std::vector<float> c(static_cast<size_t>(src.concat_dim), 0.0f);
+    uint8_t act = 1u;
+    AXD_EXPECT(src.gather_linear(hist, &tok, 1, c.data(), &act) == 0 && act == 0u,
+               "Engram joint occupancy requires ALL k=4 hash buckets occupied");
+  }
+  mark_bucket(3, src.hash_ngram(rev2, 2, 3, false));
+  mark_group(2, rev3, 3, true);
+
+  // 4) VXEG0001 binary write + load roundtrip
+  const fs::path tmp_vxeg = fs::temp_directory_path() / "vxd_test_engram_roundtrip.vxeg";
+  axd::model::write_engram_vxeg(tmp_vxeg, src);
+  auto loaded = axd::model::load_engram_vxeg(tmp_vxeg, spec);
+  std::error_code ec;
+  fs::remove(tmp_vxeg, ec);
+
+  AXD_EXPECT(loaded != nullptr, "load_engram_vxeg succeeds");
+  AXD_EXPECT(loaded->hidden_size == src.hidden_size && loaded->table_size == src.table_size &&
+                 loaded->per_hash_dim == src.per_hash_dim && loaded->concat_dim == src.concat_dim &&
+                 std::fabs(loaded->alpha - src.alpha) < 1e-6f,
+             "VXEG0001 header fields roundtrip cleanly");
+  AXD_EXPECT(loaded->occ_bits == src.occ_bits && loaded->tables_fp16 == src.tables_fp16,
+             "VXEG0001 occupancy bitsets and FP16 tables roundtrip bit-for-bit");
+  AXD_EXPECT(loaded->find_layer(3) != nullptr && loaded->find_layer(7) != nullptr && loaded->find_layer(5) == nullptr,
+             "EngramAdapter::find_layer returns exact injected layers");
+  AXD_EXPECT(loaded->find_layer(3)->w_proj_fp16 == src.layers[0].w_proj_fp16 &&
+                 loaded->find_layer(7)->w_u_f32 == src.layers[1].w_u_f32,
+             "VXEG0001 per-layer weights roundtrip bit-for-bit");
+  AXD_EXPECT(loaded->occupancy_fill_rate() > 0.0 && loaded->occupancy_fill_rate() < 0.05,
+             "EngramAdapter occupancy_fill_rate reports sane fraction");
+  AXD_EXPECT(loaded->estimate_vram_bytes(512) > 0, "EngramAdapter::estimate_vram_bytes positive");
+
+  // 5) Speculative tree gather_tree vs gather_linear bit-exactness
+  const std::vector<int32_t> hist = {5, 17, 42};
+  const int32_t tree_toks[5] = {99, 123, 17, 42, 77};
+  const int32_t tree_par[5] = {-1, 0, 0, 2, 1};
+  std::vector<float> tree_c(5u * static_cast<size_t>(loaded->concat_dim), 0.0f);
+  uint8_t tree_act[5] = {};
+  const int tree_n_act = loaded->gather_tree(hist, tree_toks, tree_par, 5, tree_c.data(), tree_act);
+  AXD_EXPECT(tree_n_act == 3 && tree_act[0] == 0u && tree_act[1] == 1u && tree_act[2] == 1u &&
+                 tree_act[3] == 1u && tree_act[4] == 0u,
+             "Engram gather_tree activates exact branching suffix + prev n-gram nodes");
+
+  const std::vector<std::vector<int32_t>> paths = {
+      {5, 17, 42, 99},
+      {5, 17, 42, 99, 123},
+      {5, 17, 42, 99, 17},
+      {5, 17, 42, 99, 17, 42},
+      {5, 17, 42, 99, 123, 77},
+  };
+  for (int m = 0; m < 5; ++m) {
+    const auto& p = paths[static_cast<size_t>(m)];
+    std::vector<int32_t> h_sub(p.begin(), p.end() - 1);
+    const int32_t last_t = p.back();
+    std::vector<float> ref_c(static_cast<size_t>(loaded->concat_dim), 0.0f);
+    uint8_t ref_act = 0u;
+    (void)loaded->gather_linear(h_sub, &last_t, 1, ref_c.data(), &ref_act);
+    AXD_EXPECT(ref_act == tree_act[m], "gather_tree active flag matches gather_linear");
+    bool row_eq = true;
+    for (int k = 0; k < loaded->concat_dim; ++k) {
+      if (ref_c[static_cast<size_t>(k)] != tree_c[static_cast<size_t>(m) * static_cast<size_t>(loaded->concat_dim) +
+                                                  static_cast<size_t>(k)]) {
+        row_eq = false;
+        break;
+      }
+    }
+    AXD_EXPECT(row_eq, "gather_tree FP32 gathered row matches gather_linear bit-for-bit");
+  }
+
+  // 6) Verify hash_mode == 1 (Independent SplitMix64 k=4 Bloom-Fixed) head independence & roundtrip
+  {
+    axd::model::EngramAdapter indep = src;
+    indep.hash_mode = 1u;
+    const int32_t b0 = indep.hash_ngram(rev2, 2, 0, false);
+    const int32_t b1 = indep.hash_ngram(rev2, 2, 1, false);
+    const int32_t b2 = indep.hash_ngram(rev2, 2, 2, false);
+    const int32_t b3 = indep.hash_ngram(rev2, 2, 3, false);
+    AXD_EXPECT(b0 >= 0 && b0 < indep.table_size && b1 >= 0 && b1 < indep.table_size &&
+                   b2 >= 0 && b2 < indep.table_size && b3 >= 0 && b3 < indep.table_size,
+               "hash_mode=1 SplitMix64 produces valid bucket indices");
+    AXD_EXPECT(!((b1 == (b0 + 97) % indep.table_size) && (b2 == (b0 + 194) % indep.table_size)),
+               "hash_mode=1 heads are independent (not Eq.2 constant shifts)");
+    axd::model::write_engram_vxeg(tmp_vxeg, indep);
+    auto indep_loaded = axd::model::load_engram_vxeg(tmp_vxeg, spec);
+    fs::remove(tmp_vxeg, ec);
+    AXD_EXPECT(indep_loaded->hash_mode == 1u && indep_loaded->hash_ngram(rev2, 2, 2, false) == b2,
+               "VXEG0001 preserves hash_mode=1 across write/load");
+  }
+
+  // 7) Verify hidden_size mismatch rejection
+  bool caught_mismatch = false;
+  try {
+    axd::model::DenseModelSpec bad_spec = spec;
+    bad_spec.n_embd = 32;
+    axd::model::write_engram_vxeg(tmp_vxeg, src);
+    (void)axd::model::load_engram_vxeg(tmp_vxeg, bad_spec);
+  } catch (const std::exception&) {
+    caught_mismatch = true;
+  }
+  fs::remove(tmp_vxeg, ec);
+  AXD_EXPECT(caught_mismatch, "load_engram_vxeg rejects hidden_size != model n_embd");
+
+  std::printf(" [PASS] Post-Hoc Engram Adapter (VXEG0001 roundtrip, int64 hash parity, joint occupancy & DFlash tree gather)\n");
+}
+
+void test_issue9_tools_spec_policy_and_diagnostics() {
+  axd::server::ToolDef weather_tool;
+  weather_tool.name = "get_weather";
+  weather_tool.description = "Get weather for a city";
+  weather_tool.parameters = axd::server::JsonValue::parse(
+      R"({"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"}},"required":["city"],"additionalProperties":false})");
+
+  axd::server::ToolDef time_tool;
+  time_tool.name = "get_time";
+  time_tool.description = "Get current time";
+  time_tool.parameters = axd::server::JsonValue::parse(
+      R"({"type":"object","properties":{"tz":{"type":"string"}},"required":["tz"],"additionalProperties":false})");
+
+  axd::server::ChatMessage user_msg;
+  user_msg.role = "user";
+  user_msg.content = "What is 1+1? Answer in one sentence.";
+  const std::vector<axd::server::ChatMessage> msgs = {user_msg};
+  const std::vector<axd::server::ToolDef> tools = {weather_tool, time_tool};
+
+  // 1) Issue #9 core repro: Muse + tools[] + tool_choice="auto" (thinking + user phases)
+  //    MUST keep grammar_schema empty, full spec_window=16, relax_r intact, and greedy full-logits OFF!
+  {
+    bool tools_active = false, forced_tool = false, enable_thinking = false;
+    bool constrained_tool_grammar = false, greedy_needs_full_logits = true;
+    std::string grammar_schema;
+    int spec_window = 0;
+    float relax_r = -1.0f, relax_r_prose = -1.0f;
+    axd::server::resolve_dense_chat_spec_policy(
+        /*is_muse=*/true, msgs, tools, axd::server::ToolChoiceMode::Auto, "", "",
+        /*explicit_thinking=*/false, /*requested_enable_thinking=*/false, "auto",
+        /*temperature=*/0.0f, /*default_spec_window=*/16, /*default_relax_r=*/0.30f, /*default_relax_r_prose=*/0.10f,
+        tools_active, forced_tool, enable_thinking, grammar_schema, constrained_tool_grammar,
+        spec_window, relax_r, relax_r_prose, greedy_needs_full_logits);
+    AXD_EXPECT(tools_active && !forced_tool && enable_thinking,
+               "Issue #9: Muse tools[] + tool_choice=auto keeps tools_active and thinking enabled");
+    AXD_EXPECT(grammar_schema.empty() && !constrained_tool_grammar && !greedy_needs_full_logits,
+               "Issue #9: Muse tools[] + tool_choice=auto compiles NO upfront blocking tool grammar and needs NO greedy full-vocab logits D2H");
+    AXD_EXPECT(spec_window == 16 && std::fabs(relax_r - 0.30f) < 1e-6f && std::fabs(relax_r_prose - 0.10f) < 1e-6f,
+               "Issue #9: Muse tools[] + tool_choice=auto preserves full DFlash-2 spec_window=16 and relax_r at T=0");
+  }
+
+  // 2) Non-Muse + tools[] + tool_choice="auto" at T=0.7 -> no upfront grammar, full spec_window, relax_r=0 (stochastic)
+  {
+    bool tools_active = false, forced_tool = false, enable_thinking = false;
+    bool constrained_tool_grammar = false, greedy_needs_full_logits = true;
+    std::string grammar_schema;
+    int spec_window = 0;
+    float relax_r = -1.0f, relax_r_prose = -1.0f;
+    axd::server::resolve_dense_chat_spec_policy(
+        /*is_muse=*/false, msgs, tools, axd::server::ToolChoiceMode::Auto, "", "",
+        /*explicit_thinking=*/false, /*requested_enable_thinking=*/false, "",
+        /*temperature=*/0.7f, /*default_spec_window=*/16, /*default_relax_r=*/0.30f, /*default_relax_r_prose=*/0.10f,
+        tools_active, forced_tool, enable_thinking, grammar_schema, constrained_tool_grammar,
+        spec_window, relax_r, relax_r_prose, greedy_needs_full_logits);
+    AXD_EXPECT(tools_active && !forced_tool && grammar_schema.empty() && !constrained_tool_grammar &&
+                   spec_window == 16 && relax_r == 0.0f && relax_r_prose == 0.0f,
+               "Issue #9: Non-Muse tools[] + tool_choice=auto at T=0.7 keeps full spec_window=16 and relax_r=0");
+  }
+
+  // 3) tool_choice="none" -> tools_active=false, full spec_window & relax_r preserved; response_format still honored
+  {
+    bool tools_active = true, forced_tool = true, enable_thinking = true;
+    bool constrained_tool_grammar = true, greedy_needs_full_logits = true;
+    std::string grammar_schema;
+    int spec_window = 0;
+    float relax_r = -1.0f, relax_r_prose = -1.0f;
+    axd::server::resolve_dense_chat_spec_policy(
+        /*is_muse=*/true, msgs, tools, axd::server::ToolChoiceMode::None, "", "",
+        /*explicit_thinking=*/false, /*requested_enable_thinking=*/false, "auto",
+        /*temperature=*/0.0f, /*default_spec_window=*/16, /*default_relax_r=*/0.25f, /*default_relax_r_prose=*/0.10f,
+        tools_active, forced_tool, enable_thinking, grammar_schema, constrained_tool_grammar,
+        spec_window, relax_r, relax_r_prose, greedy_needs_full_logits);
+    AXD_EXPECT(!tools_active && !forced_tool && grammar_schema.empty() && !constrained_tool_grammar &&
+                   spec_window == 16 && std::fabs(relax_r - 0.25f) < 1e-6f && !greedy_needs_full_logits,
+               "Issue #9: tool_choice=none disables tools and keeps full DFlash-2 spec_window=16 + relax_r");
+
+    const std::string rf_schema = R"({"type":"object","properties":{"ans":{"type":"integer"}},"required":["ans"]})";
+    axd::server::resolve_dense_chat_spec_policy(
+        /*is_muse=*/true, msgs, tools, axd::server::ToolChoiceMode::None, "", rf_schema,
+        /*explicit_thinking=*/false, /*requested_enable_thinking=*/false, "auto",
+        /*temperature=*/0.0f, /*default_spec_window=*/16, /*default_relax_r=*/0.25f, /*default_relax_r_prose=*/0.10f,
+        tools_active, forced_tool, enable_thinking, grammar_schema, constrained_tool_grammar,
+        spec_window, relax_r, relax_r_prose, greedy_needs_full_logits);
+    AXD_EXPECT(!tools_active && !enable_thinking && grammar_schema == rf_schema && !constrained_tool_grammar &&
+                   spec_window == 16 && relax_r == 0.0f && relax_r_prose == 0.0f && greedy_needs_full_logits,
+               "Issue #9: tool_choice=none + response_format compiles schema with relax_r=0 and grammar-guided spec_window=16");
+  }
+
+  // 4) Forced tool_choice:
+  //    (a) Muse + Named + reasoning_effort="none" (canonical path!) -> enable_thinking=false, constrained grammar compiled,
+  //        relax_r=0, spec_window=16 (grammar-guided DFlash-2!).
+  //    (b) Muse + Named + reasoning_effort="auto" -> enable_thinking=true, unconstrained thinking with full DFlash-2!
+  //    (c) Non-Muse + Required -> enable_thinking=false, constrained union schema compiled, relax_r=0, spec_window=16.
+  {
+    bool tools_active = false, forced_tool = false, enable_thinking = true;
+    bool constrained_tool_grammar = false, greedy_needs_full_logits = false;
+    std::string grammar_schema;
+    int spec_window = 0;
+    float relax_r = -1.0f, relax_r_prose = -1.0f;
+    axd::server::resolve_dense_chat_spec_policy(
+        /*is_muse=*/true, msgs, tools, axd::server::ToolChoiceMode::Named, "get_weather", "",
+        /*explicit_thinking=*/false, /*requested_enable_thinking=*/false, "none",
+        /*temperature=*/0.0f, /*default_spec_window=*/16, /*default_relax_r=*/0.30f, /*default_relax_r_prose=*/0.10f,
+        tools_active, forced_tool, enable_thinking, grammar_schema, constrained_tool_grammar,
+        spec_window, relax_r, relax_r_prose, greedy_needs_full_logits);
+    AXD_EXPECT(tools_active && forced_tool && !enable_thinking && constrained_tool_grammar &&
+                   !grammar_schema.empty() && spec_window == 16 && relax_r == 0.0f &&
+                   relax_r_prose == 0.0f && greedy_needs_full_logits,
+               "Issue #9: Muse Named + reasoning_effort=none compiles constrained tool grammar with relax_r=0 & spec_window=16");
+
+    axd::server::resolve_dense_chat_spec_policy(
+        /*is_muse=*/true, msgs, tools, axd::server::ToolChoiceMode::Named, "get_weather", "",
+        /*explicit_thinking=*/false, /*requested_enable_thinking=*/false, "auto",
+        /*temperature=*/0.0f, /*default_spec_window=*/16, /*default_relax_r=*/0.30f, /*default_relax_r_prose=*/0.10f,
+        tools_active, forced_tool, enable_thinking, grammar_schema, constrained_tool_grammar,
+        spec_window, relax_r, relax_r_prose, greedy_needs_full_logits);
+    AXD_EXPECT(tools_active && forced_tool && enable_thinking && !constrained_tool_grammar &&
+                   grammar_schema.empty() && spec_window == 16 && std::fabs(relax_r - 0.30f) < 1e-6f &&
+                   !greedy_needs_full_logits,
+               "Issue #9: Muse Named + thinking keeps thinking phase unconstrained with full DFlash-2");
+
+    axd::server::resolve_dense_chat_spec_policy(
+        /*is_muse=*/false, msgs, tools, axd::server::ToolChoiceMode::Required, "", "",
+        /*explicit_thinking=*/true, /*requested_enable_thinking=*/true, "",
+        /*temperature=*/0.0f, /*default_spec_window=*/16, /*default_relax_r=*/0.30f, /*default_relax_r_prose=*/0.10f,
+        tools_active, forced_tool, enable_thinking, grammar_schema, constrained_tool_grammar,
+        spec_window, relax_r, relax_r_prose, greedy_needs_full_logits);
+    AXD_EXPECT(tools_active && forced_tool && !enable_thinking && constrained_tool_grammar &&
+                   !grammar_schema.empty() && spec_window == 16 && relax_r == 0.0f && greedy_needs_full_logits,
+               "Issue #9: Non-Muse Required compiles union tool grammar with relax_r=0 & grammar-guided spec_window=16");
+  }
+
+  // 5) Tool `strict` field validation (accepts bool/null/absent; rejects non-boolean)
+  {
+    std::string serr;
+    const auto fn_strict_true = axd::server::JsonValue::parse(R"({"name":"get_weather","strict":true})");
+    const auto fn_strict_false = axd::server::JsonValue::parse(R"({"name":"get_weather","strict":false})");
+    const auto fn_strict_null = axd::server::JsonValue::parse(R"({"name":"get_weather","strict":null})");
+    const auto fn_strict_absent = axd::server::JsonValue::parse(R"({"name":"get_weather"})");
+    const auto fn_strict_bad = axd::server::JsonValue::parse(R"({"name":"get_weather","strict":"yes"})");
+    AXD_EXPECT(axd::server::validate_openai_tool_strict_field(fn_strict_true, serr) &&
+                   axd::server::validate_openai_tool_strict_field(fn_strict_false, serr) &&
+                   axd::server::validate_openai_tool_strict_field(fn_strict_null, serr) &&
+                   axd::server::validate_openai_tool_strict_field(fn_strict_absent, serr),
+               "Issue #9: validate_openai_tool_strict_field accepts bool, null, and absent");
+    AXD_EXPECT(!axd::server::validate_openai_tool_strict_field(fn_strict_bad, serr) && !serr.empty(),
+               "Issue #9: validate_openai_tool_strict_field rejects non-boolean strict value");
+  }
+
+  // 6) Multi-token speculative batch transition (BodySelf -> BodyTool -> second BodyTool) + BodyTool schema enforcement
+  {
+    axd::tok::VocabConfig vc;
+    vc.model = "gpt2";
+    vc.tokens = {
+        "<|eot|>", "<|start|>", "<|eom|>", "<|message|>",
+        "assistant", " to=self", " to=get_weather", " to=get_time",
+        "Checking weather...",
+        "<atem:function_calls>", "<atem:invoke name=\"get_weather\">",
+        "<atem:parameter name=\"city\">Seoul</atem:parameter>", "</atem:invoke>", "</atem:function_calls>",
+        "<atem:invoke name=\"get_time\">", "<atem:parameter name=\"tz\">UTC</atem:parameter>",
+        "{", "\"city\"", ":", "\"Seoul\"", ",", "\"days\"", "3", "}", "\"bad\""
+    };
+    vc.types.assign(vc.tokens.size(), 1);
+    vc.types[0] = 3; vc.types[1] = 3; vc.types[2] = 3; vc.types[3] = 3;
+    vc.bos_id = -1;
+    vc.eos_id = 0;
+    vc.add_bos = false;
+    axd::tok::Tokenizer tok(vc);
+
+    // Simulate one multi-token DFlash-2 accepted round crossing Header -> BodySelf -> BodyTool #1 -> BodyTool #2
+    // under parallel_tool_calls=false: callback MUST halt immediately at tool #1 completion!
+    axd::server::MuseOutputStreamParser parser(
+        tok, /*start=*/1, /*eom=*/2, /*msg=*/3, axd::server::MuseInitialChannel::Header, "",
+        tools, /*tools_enabled=*/true, axd::server::ToolChoiceMode::Auto, "", /*parallel_tool_calls=*/false);
+    const std::vector<int32_t> spec_round = {
+        5, 3, 8,                       // to=self<|message|>Checking weather...
+        2, 1, 4, 6, 3,                 // <|eom|><|start|>assistant to=get_weather<|message|>
+        9, 10, 11, 12, 13, 2,          // <atem:function_calls>...get_weather...</atem:function_calls><|eom|>
+        1, 4, 7, 3, 9, 14, 15, 12, 13  // trailing speculative lookahead for get_time (MUST NOT emit!)
+    };
+    std::string reasoning, content;
+    std::vector<axd::server::ToolCall> emitted_tcs;
+    size_t halted_idx = spec_round.size();
+    for (size_t k = 0; k < spec_round.size(); ++k) {
+      axd::server::MuseParsedChunk ch;
+      parser.push_token(spec_round[k], ch);
+      reasoning += ch.reasoning_delta;
+      content += ch.content_delta;
+      emitted_tcs.insert(emitted_tcs.end(), ch.tool_calls.begin(), ch.tool_calls.end());
+      if (!emitted_tcs.empty()) {
+        halted_idx = k;
+        break;  // mirrors OpenAIServer on_token returning false under parallel_tool_calls=false
+      }
+    }
+    AXD_EXPECT(halted_idx == 13 && emitted_tcs.size() == 1 && emitted_tcs[0].name == "get_weather" &&
+                   reasoning == "Checking weather..." && content.empty(),
+               "Issue #9: Multi-token speculative round transitioning BodySelf->BodyTool emits exact tool #1 and halts before speculative tool #2");
+
+    // Forced Named JSON BodyTool grammar enforcement: first JSON argument token and every subsequent token
+    // MUST obey the compiled tool parameters schema (invalid type token rejected, valid chain accepted).
+    const std::string forced_schema =
+        axd::server::build_constrained_tool_schema(tools, axd::server::ToolChoiceMode::Named, "get_weather");
+    auto trie = axd::spec::VocabByteTrie::build(tok);
+    axd::spec::JsonSchemaGrammar tool_gram(forced_schema, trie, {0});
+    auto gs = tool_gram.start_state();
+    AXD_EXPECT(!tool_gram.is_token_allowed(gs, 9) && tool_gram.is_token_allowed(gs, 16),
+               "Issue #9: Active BodyTool JsonSchemaGrammar rejects non-JSON `<atem:function_calls>` and requires `{` at token 0");
+    // Advance valid prefix: {"city":"Seoul","days":
+    for (int32_t tid : {16, 17, 18, 19, 20, 21, 18}) {
+      AXD_EXPECT(tool_gram.is_token_allowed(gs, tid), "Issue #9: Active BodyTool grammar allows valid schema prefix token");
+      gs = tool_gram.advance(gs, tid);
+    }
+    AXD_EXPECT(!tool_gram.is_token_allowed(gs, 24) && tool_gram.is_token_allowed(gs, 22),
+               "Issue #9: Active BodyTool grammar rejects string `\"bad\"` for integer `days` and allows `3`");
+    gs = tool_gram.advance(gs, 22);
+    gs = tool_gram.advance(gs, 23);
+    AXD_EXPECT(tool_gram.can_end(gs) && tool_gram.is_token_allowed(gs, 0),
+               "Issue #9: Active BodyTool grammar completes cleanly on `}` and allows `<|eot|>`");
+  }
+
+  // 7) [REQ #...] diagnostic spec tag formatting matrix
+  {
+    using axd::server::format_req_spec_diagnostic;
+    // Normal DFlash without tools/grammar -> empty suffix (zero noise for existing parsers)
+    AXD_EXPECT(format_req_spec_diagnostic(16, 64, true, 2, false, 2, true, false, false, false, false).empty(),
+               "Issue #9 diag: normal DFlash request produces empty spec suffix");
+    // Issue #9 repro: DFlash + max_slots=2 + tools_active + tool_choice=auto -> spec=on(tools)
+    AXD_EXPECT(format_req_spec_diagnostic(16, 64, true, 2, false, 2, true, false, false, false, true) == " | spec=on(tools)",
+               "Issue #9 diag: DFlash + tools_active logs spec=on(tools)");
+    // DFlash + constrained tool grammar / response_format grammar / logprobs
+    AXD_EXPECT(format_req_spec_diagnostic(16, 64, true, 2, false, 2, true, false, true, true, true) == " | spec=on(tool_grammar)",
+               "Issue #9 diag: DFlash + forced tool grammar logs spec=on(tool_grammar)");
+    AXD_EXPECT(format_req_spec_diagnostic(16, 64, true, 2, false, 2, true, false, true, false, false) == " | spec=on(grammar)",
+               "Issue #9 diag: DFlash + response_format grammar logs spec=on(grammar)");
+    AXD_EXPECT(format_req_spec_diagnostic(16, 64, true, 2, false, 2, true, true, false, false, false) == " | spec=on(logprobs)",
+               "Issue #9 diag: DFlash + logprobs logs spec=on(logprobs)");
+    // Skip reasons
+    AXD_EXPECT(format_req_spec_diagnostic(1, 64, true, 2, false, 2, true, false, false, false, true) == " | spec=off(window=1)",
+               "Issue #9 diag: window=1 logs spec=off(window=1)");
+    AXD_EXPECT(format_req_spec_diagnostic(16, 1, true, 2, false, 2, true, false, false, false, true) == " | spec=off(max_tokens=1)",
+               "Issue #9 diag: max_tokens=1 logs spec=off(max_tokens=1)");
+    AXD_EXPECT(format_req_spec_diagnostic(16, 64, true, 1, false, 2, true, false, false, false, true) == " | spec=off(dflash_slots<max_slots)",
+               "Issue #9 diag: dflash_slots<max_slots logs spec=off(dflash_slots<max_slots)");
+    AXD_EXPECT(format_req_spec_diagnostic(16, 64, false, 0, true, 1, false, true, false, false, false) == " | spec=off(logprobs)",
+               "Issue #9 diag: companion-only + logprobs logs spec=off(logprobs)");
+    AXD_EXPECT(format_req_spec_diagnostic(16, 64, false, 0, true, 1, true, false, false, false, false) == " | spec=off(paged_kv_no_dflash)",
+               "Issue #9 diag: companion-only + paged_kv logs spec=off(paged_kv_no_dflash)");
+    AXD_EXPECT(format_req_spec_diagnostic(16, 64, false, 0, true, 2, false, false, false, false, false) == " | spec=off(batched_no_dflash)",
+               "Issue #9 diag: companion-only + max_slots>1 logs spec=off(batched_no_dflash)");
+    AXD_EXPECT(format_req_spec_diagnostic(16, 64, false, 0, false, 1, false, true, false, false, false) == " | spec=off(logprobs)",
+               "Issue #9 diag: suffix-only + logprobs logs spec=off(logprobs)");
+    AXD_EXPECT(format_req_spec_diagnostic(16, 64, false, 0, false, 2, true, false, false, false, false) == " | spec=off(no_drafter)",
+               "Issue #9 diag: no drafter in batched mode logs spec=off(no_drafter)");
+    AXD_EXPECT(format_req_spec_diagnostic(16, 64, false, 0, false, 1, false, false, false, false, true) == " | spec=on(suffix,tools)",
+               "Issue #9 diag: solo suffix + tools_active logs spec=on(suffix,tools)");
+  }
+
+  std::printf(" [PASS] Issue #9 Tool-Calling DFlash-2 Policy, Multi-Token BodyTool Transition & Spec Diagnostics\n");
 }
 
 }  // namespace
@@ -4002,13 +4279,13 @@ int main() {
     test_universal_ggml_kquant_dequant();
     test_universal_rope_templates_and_think_parser();
     test_v070_commercial_features();
-    test_v075_all28_ggml_mxfp4_and_rope_freqs();
-    test_v075_gemma4_chat_thinking_tools_and_defaults();
-    test_v075_m32_spectree_dflash_unbiased_and_mm_chunking();
-    test_v080_tp2_topology_and_hyper_policies();
+    test_v040_usability_suite();
+    test_engram_adapter_vxeg_and_tree_gather();
+    test_issue9_tools_spec_policy_and_diagnostics();
 #if defined(AXD_HAVE_CUDA)
     test_specinfer_multibranch_unbiasedness();
     test_adaptive_relax_recycling_and_grammar_jump();
+    test_v083_ddtree_pairwise_and_temp_unbiasedness();
 #endif
   } catch (const std::exception& e) {
     std::fprintf(stderr, "[EXCEPTION] %s\n", e.what());

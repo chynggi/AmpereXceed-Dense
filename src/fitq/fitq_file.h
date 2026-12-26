@@ -172,6 +172,9 @@ class FitqFile {
   // Returns true if `path` is a `*.fitq` regular file, or a directory containing at least one `*.fitq` file.
   static bool is_fitq_path(const std::filesystem::path& path);
 
+  // Resolves a FITQ model directory to its unique regular `*.fitq` file; throws if 0 or >= 2 `.fitq` files exist.
+  static std::filesystem::path resolve_folder_file(const std::filesystem::path& dir);
+
   // Opens a `.fitq` file or a model folder holding a single `*.fitq` file. Throws on any §11.1 violation.
   static FitqFile open(const std::filesystem::path& path, const OpenOptions& opt = {});
 
@@ -202,6 +205,7 @@ class FitqFile {
   const uint8_t* payload_base() const { return map_.data() + payload_offset_; }
   const uint8_t* part_data(const PartSpan& sp) const { return map_.data() + payload_offset_ + sp.offset; }
   const uint8_t* part_data(const TensorRecord& rec, std::string_view part_name) const;
+  const platform::MappedFile& mapped_file() const { return map_; }
 
   // Validate one companion file listed in meta.source_files when actually used by the reader (§11.1).
   void verify_used_source_file(std::string_view filename) const;

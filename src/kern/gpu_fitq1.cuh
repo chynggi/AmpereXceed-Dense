@@ -12,7 +12,7 @@
 
 #include <cstdint>
 
-namespace vx::mistral5::fitq1 {
+namespace vx::dense_fitq1 {
 
 // Matches vx::fitq::CodeType enum values (1..7) without requiring host-only fitq_file.h in CUDA headers.
 enum CodeId : uint8_t {
@@ -215,6 +215,9 @@ void launch_m5_fitq1_plain8_linear_split2(const uint8_t* u8_w, const uint16_t* s
                                           float* y1, int ld_y1, float* y2, int ld_y2,
                                           bool exact_mode, bool det_mode, cudaStream_t s);
 
+// Returns true if the current CUDA device supports scaled Plain8 GPU-unpack kernels (Ampere sm_80+).
+bool fitq1_plain8_scaled_supported();
+
 // Bit-exact GPU unpack of a FITQ 1.0 packed trellis matrix (t2..t6) into row-major uint8_t[M, K].
 // Requires (M % 16) == 0 and (K % 16) == 0.
 void launch_m5_fitq1_unpack_to_u8(uint8_t code, const uint32_t* streams, int M, int K,
@@ -222,6 +225,7 @@ void launch_m5_fitq1_unpack_to_u8(uint8_t code, const uint32_t* streams, int M, 
 
 // Scaled Plain8 linear with full FITQ 1.0 epilogue (unit, c256, fused rot_out=128 + out_signs, Fitq1OutSeg4).
 // Bit-exact equivalent of launch_m5_fitq1_packed_linear_segs on GPU-unpacked u8 weights (zero trellis decode).
+// Requires Ampere sm_80+ (`fitq1_plain8_scaled_supported()`).
 void launch_m5_fitq1_plain8_scaled_linear_segs(const uint8_t* u8_w, const uint16_t* s_row,
                                                const uint32_t* out_signs, float unit, int32_t c256, int rot_out,
                                                const int8_t* x_i8, const float* x_scale, const int32_t* x_sum,
@@ -290,4 +294,4 @@ void launch_m5_fitq1_moe_down(int ng_max, int cells_max, int K, int M,
 // Synthetic Ampere GPU verification for all FITQ 1.0 kernels (returns 0 on pass).
 int run_fitq1_synthetic_kcheck(int dev);
 
-}  // namespace vx::mistral5::fitq1
+}  // namespace vx::dense_fitq1

@@ -100,11 +100,34 @@ struct Ll128RingLayout {
   }
 };
 
+#ifndef AXD_TP2_CORE_ATOMICS_DEFINED
+#define AXD_TP2_CORE_ATOMICS_DEFINED 1
 __device__ __forceinline__ unsigned long long tp2_gtime() {
   unsigned long long t;
   asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
   return t;
 }
+
+__device__ __forceinline__ void tp2_st_u32_rel_sys(uint32_t* p, uint32_t v) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+  asm volatile("st.release.sys.global.u32 [%0], %1;" : : "l"(p), "r"(v) : "memory");
+#else
+  __threadfence_system();
+  asm volatile("st.volatile.global.u32 [%0], %1;" : : "l"(p), "r"(v) : "memory");
+#endif
+}
+
+__device__ __forceinline__ uint32_t tp2_ld_u32_acq_sys(const uint32_t* p) {
+  uint32_t v;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+  asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+#else
+  asm volatile("ld.volatile.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+  __threadfence_system();
+#endif
+  return v;
+}
+#endif  // AXD_TP2_CORE_ATOMICS_DEFINED
 
 __device__ __forceinline__ void tp2_st_u4_wt(uint4* p, uint4 v) {
   asm volatile("st.global.wt.v4.u32 [%0], {%1, %2, %3, %4};"
@@ -148,24 +171,6 @@ __device__ __forceinline__ void tp2_latch_timeout(uint32_t* d_timeout_flag) {
 // and Rank 1 (`peer, my`) produce 100% bit-identical FP32 outputs for ALL scale values!
 __device__ __forceinline__ float tp2_sym_scaled_add(float a, float sa, float b, float sb) {
   return __fadd_rn(__fmul_rn(a, sa), __fmul_rn(b, sb));
-}
-
-__device__ __forceinline__ void tp2_st_u32_rel_sys(uint32_t* p, uint32_t v) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-  asm volatile("st.release.sys.global.u32 [%0], %1;" : : "l"(p), "r"(v) : "memory");
-#else
-  asm volatile("st.volatile.global.u32 [%0], %1;" : : "l"(p), "r"(v) : "memory");
-#endif
-}
-
-__device__ __forceinline__ uint32_t tp2_ld_u32_acq_sys(const uint32_t* p) {
-  uint32_t v;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-  asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
-#else
-  asm volatile("ld.volatile.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
-#endif
-  return v;
 }
 
 __device__ __forceinline__ float tp2_cta64_max(float v, float sm_warp[2]) {

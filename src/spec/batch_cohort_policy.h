@@ -1,7 +1,8 @@
 #pragma once
-// Continuous Batching VRAM-Aware CUDA Graph Bucket Policy &
+// Wave 3B (Pillar 5D) — Continuous Batching VRAM-Aware CUDA Graph Bucket Policy &
 // Heterogeneous Per-Slot Adaptive-K Micro-Cohort Partitioner.
-// Pure C++20 header with zero CUDA runtime dependency.
+// Pure C++20 header with zero CUDA runtime dependency (builds cleanly under *_CUDA=OFF).
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -11,6 +12,11 @@ namespace axd::spec {
 
 inline constexpr uint64_t kVramRichGraphBucketThresholdBytes = 1024ull * 1024ull * 1024ull;  // 1 GiB
 
+// Build VRAM-aware CUDA Graph decode/verify bucket set up to `max_r`:
+//   - Rich continuous-batching mode (`max_slots >= 4 && free_vram_bytes > 1 GiB`):
+//       {1, 2, [3], 4, 5, 8, 12, 16, 24, 32, 40, 64, 96, 128, ...}
+//   - Tight 8-16 GB VRAM mode (`free_vram_bytes <= 1 GiB` or `max_slots < 4`):
+//       {1, 2, [3], 4, [5], 8, 16, 32, 64, ...}
 inline std::vector<int> build_vram_aware_graph_buckets(int max_r,
                                                        int max_slots,
                                                        uint64_t free_vram_bytes,
@@ -54,15 +60,18 @@ inline std::vector<int> build_vram_aware_graph_buckets(int max_r,
 }
 
 struct SlotDraftBudget {
-  int slot_idx = 0;
-  int target_block_b = 16;
+  int slot_idx = 0;        // Caller's index into active batch array
+  int target_block_b = 16; // Desired draft block size B = K + 1 in [2, 16] (e.g. 5/8 prose vs 16 code)
 };
 
 struct DraftMicroCohort {
   int block_b = 16;
-  std::vector<int> slot_indices;
+  std::vector<int> slot_indices;  // Original slot_idx values preserving relative order
 };
 
+// Partition concurrent active slots with divergent adaptive draft sizes into at most 2 micro-cohorts:
+//   - Homogeneous (max_B - min_B < min_spread, default 4) or cohorting disabled: 1 unified cohort at max_B.
+//   - Mixed prose (B=4/5/8) + code (B=16): splits at midpoint into low-B prose cohort & high-B code cohort.
 inline std::vector<DraftMicroCohort> partition_mixed_k_cohorts(
     const std::vector<SlotDraftBudget>& slots,
     bool enable_cohorting = true,

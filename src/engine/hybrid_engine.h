@@ -21,6 +21,7 @@
 #include "core/error.h"
 #include "engine/paged_kv.h"
 #include "model/dense_model.h"
+#include "model/engram_adapter.h"
 #include "model/lora.h"
 #include "plan/dense_planner.h"
 #include "ref/dense_ref.h"
@@ -55,6 +56,7 @@ struct EngineConfig {
   uint64_t reserved_vram_after_engine = 0;  // Optional VRAM reserved for post-init modules (e.g. VisionEncoder mmproj) so prefill max_batch doesn't starve them
   int prefill_superchunk_micro = 0;         // 0 = auto (`max_batch`), >0 = override micro-tile for Layer-First Super-Chunk tests
   std::vector<model::LoraAdapter> lora_adapters;  // Optional runtime LoRA adapters (`y += scale * B(Ax)`)
+  std::shared_ptr<model::EngramAdapter> engram_adapter;  // Optional post-hoc Conditional Memory Engram Adapter (.vxeg)
 };
 
 struct TreeWindow {
@@ -131,16 +133,20 @@ struct EngineStats {
 };
 
 struct SharedHeadView {
+  int device = -1;
   const uint8_t* d_weight = nullptr;
   uint32_t type = 0;
   size_t row_bytes = 0;
   int n_vocab = 0;
   int n_embd = 0;
   bool fitq_sp = false;
+  bool adapair_s8 = false;
+  float scale2 = 1.0f;
 
   // Native FITQ 1.0 (`.fitq`) LM head view (valid when `is_fitq1 == true`):
   bool is_fitq1 = false;
   bool fitq1_is_plain8 = false;
+  bool fitq1_force_a16 = false;
   uint8_t fitq1_code = 0;
   const uint16_t* d_fitq1_s_row = nullptr;
   const uint32_t* d_fitq1_sign_in = nullptr;
@@ -447,6 +453,18 @@ class HybridDenseEngine {
                                   float row_max, double row_Z,
                                   const GpuSparseSub& sub, double u_rand,
                                   const uint64_t* row_mask = nullptr, int mask_words = 0);
+
+  // True when Target's output-head GPU matches `draft_device`, enabling zero-D2H dense residual sampling (`max(0, p - q)` on GPU).
+  bool supports_gpu_dense_residual(int draft_device) const;
+
+  // Exact GPU-side SpecInfer dense residual categorical sampler (`max(0, p_target(v) - q_draft(v))`; `4 B` D2H!).
+  int32_t sample_gpu_dense_residual_row(int row, const float* d_draft_row,
+                                        float draft_mult, float draft_softcap,
+                                        float draft_row_max, double draft_row_Z,
+                                        float temperature, float min_p,
+                                        float target_row_max, double target_row_Z,
+                                        double u_rand,
+                                        const uint64_t* row_mask = nullptr, int mask_words = 0);
 
   // Commits the accepted chain `accepted_nodes[0 .. K-1]` from the most recent `evaluate_tree()` call into canonical KV slots.
   void commit_tree_path(std::span<const int32_t> accepted_nodes);
